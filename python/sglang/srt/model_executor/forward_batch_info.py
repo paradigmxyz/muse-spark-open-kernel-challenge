@@ -630,6 +630,8 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     # True for synthetic capture batches; init_new snapshots real request ranges.
     # Running decode rows do not complete a prefill.
     contains_last_prefill_chunk: bool = True
+    attention_read_rows_layer: Optional[int] = None
+    attention_read_rows: Optional[torch.Tensor] = None
     # For LoRA
     lora_ids: Optional[List[str]] = None
     # For dumper: request IDs for cross-step sequence tracking
@@ -717,6 +719,11 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
 
     # Decode-graph-owned destination for AuxHiddenStatePacker; None when eager.
     aux_hidden_states_buffer: Optional[torch.Tensor] = None
+
+    # Prefill-graph-owned [num_tokens] bool: True on the rows of the layer stack's
+    # output that something reads. A model may skip last-layer work no True row
+    # needs; None (eager) means every row is read.
+    read_row_mask: Optional[torch.Tensor] = None
 
     # Prefill body-CUDA-graph context limit. Attention backends that allocate
     # context-shaped metadata use this fixed maximum instead of deriving a

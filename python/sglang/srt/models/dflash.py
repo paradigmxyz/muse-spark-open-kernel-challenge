@@ -12,12 +12,19 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from sglang.kernels.ops.communication.muse_spark_all_gather import (
+    MAX_TOKENS,
+    all_gather,
+    gemm_ag_supported,
+)
 from sglang.kernels.ops.speculative.dflash import selector_walk_triton
 from sglang.kernels.ops.speculative.lilicorr import lilicorr_topk_lse
 from sglang.srt.configs.draft_parallel import DraftParallelSpec, DraftTPExecution
 from sglang.srt.configs.laguna import normalize_gating
 from sglang.srt.distributed.communication_op import tensor_model_parallel_all_gather
+from sglang.srt.environ import envs
 from sglang.srt.layers.activation import SiluAndMul
+from sglang.srt.layers.communication.muse_spark_gemm_ag import gemm_local
 from sglang.srt.layers.layernorm import GemmaRMSNorm, RMSNorm
 from sglang.srt.layers.linear import (
     ColumnParallelLinear,
@@ -49,13 +56,19 @@ from sglang.srt.speculative.dflash_utils import (
     parse_dflash_draft_config,
 )
 from sglang.srt.utils import is_npu, set_weight_attrs
-from sglang.srt.utils.common import get_compiler_backend
+from sglang.srt.utils.common import get_compiler_backend, get_device_capability, is_cuda
 from sglang.srt.utils.hf_transformers_utils import get_rope_config
 
 _is_npu = is_npu()
 if _is_npu:
     from sgl_kernel_npu.norm.split_qkv_rmsnorm_rope import split_qkv_rmsnorm_rope
 logger = logging.getLogger(__name__)
+
+# Smallest replicated fc the TP split is taken for, and the fewest rows per gather for
+# which it chunks an input past one push slot: chosen so that a gather 2x slower than
+# the unpooler's on H200 TP8 still costs less than the GEMM saves.
+_SPLIT_FC_MIN_WEIGHT_BYTES = 512 * 1024 * 1024
+_SPLIT_FC_MIN_CHUNK_ROWS = 64
 
 try:
     from flashinfer import top_k as _flashinfer_top_k
@@ -705,6 +718,9 @@ class DFlashDraftModel(nn.Module):
         self.lilicorr: Optional[nn.Module] = None
         self.is_nemotron_35_draft = is_nemotron_35_draft_config(config)
         self.quantizable = self.supports_quantization or self.is_nemotron_35_draft
+        # Rows per multicast gather of the TP-split fc; 0 keeps the replicated GEMM.
+        # Set by the spec worker from the target topology; see enable_split_fc.
+        self.split_fc_gather_rows = 0
         self.embed_tokens: Optional[VocabParallelEmbedding] = None
         if self.is_nemotron_35_draft:
             embed_prefix = f"{prefix}.embed_tokens" if prefix else "embed_tokens"
@@ -772,6 +788,9 @@ class DFlashDraftModel(nn.Module):
             self.fc = nn.Linear(
                 self.num_context_features * hidden_size, hidden_size, bias=False
             )
+            # Inference-only weight; the split path hands its GEMM output to a JIT
+            # kernel, which cannot take grad tensors.
+            self.fc.weight.requires_grad_(False)
         self.hidden_norm = norm_cls(hidden_size, eps=rms_norm_eps)
 
         # The model loader calls load_weights() before set_block_size(). Build
@@ -839,10 +858,68 @@ class DFlashDraftModel(nn.Module):
                 "This usually means the target model is capturing a different number of layer features than "
                 "the draft checkpoint/config expects."
             )
-        projected = self.fc(target_hidden)
-        if self.quantizable:
-            projected = projected[0]
+        if self._splits_fc(num_rows=target_hidden.shape[0]):
+            projected = self._fc_split_gather(target_hidden)
+        else:
+            projected = self.fc(target_hidden)
+            if self.quantizable:
+                projected = projected[0]
         return self.hidden_norm(projected)
+
+    def _splits_fc(self, *, num_rows: int) -> bool:
+        gather_rows = self.split_fc_gather_rows
+        # An empty input has nothing to gather; the replicated fc returns it as is.
+        if gather_rows == 0 or num_rows == 0:
+            return False
+        return num_rows <= gather_rows or gather_rows >= _SPLIT_FC_MIN_CHUNK_ROWS
+
+    def _fc_split_gather(self, x: torch.Tensor) -> torch.Tensor:
+        """``self.fc(x)`` as per-rank column slices + one multicast gather per slot."""
+        comm = get_parallel().tp_group.ca_comm
+        weight = self.fc.weight
+        local = gemm_local(comm, x, weight)
+        out = torch.empty(x.shape[0], weight.shape[0], dtype=x.dtype, device=x.device)
+        for start in range(0, x.shape[0], self.split_fc_gather_rows):
+            rows = slice(start, start + self.split_fc_gather_rows)
+            all_gather(comm, local[rows], out[rows])
+        return out
+
+    def enable_split_fc(self) -> None:
+        """Turn on the TP-split fc where the switch, GPU and target topology allow it.
+
+        Port of https://github.com/sgl-project/sglang/pull/45895 (wookjeHan), on by
+        default and for Hopper: each rank reads 1 / TP of the replicated weight. Call
+        outside the draft scope: the split needs the same fc input on every rank of the
+        TP group, attention DP and prefill CP give ranks different tokens, and the draft
+        scope reads both widths as 1.
+        """
+        parallel = get_parallel()
+        if (
+            self.quantizable
+            or not envs.SGLANG_OPT_DFLASH_SPLIT_FC.get()
+            or not is_cuda()
+            or get_device_capability() != (9, 0)
+            or parallel.tp_size not in (4, 8)
+            or parallel.attn_dp_size != 1
+            or parallel.attn_cp_size != 1
+            or self.fc.weight.nbytes < _SPLIT_FC_MIN_WEIGHT_BYTES
+        ):
+            return
+        comm = parallel.tp_group.ca_comm
+        weight = self.fc.weight
+        # gemm_ag_supported caps the rows at the 4096-wide projections' break-even;
+        # the fc reads 10x the weight per row, so check one row and size from the slot.
+        if not gemm_ag_supported(comm, weight.new_empty(1, weight.shape[1]), weight):
+            return
+        self.split_fc_gather_rows = min(
+            comm.max_push_size // (weight.shape[0] * weight.element_size()), MAX_TOKENS
+        )
+        if parallel.tp_rank == 0:
+            logger.info(
+                "DFLASH draft fc is split over TP%d: %d rows per multicast all-gather.",
+                parallel.tp_size,
+                self.split_fc_gather_rows,
+            )
 
     @torch.no_grad()
     def forward(
@@ -1075,6 +1152,10 @@ class DFlashLagunaForCausalLM(DFlashDraftModel):
         self, layer: DFlashLagunaDecoderLayer, ctx_hidden: torch.Tensor
     ) -> torch.Tensor:
         return layer.input_layernorm(ctx_hidden)
+
+    def enable_split_fc(self) -> None:
+        # The projection below calls the replicated fc directly.
+        return
 
     def project_target_hidden(self, target_hidden: torch.Tensor) -> torch.Tensor:
         expected = int(

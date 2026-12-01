@@ -254,6 +254,51 @@ def _split_hicache_size(
     )
 
 
+def _device_bytes_per_token(kv_pool: Any) -> float:
+    size_bytes = kv_pool.get_kv_size_bytes()
+    size_bytes = sum(size_bytes) if isinstance(size_bytes, tuple) else size_bytes
+    # Over the allocated rows: a post-capture resize moves .size, not the buffers.
+    k_buffer = getattr(kv_pool, "k_buffer", None)
+    rows = k_buffer[0].shape[0] if k_buffer else kv_pool.size
+    return size_bytes / rows
+
+
+def _swa_host_shares(
+    hicache_size: int,
+    full_kv_pool: Any,
+    swa_kv_pool: Any,
+    swa_host_ratio: Optional[float],
+) -> Optional[tuple[float, float]]:
+    """Host shares sized as if the device pool had used ``swa_host_ratio``.
+
+    None keeps the stock split, which follows the device pools' bytes: the ratio
+    is unset, a pool carries an explicit host_capacity_bytes, or the device pool
+    already holds at least that much sliding window.
+    """
+    if not swa_host_ratio or swa_host_ratio <= 0:
+        return None
+    if any(
+        getattr(pool, "host_capacity_bytes", None) is not None
+        for pool in (full_kv_pool, swa_kv_pool)
+    ):
+        return None
+    device_ratio = swa_kv_pool.size / full_kv_pool.size
+    if swa_host_ratio <= device_ratio:
+        return None
+    full_weight = _device_bytes_per_token(full_kv_pool)
+    swa_weight = _device_bytes_per_token(swa_kv_pool) * swa_host_ratio
+    total = full_weight + swa_weight
+    logger.info(
+        "HiCache SWA host split: host ratio %.4f over device ratio %.4f; host "
+        "tiers %.1f%% full / %.1f%% sliding window of --hicache-size",
+        swa_host_ratio,
+        device_ratio,
+        100 * full_weight / total,
+        100 * swa_weight / total,
+    )
+    return hicache_size * full_weight / total, hicache_size * swa_weight / total
+
+
 def build_pool_entry(
     *,
     name: PoolName,
@@ -600,7 +645,13 @@ def build_hybrid_swa_stack(
     if memory.hicache_size > 0 and not _uses_unified_page_envelope_host(
         full_kv_pool, swa_kv_pool, use_mla, params.mtp_draft_device_pools
     ):
-        kv_host_size, swa_host_size = _split_hicache_size(
+        shares = _swa_host_shares(
+            memory.hicache_size,
+            full_kv_pool,
+            swa_kv_pool,
+            memory.hicache_swa_host_ratio,
+        )
+        kv_host_size, swa_host_size = shares or _split_hicache_size(
             memory.hicache_size, (full_kv_pool, swa_kv_pool)
         )
 

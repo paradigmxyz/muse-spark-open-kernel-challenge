@@ -858,6 +858,8 @@ class TboForwardBatchPreparer:
                 # The aux packer runs in the parent model forward, not per child.
                 aux_hidden_states_buffer=None,
                 return_hidden_states_before_norm=False,
+                attention_read_rows_layer=None,
+                attention_read_rows=None,
                 # TBO children start unplanned — planned by the TBO-aware init
                 # flow; a stale parent "ready" would wrongly skip that.
                 forward_metadata_ready=False,

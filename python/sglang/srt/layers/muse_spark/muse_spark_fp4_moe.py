@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING, Optional
 import torch
 from torch import nn
 
+from sglang.kernels.fused_op import get_fused_op_backend
 from sglang.kernels.ops.communication.muse_spark_moe_finalize_all_reduce import (
     FusedPostExpertNormWeightedSumTRTLLM,
 )
@@ -26,9 +27,11 @@ from sglang.kernels.ops.layernorm.muse_spark_rmsnorm_nvfp4_quant import (
     fused_norm_fp4_quant,
     fused_norm_fp4_quant_static,
 )
+from sglang.kernels.ops.moe import muse_spark_fp4_moe as fused_fp4_moe
 from sglang.kernels.ops.moe.muse_spark_post_expert_finalize_triton import (
     fused_post_expert_norm_weighted_sum,
 )
+from sglang.kernels.spec import KernelBackend
 from sglang.srt.layers.moe import MoeRunnerBackend, get_moe_runner_backend
 from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
 from sglang.srt.layers.muse_spark.muse_spark_nvfp4_moe import (
@@ -51,6 +54,9 @@ _NVFP4_PER_TOKEN_SCALE_INV = 1.0 / (448.0 * 6.0)
 
 _MARLIN_SHAPE_ALIGNMENT = 64
 _MARLIN_BLOCK_SIZE_M_CANDIDATES = (8, 16, 32, 48, 64)
+# Routes per expert from which the wgmma GEMM replaces Marlin: one dequantization
+# then serves many rows. Below this the weight stream decides and Marlin keeps up.
+_WGMMA_MIN_ROUTES_PER_EXPERT = 12
 
 
 def _resolve_moe_runner_backend():
@@ -84,6 +90,14 @@ class MuseSpark1xFp4Experts(nn.Module):
     gated aligner; only the forward is hand-written, because of the
     post-expert norm.
     """
+
+    # Defaults of what __init__ and weight loading set, so experts built without
+    # __init__ keep the stock path. Loading may interleave gate and up rows by 8
+    # or re-encode the FP4 words, see MuseSparkNvFp4FusedMoEMethod.
+    _w13_gate_up_interleaved = False
+    _wgmma_capable = False
+    _fp4_words_encoded = False
+    _fused_moe_workspace: Optional[torch.Tensor] = None
 
     def __init__(
         self,
@@ -132,6 +146,14 @@ class MuseSpark1xFp4Experts(nn.Module):
         capability = get_device_capability() if is_cuda() else None
         self.use_marlin = self.moe_runner_backend.is_marlin()
         self._sm_major = capability[0] if capability is not None else 0
+        # K of either GEMM a multiple of 256; BF16 is all the kernel reads and writes.
+        self._wgmma_capable = (
+            self.use_marlin
+            and self._sm_major == 9
+            and self.params_dtype == torch.bfloat16
+            and hidden_size % 256 == 0
+            and intermediate_size % 256 == 0
+        )
         if not self.use_marlin and capability is not None and capability < (10, 0):
             raise ValueError(
                 f"--moe-runner-backend {self.moe_runner_backend.value} needs a "
@@ -382,7 +404,7 @@ class MuseSpark1xFp4Experts(nn.Module):
         hidden_states: torch.Tensor,
         topk_scores: torch.Tensor,
         topk_ids: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+    ) -> tuple[torch.Tensor | tuple[torch.Tensor, torch.Tensor], torch.Tensor]:
         """Project local routes; finalization skips undefined inactive slots."""
         from sgl_kernel.scalar_type import scalar_types
 
@@ -406,6 +428,14 @@ class MuseSpark1xFp4Experts(nn.Module):
             local_topk_ids = _map_topk_ids_to_local_experts(local_topk_ids, expert_map)
         local_topk_ids = local_topk_ids.contiguous()
         topk_weights = topk_scores.to(torch.float32).contiguous()
+
+        if (
+            self._wgmma_capable
+            and num_tokens * topk
+            >= _WGMMA_MIN_ROUTES_PER_EXPERT * self.global_num_experts
+        ):
+            expert_outputs = self._wgmma_expert_outputs(hidden_states, local_topk_ids)
+            return expert_outputs, local_topk_ids
 
         for block_size_m in _MARLIN_BLOCK_SIZE_M_CANDIDATES:
             if num_tokens * topk / self.num_local_experts / block_size_m < 0.9:
@@ -479,7 +509,11 @@ class MuseSpark1xFp4Experts(nn.Module):
             is_zp_float=False,
             expert_ids_are_sorted=True,
             has_inactive_prefix_count=expert_map is None,
+            encoded_words=self._fp4_words_encoded,
         )
+        if self._w13_gate_up_interleaved:
+            # Rows hold 8 gate columns, then their 8 up columns, and so on.
+            cache1 = cache1.view(-1, gemm1_n // 16, 2, 8).transpose(1, 2).contiguous()
         silu_and_mul(
             cache1.view(-1, gemm1_n),
             cache2,
@@ -515,7 +549,100 @@ class MuseSpark1xFp4Experts(nn.Module):
             is_zp_float=False,
             expert_ids_are_sorted=True,
             has_inactive_prefix_count=expert_map is None,
+            encoded_words=self._fp4_words_encoded,
         ).view(num_tokens, topk, size_k), local_topk_ids
+
+    def _wgmma_expert_outputs(
+        self, hidden_states: torch.Tensor, local_topk_ids: torch.Tensor
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        """Both expert GEMMs and SiLU on Marlin's weights, for many routes per expert.
+
+        Returns tile rows for fused finalize.
+        """
+        from sglang.kernels.ops.activation.activation import silu_and_mul
+        from sglang.kernels.ops.moe.moe_wna16_wgmma import (
+            BLOCK_ROWS,
+            moe_wgmma_gemm,
+            moe_wgmma_plan,
+            moe_wgmma_rows,
+        )
+        from sglang.srt.layers.moe.fused_moe_triton import moe_align_block_size
+
+        num_tokens, size_k = hidden_states.shape
+        topk = local_topk_ids.shape[1]
+        size_n = self.intermediate_size_per_partition
+        num_routes = num_tokens * topk
+        sorted_ids, block_experts, num_rows = moe_align_block_size(
+            local_topk_ids,
+            BLOCK_ROWS,
+            self.num_local_experts,
+            ignore_invalid_expert=True,
+        )
+        tiles, num_tiles, counters = moe_wgmma_plan(block_experts, num_rows)
+
+        max_rows = sorted_ids.shape[0]
+        rows_a = hidden_states.new_empty((max_rows, size_k))
+        rows_b = hidden_states.new_empty((max_rows, size_n))
+        # Read only for live slots, all of which the gather records: no fill.
+        row_map = None
+        if self._post_expert_norm_weight is not None:
+            row_map = torch.empty(num_routes, dtype=torch.int32, device=rows_a.device)
+        moe_wgmma_rows(
+            hidden_states,
+            rows_a,
+            sorted_ids,
+            num_rows,
+            num_routes=num_routes,
+            top_k=topk,
+            to_tiles=True,
+            route_to_row=row_map,
+        )
+        if self._w13_gate_up_interleaved:
+            gemm1_out = rows_b
+        else:
+            gemm1_out = hidden_states.new_empty((max_rows, 2 * size_n))
+        moe_wgmma_gemm(
+            rows_a,
+            gemm1_out,
+            self.w13_weight,
+            self.w13_weight_scale,
+            self.w13_weight_scale_2,
+            tiles,
+            num_tiles,
+            counters[:1],
+            gated=self._w13_gate_up_interleaved,
+            encoded_words=self._fp4_words_encoded,
+        )
+        if not self._w13_gate_up_interleaved:
+            silu_and_mul(
+                gemm1_out, rows_b, expert_ids=block_experts, expert_step=BLOCK_ROWS
+            )
+        moe_wgmma_gemm(
+            rows_b,
+            rows_a,
+            self.w2_weight,
+            self.w2_weight_scale,
+            self.w2_weight_scale_2,
+            tiles,
+            num_tiles,
+            counters[1:],
+            gated=False,
+            encoded_words=self._fp4_words_encoded,
+        )
+        if row_map is not None:
+            return rows_a, row_map
+
+        expert_outputs = hidden_states.new_empty((num_tokens, topk, size_k))
+        moe_wgmma_rows(
+            rows_a,
+            expert_outputs.view(num_routes, size_k),
+            sorted_ids,
+            num_rows,
+            num_routes=num_routes,
+            top_k=topk,
+            to_tiles=False,
+        )
+        return expert_outputs
 
     def _forward_marlin(
         self,
@@ -538,11 +665,14 @@ class MuseSpark1xFp4Experts(nn.Module):
             )
         if pre_expert_norm is not None:
             hidden_states = pre_expert_norm(hidden_states)
+        if self._post_expert_norm is not post_expert_norm:
+            self.set_post_expert_norm(post_expert_norm)
         expert_outputs, local_topk_ids = self._marlin_expert_outputs(
             hidden_states, topk_scores, topk_ids
         )
-        if self._post_expert_norm is not post_expert_norm:
-            self.set_post_expert_norm(post_expert_norm)
+        route_to_row = None
+        if isinstance(expert_outputs, tuple):
+            expert_outputs, route_to_row = expert_outputs
         if self._post_expert_norm_weight is not None:
             return fused_post_expert_norm_weighted_sum(
                 expert_outputs,
@@ -551,6 +681,7 @@ class MuseSpark1xFp4Experts(nn.Module):
                 eps=self._post_expert_norm_eps,
                 weight_first=self._post_expert_norm_weight_first,
                 slot_expert_ids=local_topk_ids,
+                route_to_row=route_to_row,
             )
         return finalize_identity_with_post_expert_norm(
             expert_outputs=expert_outputs,
@@ -558,6 +689,75 @@ class MuseSpark1xFp4Experts(nn.Module):
             post_expert_norm=post_expert_norm,
             out_dtype=hidden_states.dtype,
             slot_expert_ids=local_topk_ids,
+        )
+
+    def _fused_moe_eligible(
+        self,
+        hidden_states: torch.Tensor,
+        topk_ids: torch.Tensor,
+        post_expert_norm: Optional[nn.Module],
+        pre_expert_norm: Optional[nn.Module],
+    ) -> bool:
+        """Whether this call takes the fused Hopper kernel.
+
+        Loading decides which layers can, see MuseSparkNvFp4FusedMoEMethod; this
+        checks the call. A forced fused-op backend other than JIT keeps the
+        unfused path.
+        """
+        num_tokens = hidden_states.shape[0]
+        if (
+            self._fused_moe_workspace is None
+            or not fused_fp4_moe.MIN_TOKENS <= num_tokens <= fused_fp4_moe.MAX_TOKENS
+            or topk_ids.shape[1] != fused_fp4_moe.TOP_K
+            or hidden_states.dtype != torch.bfloat16
+            or not hidden_states.is_contiguous()
+            or pre_expert_norm is None
+            or post_expert_norm is None
+            or get_fused_op_backend() not in (None, KernelBackend.JIT)
+            or torch.compiler.is_compiling()
+        ):
+            return False
+        if self._post_expert_norm is not post_expert_norm:
+            self.set_post_expert_norm(post_expert_norm)
+        return (
+            self._post_expert_norm_weight is not None
+            and self._post_expert_norm_weight_first
+            and pre_expert_norm._get_effective_weight() is not None
+        )
+
+    def _fused_pre_norm_weight(self, pre_expert_norm: nn.Module) -> torch.Tensor:
+        weight = pre_expert_norm._get_effective_weight()
+        cached = getattr(self, "_fused_pre_norm_weight_cache", (None, None))
+        if cached[0] is not weight:
+            cached = (weight, weight.float().contiguous())
+            self._fused_pre_norm_weight_cache = cached
+        return cached[1]
+
+    def _forward_fused(
+        self,
+        hidden_states: torch.Tensor,
+        topk_scores: torch.Tensor,
+        topk_ids: torch.Tensor,
+        pre_expert_norm: nn.Module,
+    ) -> torch.Tensor:
+        w13_global_scale, w2_global_scale = self._fused_global_scales
+        return fused_fp4_moe.muse_spark_fp4_moe(
+            hidden_states,
+            topk_ids.to(torch.int32).contiguous(),
+            topk_scores.to(torch.float32).contiguous(),
+            self.w13_weight,
+            self.w13_weight_scale,
+            self.w2_weight,
+            self.w2_weight_scale,
+            w13_global_scale,
+            w2_global_scale,
+            self._fused_pre_norm_weight(pre_expert_norm),
+            self._post_expert_norm_weight,
+            self._fused_moe_workspace,
+            local_expert_offset=self.local_expert_offset,
+            pre_norm_eps=float(pre_expert_norm.eps),
+            post_norm_eps=self._post_expert_norm_eps,
+            encoded_words=self._fp4_words_encoded,
         )
 
     def prepare_input(
@@ -645,6 +845,12 @@ class MuseSpark1xFp4Experts(nn.Module):
         *,
         ar_workspace: FinalizePushWorkspace | None = None,
     ) -> torch.Tensor:
+        if self._fused_moe_eligible(
+            hidden_states, topk_ids, post_expert_norm, pre_expert_norm
+        ):
+            return self._forward_fused(
+                hidden_states, topk_scores, topk_ids, pre_expert_norm
+            )
         if self.use_marlin:
             return self._forward_marlin(
                 hidden_states,

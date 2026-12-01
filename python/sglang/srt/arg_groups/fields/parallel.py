@@ -247,9 +247,29 @@ class Parallel(msgspec.Struct):
         "sequence-sharded activations with no extra communication volume. "
         "Prefill only; supports Qwen3 dense and Muse Spark ModelOpt NVFP4 with "
         "TP4/EP4 or TP8/EP8 with FlashInfer A2A or MegaMoE. "
-        "Muse Spark requires the FlashInfer TRT-LLM MoE runner and "
-        "NVLink/NVSwitch.",
+        "Muse Spark requires the FlashInfer TRT-LLM MoE runner, or the Marlin "
+        "runner without A2A, and NVLink/NVSwitch.",
     ] = False
+    layernorm_sp_min_tokens: A[
+        Optional[int],
+        Arg(
+            help=(
+                "With --enable-layernorm-sp, run a pass sequence-parallel only above "
+                "this token count; smaller passes take the replicated path, which can "
+                "be faster for small extends (follow-up turns, small chunks, cache "
+                "hits). Unset: every extend pass, or for Muse Spark on the Marlin MoE "
+                "runner 8192 or a higher floor, raised to a captured bucket. That "
+                "runner takes no value below the floor, the rows the custom "
+                "all-reduce's size limit holds (2048 at the default 16 MiB, 0 with it "
+                "disabled): up to that limit the replicated path can accumulate in "
+                "FP32 (tuned thresholds may stop it earlier); the sequence-parallel "
+                "path passes BF16 partials to NCCL. The crossover is "
+                "deployment-specific: measure a few pass sizes on both paths. Must be "
+                "a captured prefill CUDA graph bucket, or at or above the largest one."
+            ),
+            resolvable=True,
+        ),
+    ] = None
     enable_megamoe_for_layernorm_sp: A[
         bool,
         "Use fused MegaMoE for Muse Spark NVFP4 TP4/EP4 or TP8/EP8 LayerNorm-SP prefill, "

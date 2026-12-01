@@ -114,6 +114,22 @@ class Memory(msgspec.Struct):
         int,
         "The size of host KV cache memory pool in gigabytes. Overrides --hicache-ratio in either host memory mode.",
     ] = 0
+    hicache_swa_host_ratio: A[
+        Optional[float],
+        Arg(
+            help=(
+                "For a full + sliding-window model with an explicit --hicache-size: "
+                "split the host tiers as if the device pool had used this "
+                "--swa-full-tokens-ratio, while the device pool keeps the served "
+                "ratio. Unset keeps the stock split, which follows the device ratio. "
+                "A draft KV host sidecar has the full host tier's token capacity, so "
+                "a small device ratio otherwise grows the full tier and the sidecar "
+                "beyond what the same --hicache-size costs at the generic ratio. "
+                "Ignored unless it is above the realized device ratio."
+            ),
+            resolvable=True,
+        ),
+    ] = None
     hicache_host_memory_fraction: A[
         Optional[float],
         "Fraction of the available host memory, bounded by visible cgroup memory.max/memory.high or v1 memory limits (after a 10 GiB reserve) that the HiCache host pools of all ranks on this machine may use. Applies only when neither --hicache-ratio nor --hicache-size is set: the default ratio is then reduced until the pools fit. Lower it when several engines share a memory cgroup.",

@@ -123,6 +123,12 @@ from sglang.srt.model_executor.runner_utils.pool import (
     get_or_create_global_graph_capture_stream,
 )
 from sglang.srt.model_executor.runner_utils.prefill_graph import prefill_graph_scope
+from sglang.srt.model_executor.runner_utils.read_rows import (
+    attention_read_rows_layer_id,
+    fill_read_row_mask,
+    observes_every_row,
+    reads_beyond_last_rows,
+)
 from sglang.srt.model_executor.runner_utils.shared_read_event import (
     maybe_publish_prefill_shared_read_done,
 )
@@ -302,6 +308,10 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
     _backend_vote_prefill_cuda_graph = None
     _captured_attn_metadata_max_bs: Optional[int] = None
     dllm_attention = None
+    # Static [max_num_tokens] bool buffer behind ForwardBatch.read_row_mask.
+    _read_row_mask: Optional[torch.Tensor] = None
+    _attention_read_rows_layer: Optional[int] = None
+    _full_capture_stores_taps = False
 
     @property
     def _attn_backend_is_dsa(self) -> bool:
@@ -691,6 +701,22 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                 None,
             )
 
+        self._read_row_mask = self._create_read_row_mask(model_runner)
+        if (
+            self._read_row_mask is not None
+            and isinstance(self.backend, BreakableCudaGraphBackend)
+            and not self.backend._debug_eager
+        ):
+            self._attention_read_rows_layer = attention_read_rows_layer_id(
+                model_runner=model_runner, layer_model=self.layer_model
+            )
+        # FULL hidden capture stores DFLASH's taps of earlier layers, unless
+        # capture-only aux mode also keeps every final row.
+        self._full_capture_stores_taps = self._read_row_mask is not None and (
+            model_runner.spec_aux_config.dflash_use_aux_hidden_state
+            and get_exec().features.aux_hidden_state_capture is None
+        )
+
         # --- aiter chip info pre-warming (AMD) -------------------------
         maybe_pre_warm_aiter_chip_info()
 
@@ -701,6 +727,24 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
 
         self.raw_num_tokens = 0
         self.raw_bs = 0
+
+    def _create_read_row_mask(
+        self, model_runner: ModelRunner
+    ) -> Optional[torch.Tensor]:
+        """The static row mask for a layer model that skips unread rows, else None."""
+        skips_unread_rows = getattr(self.layer_model, "skips_unread_rows", None)
+        if (
+            skips_unread_rows is None
+            or not skips_unread_rows()
+            or self._prefill_static_buffers is None
+            or self.enable_cp_bcg_capture
+            or not model_runner.is_generation
+            or self.enable_lora
+            or get_exec().overlap.enable_two_batch_overlap
+            or observes_every_row()
+        ):
+            return None
+        return torch.ones((self.max_num_tokens,), dtype=torch.bool, device=self.device)
 
     def _is_mamba_track_enabled(self) -> bool:
         return get_exec().mamba.enable_mamba_extra_buffer and (
@@ -1570,6 +1614,10 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             s["orig_seq_lens"][:bs].copy_(shape_inputs["orig_seq_lens"])
             for name in _PREFILL_STATIC_FIELDS:
                 shape_inputs[name] = s[name][:bs]
+        # Capture reads the mask at its static address, with every row read.
+        read_row_mask = None
+        if self._read_row_mask is not None:
+            read_row_mask = self._read_row_mask[:num_tokens].fill_(True)
 
         registry = self.buffer_registry
 
@@ -1665,6 +1713,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                 full_prefill_cuda_graph_capture=(
                     self.prefill_backend_name == Backend.FULL
                 ),
+                read_row_mask=read_row_mask,
             )
             self.model_runner.kv_index_translator.bind_runner_slots(forward_batch)
             ngram_manager = self.model_runner.ngram_embedding_manager
@@ -2110,6 +2159,37 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                 for name in ("mamba_track_mask", "mamba_track_indices"):
                     if registry.has_slot(name):
                         registry.get_slot(name).buffer[bs:r].zero_()
+        static_forward_batch.attention_read_rows_layer = None
+        static_forward_batch.attention_read_rows = None
+        if self._read_row_mask is not None:
+            # Judged on the live batch: the static view drops some reader fields.
+            reason = reads_beyond_last_rows(
+                forward_batch,
+                num_tokens=num_tokens,
+                full_capture_stores_taps=self._full_capture_stores_taps,
+            )
+            static_forward_batch.read_row_mask = self._read_row_mask[:static_num_tokens]
+            rows = (
+                torch.cumsum(input=forward_batch.extend_seq_lens, dim=0) - 1
+                if reason is None
+                else None
+            )
+            fill_read_row_mask(
+                mask=static_forward_batch.read_row_mask,
+                forward_batch=forward_batch,
+                num_tokens=num_tokens,
+                last_rows_only=reason is None,
+                rows=rows,
+            )
+            if (
+                reason is None
+                and self._attention_read_rows_layer is not None
+                and forward_batch.forward_mode == ForwardMode.EXTEND
+            ):
+                static_forward_batch.attention_read_rows_layer = (
+                    self._attention_read_rows_layer
+                )
+                static_forward_batch.attention_read_rows = rows
 
         # Refresh the static buffer the captured graph reads from.
         if (

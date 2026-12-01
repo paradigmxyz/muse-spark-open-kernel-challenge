@@ -330,6 +330,18 @@ register_kernel(
     )
 )
 
+# Marlin-packed NVFP4 experts on Hopper wgmma.
+for _fn in ("moe_wgmma_plan", "moe_wgmma_rows", "moe_wgmma_gemm"):
+    register_kernel(
+        KernelSpec(
+            op=f"moe.{_fn}",
+            backend=KernelBackend.JIT,
+            target=f"sglang.kernels.ops.moe.moe_wna16_wgmma:{_fn}",
+            capabilities=frozenset({CapabilityRequirement.cuda((9, 0), (9, 0))}),
+        )
+    )
+del _fn
+
 # Muse Spark routing, built per layer: inventoried through its class methods.
 for _bk in ("torch", "jit", "triton"):
     register_kernel(
@@ -342,6 +354,15 @@ for _bk in ("torch", "jit", "triton"):
         )
     )
 del _bk
+# Muse Spark's fused NVFP4 experts on Hopper, selected per layer by the experts.
+register_kernel(
+    KernelSpec(
+        op="moe.muse_spark_fp4_moe",
+        backend=KernelBackend.JIT,
+        target="sglang.kernels.ops.moe.muse_spark_fp4_moe:muse_spark_fp4_moe",
+        capabilities=frozenset({CapabilityRequirement.cuda((9, 0), (9, 0))}),
+    )
+)
 register_kernel(
     KernelSpec(
         op="moe.muse_spark_post_expert_finalize",
