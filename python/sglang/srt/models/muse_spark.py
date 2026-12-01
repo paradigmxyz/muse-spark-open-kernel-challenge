@@ -41,6 +41,7 @@ from sglang.kernels.ops.layernorm.muse_spark_norm_residual import (
 from sglang.kernels.ops.moe.muse_spark_routing import (
     FusedMuseSparkRouting,
 )
+from sglang.srt import okc
 from sglang.srt.configs.muse_spark import (
     MuseSparkTextConfig,
     should_skip_weight_loading,
@@ -48,6 +49,7 @@ from sglang.srt.configs.muse_spark import (
 from sglang.srt.distributed import tensor_model_parallel_all_reduce
 from sglang.srt.environ import envs
 from sglang.srt.layers import layernorm_sp
+from sglang.srt.layers import muse_spark_sp
 from sglang.srt.layers.attention.trtllm_mha_backend import TRTLLMHAAttnBackend
 from sglang.srt.layers.aux_hidden_states import pack_aux_hidden_states
 from sglang.srt.layers.communication.muse_spark_gemm_ag import (
@@ -95,6 +97,8 @@ from sglang.srt.model_executor.forward_context import (
     get_token_to_kv_pool,
 )
 from sglang.srt.model_loader.weight_utils import default_weight_loader
+from sglang.srt.okc import attn as okc_attn
+from sglang.srt.okc import layer as okc_layer
 from sglang.srt.runtime_context import get_forward, get_memory, get_parallel
 from sglang.srt.state_capturer.routed_experts import get_global_experts_capturer
 from sglang.srt.utils import add_prefix, is_cpu, use_intel_amx_backend
@@ -410,6 +414,21 @@ class MuseSpark1xAttention(nn.Module):
         if hidden_states.shape[0] == 0:
             return hidden_states
         qkv, _ = self.qkv_proj(hidden_states)
+        output, _ = self.o_proj(self.gated_attention(positions, qkv, forward_batch))
+        return output
+
+    def gated_attention(
+        self,
+        positions: torch.Tensor,
+        qkv: torch.Tensor,
+        forward_batch: ForwardBatch,
+    ) -> torch.Tensor:
+        """Everything between the QKV and output projections: QK norm (and RoPE)
+        with the KV store, attention, then the output norm and gate."""
+        if forward_batch.forward_mode.is_target_verify() and self.use_o_gate:
+            out = okc_attn.verify(self, qkv, forward_batch)
+            if out is not None:
+                return out
         split_sizes = [self.q_size, self.kv_size, self.kv_size]
         if self.use_o_gate:
             q, k, v, o_gate = qkv.split(split_sizes + [self.q_size], dim=-1)
@@ -432,9 +451,7 @@ class MuseSpark1xAttention(nn.Module):
         if self.rotary_emb is not None and not fuse_rope:
             q, k = self.rotary_emb(positions, q, k)
         output = self.attn(q, k, v, forward_batch, save_kv_cache=kv_store is None)
-        output = self._fused_o_norm_gate(output, o_gate)
-        output, _ = self.o_proj(output)
-        return output
+        return self._fused_o_norm_gate(output, o_gate)
 
 
 class MuseSpark1xMLP(nn.Module):
@@ -893,6 +910,8 @@ class MuseSpark1xMoE(nn.Module):
         router_logits: torch.Tensor,
     ) -> torch.Tensor:
         """Return combined source-token shards, before the nonlinear FFN tail."""
+        if muse_spark_sp.armed():
+            return muse_spark_sp.experts(self, expert_input, topk_scores, topk_ids)
         if self.pre_expert_norm is not None:
             expert_input = self.pre_expert_norm(expert_input)
         if self.use_megamoe:
@@ -1014,6 +1033,8 @@ class MuseSpark1xDecoderLayer(nn.Module):
         forward_batch: ForwardBatch,
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
         """Returns the updated residual stream and the next layer's attention input."""
+        if okc_layer.use(self, forward_batch, attn_input.shape[0]):
+            return okc_layer.forward(self, positions, stream, attn_input, forward_batch)
         attn_output = self.self_attn(positions, attn_input, forward_batch)
         router_dtype = self._router_dtype
         if router_dtype is not None and _use_split_bf16_router(attn_output.shape[0]):
@@ -1187,6 +1208,7 @@ class MuseSpark1xModel(nn.Module):
                 )
                 for moe_layer in moe_layers:
                     moe_layer.set_sp_dispatcher(self._sp_moe_dispatcher)
+        muse_spark_sp.init(self.layers)
         self.norm = MuseSpark1xRMSNorm(
             config.hidden_size,
             eps=config.rms_norm_eps,
@@ -1210,7 +1232,9 @@ class MuseSpark1xModel(nn.Module):
         )
         if input_embeds is None and self.embed_norm is not None:
             hidden_states = self.embed_norm(hidden_states)
-        sp_active = layernorm_sp.runs_sp(forward_batch.forward_mode)
+        sp_active = layernorm_sp.runs_sp(
+            forward_batch.forward_mode, hidden_states.shape[0]
+        )
         get_forward().set("sp_active", sp_active)
         if sp_active:
             hidden_states = layernorm_sp.sp_entry_scatter(hidden_states)
@@ -1259,6 +1283,7 @@ class MuseSparkTextForCausalLM(nn.Module):
         prefix: str = "",
     ):
         super().__init__()
+        okc.start()  # compile the okc kernels in the background during weight loading
         if getattr(config, "inference_moe_w13_interleaved", False):
             raise ValueError("Interleaved expert checkpoints are not supported")
         quant_name = _quantization_name(quant_config)
@@ -1300,15 +1325,15 @@ class MuseSparkTextForCausalLM(nn.Module):
         aux_hidden_states = None
         if self.capture_aux_hidden_states:
             hidden_states, aux_hidden_states = hidden_states
+        num_tokens = (
+            input_ids.shape[0] if input_ids is not None else input_embeds.shape[0]
+        )
         if aux_hidden_states is not None and layernorm_sp.runs_sp(
-            forward_batch.forward_mode
+            forward_batch.forward_mode, num_tokens
         ):
             # DFLASH consumes every prompt token in replicated token order.
             # Gather the taps before logits pruning applies full-token indices;
             # FULL capture also needs the entry-scatter padding removed.
-            num_tokens = (
-                input_ids.shape[0] if input_ids is not None else input_embeds.shape[0]
-            )
             # Pack while sequence-sharded so the logits processor does not
             # duplicate the full replicated draft context with torch.cat.
             # Release the tap list before allocating the gathered output.
@@ -1323,7 +1348,7 @@ class MuseSparkTextForCausalLM(nn.Module):
         if (
             input_ids is None
             and input_embeds is not None
-            and layernorm_sp.runs_sp(forward_batch.forward_mode)
+            and layernorm_sp.runs_sp(forward_batch.forward_mode, num_tokens)
         ):
             hidden_states = layernorm_sp.sp_exit_gather(
                 hidden_states, num_tokens=input_embeds.shape[0]
@@ -1519,6 +1544,17 @@ class MuseSparkTextForCausalLM(nn.Module):
             expert_id=expert_id,
         )
         return True
+
+    def precompile_kernels_after_loading(self) -> None:
+        """Wait for the okc kernel builds, then prepare their scratch buffers and
+        weights before KV-cache sizing and CUDA graph capture."""
+        layers = getattr(self.model.language_model, "layers", None)
+        if layers is None:  # encoder-only disaggregation: no decoder layers to prepare
+            return
+        if not any(okc.wait_all().values()):
+            return  # no supported extensions: do not initialize CUDA scratch
+        okc_attn.prepare(torch.device("cuda", torch.cuda.current_device()))
+        okc_layer.process_weights(layers)
 
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):
         params = dict(self.named_parameters())

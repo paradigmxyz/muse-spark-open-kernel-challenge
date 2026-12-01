@@ -1,0 +1,20 @@
+{
+  "build": {
+    "timeout_s": 300,
+    "cuda_cflags": ["-O3", "-std=c++20", "-gencode=arch=compute_90a,code=sm_90a", "--expt-relaxed-constexpr", "-lineinfo"],
+    "cflags": ["-O3", "-std=c++20"]
+  },
+  "modules": {
+    "moe": {"sources": ["moe_dec.cu", "moe_pf.cu", "moe_bind.cpp"]},
+    "attn": {"sources": ["attn_verify.cu", "attn_bind.cpp"]},
+    "layer": {"sources": ["layer.cu"]}
+  },
+  "features": {
+    "moe": {"enabled": true, "module": "moe"},
+    "attn_verify": {"enabled": true, "module": "attn"},
+    "layer_verify": {"enabled": true, "module": "layer", "max_tokens": 256},
+    "layer_proj": {"enabled": true, "module": "layer", "weights": ["qkv", "pooler"]},
+    "layer_boundary": {"enabled": true, "module": "layer"},
+    "layer_router": {"enabled": true, "module": "layer"}
+  }
+}

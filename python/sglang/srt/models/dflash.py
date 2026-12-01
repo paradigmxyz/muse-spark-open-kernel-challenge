@@ -839,6 +839,28 @@ class DFlashDraftModel(nn.Module):
                 "This usually means the target model is capturing a different number of layer features than "
                 "the draft checkpoint/config expects."
             )
+        # Plain FC and RMSNorm are row-local. For long replicated TP inputs,
+        # project disjoint rows and gather the narrower result in token order.
+        rows = target_hidden.shape[0]
+        if (
+            not self.quantizable
+            and rows >= 1024
+            and torch.is_inference_mode_enabled()
+            and torch.distributed.is_initialized()
+        ):
+            parallel = get_parallel()
+            if (
+                parallel.tp_size > 1
+                and parallel.attn_tp_size == parallel.tp_size
+                and not parallel.attn_dp_enabled
+                and parallel.attn_cp_size == parallel.pp_size == 1
+                and rows % parallel.tp_size == 0
+                and rows // parallel.tp_size >= 128
+            ):
+                group = parallel.tp_group
+                count = rows // parallel.tp_size
+                local = target_hidden.narrow(0, group.rank_in_group * count, count)
+                return group.all_gather(self.hidden_norm(self.fc(local)), dim=0)
         projected = self.fc(target_hidden)
         if self.quantizable:
             projected = projected[0]
