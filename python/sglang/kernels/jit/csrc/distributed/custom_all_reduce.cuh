@@ -136,7 +136,27 @@ struct MultiCastImpl {
 
 #define ALL_REDUCE_KERNEL __global__ __launch_bounds__(1024, 1)
 
-template <typename T, uint32_t kWorldSize, bool kUsePDL>
+/// One 16-byte store the NVSwitch fans out to the same address on every rank (relaxed.sys, like the unicast ones).
+template <typename V>
+SGL_DEVICE void st_multimem_relaxed_sys_16B(const V& x, void* mc_addr, int64_t vec_offset) {
+#if SGL_ARCH_HOPPER_OR_GREATER
+  static_assert(sizeof(V) == 16);
+  const auto v = *reinterpret_cast<const uint4*>(&x);
+  mc_addr = static_cast<uint8_t*>(mc_addr) + vec_offset * 16;
+  asm volatile("multimem.st.relaxed.sys.global.v4.f32 [%0], {%1, %2, %3, %4};" ::"l"(mc_addr),
+               "r"(v.x),
+               "r"(v.y),
+               "r"(v.z),
+               "r"(v.w)
+               : "memory");
+#else
+  assert(false && "multimem store is only supported on Hopper or later architecture");
+#endif
+}
+
+/// kMulticast: one multimem.st per vector into slot `rank` of every rank's push workspace replaces the
+/// kWorldSize unicast stores; the receive side, and so the result, is unchanged.
+template <typename T, uint32_t kWorldSize, bool kUsePDL, bool kMulticast = false>
 ALL_REDUCE_KERNEL void all_reduce_1shot_push_kernel(const __grid_constant__ AllReducePushParams<kWorldSize> params) {
   using namespace device;
   constexpr uint32_t kVecSize = 16 / (sizeof(T) * 2);
@@ -165,10 +185,15 @@ ALL_REDUCE_KERNEL void all_reduce_1shot_push_kernel(const __grid_constant__ AllR
     push_ptrs[i] = epoch.slot_ptr(/*dst=*/i, /*src=*/r);
   }
 
+  [[maybe_unused]] void* const mc_ptr = kMulticast ? params.ws.mc_workspace + epoch.slot_offset(/*src=*/r) : nullptr;
   for (auto vid = global_tid; vid < num_vecs; vid += num_threads) {
     vec_t vec;
     vec.load(params.input, vid);
     Lamport::clear_pos_zero(vec.data());
+    if constexpr (kMulticast) {
+      st_multimem_relaxed_sys_16B(vec, mc_ptr, vid);
+      continue;
+    }
 #pragma unroll
     for (uint32_t i = 0; i < kWorldSize; ++i) {
       ptx::st_relaxed_16B(vec, push_ptrs[i], vid);
@@ -439,9 +464,10 @@ struct AllReduceKernel {
     const auto use_graph = graph_params_opt.has_value();
 
     if (algo == "1shot_push" || algo == "2shot_push") {
-      CHECK_HOST(!use_graph && !use_multicast);
       const auto& push = comm.get_push_obj();
       const auto two_shot = algo == "2shot_push";
+      // multicast push: 1shot only, needs the plane's multicast VA
+      CHECK_HOST(!use_graph && (!use_multicast || (!two_shot && push.mc_workspace != nullptr)));
       const auto chunk_vecs = div_ceil(num_vecs, kWorldSize);
       Tensor out = ffi::empty_like(in);
       const auto params = PushParams{
@@ -451,8 +477,9 @@ struct AllReduceKernel {
           .rank = push.rank,
           .ws = push.get_workspace<kWorldSize>(two_shot ? int64_t{2} * chunk_vecs * 16 : nbytes),
       };
-      const auto kernel = two_shot ? all_reduce_2shot_push_kernel<T, kWorldSize, kUsePDL>
-                                   : all_reduce_1shot_push_kernel<T, kWorldSize, kUsePDL>;
+      const auto kernel = two_shot        ? all_reduce_2shot_push_kernel<T, kWorldSize, kUsePDL>
+                          : use_multicast ? all_reduce_1shot_push_kernel<T, kWorldSize, kUsePDL, true>
+                                          : all_reduce_1shot_push_kernel<T, kWorldSize, kUsePDL>;
       // the grid is bound to the counter array and must stay constant
       auto block_size = choose_block_size(num_vecs);
       if (two_shot) {

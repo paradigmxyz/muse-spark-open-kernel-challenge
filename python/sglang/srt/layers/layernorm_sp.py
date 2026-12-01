@@ -67,6 +67,13 @@ def initialize_layernorm_sp(*, model_config) -> None:
         and architectures
         and architectures[0] in SP_SUPPORTED_ARCHITECTURES
     )
+    if get_flags().sp.enabled and _HAS_TORCH_SYMM_MEM_FUSED:
+        # torch's reduce-scatter compiles its final reduction once per prefill size.
+        from sglang.kernels.ops.communication.symm_mem_reduce_partials import (
+            install_runtime_size_reduce_partials,
+        )
+
+        install_runtime_size_reduce_partials(get_parallel().tp_group.world_size)
 
 
 def layernorm_sp_enabled() -> bool:
@@ -196,6 +203,12 @@ def sp_fused_matmul_eligible(linear) -> bool:
         or linear.bias is not None
     ):
         return False
+    # NCCL below the linear's _sp_symm_mem_min_tokens and, for symm-mem capture-unsafe linears, in captured graphs.
+    if sp_num_tokens() < getattr(linear, "_sp_symm_mem_min_tokens", 0) or (
+        not getattr(linear, "_sp_symm_mem_capture_safe", True)
+        and torch.cuda.is_current_stream_capturing()
+    ):
+        return False
     from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
 
     if not isinstance(linear.quant_method, UnquantizedLinearMethod):
@@ -241,6 +254,115 @@ def column_parallel_g_matmul(
     return linear.quant_method.apply(linear, gathered, bias)
 
 
+def _uses_a2a(linear) -> bool:
+    min_tokens = getattr(linear, "_sp_a2a_min_tokens", None)
+    return (
+        min_tokens is not None
+        and hasattr(linear, "_sp_a2a_peers")
+        and sp_num_tokens() >= min_tokens
+        and sp_fused_matmul_eligible(linear)
+    )
+
+
+def share_a2a_weights(linears) -> None:
+    """Move row-parallel weights into one symmetric buffer (one signal pad and 2 MB rounding, not one per weight) so
+    prefetch_a2a_weight can pull the peers' shards with the copy engines: no SMs and, the weights being static, no
+    barriers."""
+    import torch.distributed._symmetric_memory as symm_mem
+
+    group, w = get_parallel().tp_group, linears[0].weight
+    ends = torch.tensor([x.weight.numel() for x in linears]).cumsum(0).tolist()
+    buf = symm_mem.empty(ends[-1], dtype=w.dtype, device=w.device)
+    handle = symm_mem.rendezvous(buf, group.device_group.group_name)
+    peers = [handle.get_buffer(p, buf.shape, w.dtype) for p in range(group.world_size)]
+    for x, end in zip(linears, ends):
+        part, shape = slice(end - x.weight.numel(), end), x.weight.shape
+        buf[part].view(shape).copy_(x.weight)
+        x.weight.data, x._sp_a2a_handle = buf[part].view(shape), handle
+        x._sp_a2a_peers = [peer[part].view(shape) for peer in peers]
+
+
+_a2a_stream: Optional[torch.cuda.Stream] = None
+
+
+def _pull_2d(
+    dst: torch.Tensor, dst_pitch: int, src_ptr: int, src_pitch: int, rows: int
+):
+    """Copy-engine copy of rows x dst.shape[-1] elements from a peer pointer (no SMs)."""
+    from cuda.bindings import runtime as cudart
+
+    width = dst.shape[-1] * dst.element_size()
+    (err,) = cudart.cudaMemcpy2DAsync(
+        dst.data_ptr(), dst_pitch, src_ptr, src_pitch, width, rows,
+        cudart.cudaMemcpyKind.cudaMemcpyDeviceToDevice, _a2a_stream.cuda_stream,
+    )  # fmt: skip
+    assert err == cudart.cudaError_t.cudaSuccess, err
+
+
+def prefetch_a2a_weight(linear) -> None:
+    """Start gathering the full weight [N, tp * K] for the all-to-all g-bar path on a
+    side stream (copy-engine pulls), overlapping the kernels issued before it."""
+    global _a2a_stream
+    group = get_parallel().tp_group
+    if not (get_forward().sp_active and group.world_size > 1 and _uses_a2a(linear)):
+        return
+    _a2a_stream = _a2a_stream or torch.cuda.Stream()
+    n, k = linear.weight.shape
+    full = linear.weight.new_empty((n, k * group.world_size))
+    _a2a_stream.wait_stream(torch.cuda.current_stream())
+    rank, pitch = group.rank_in_group, full.stride(0) * full.element_size()
+    # The local block takes SMs: copy it on this stream now, before the attention.
+    full[:, rank * k : (rank + 1) * k].copy_(linear.weight)
+    for step in range(1, group.world_size):  # staggered: each rank serves one reader
+        p = (rank + step) % group.world_size
+        dst = full[:, p * k : (p + 1) * k]
+        _pull_2d(
+            dst, pitch, linear._sp_a2a_peers[p].data_ptr(), k * full.element_size(), n
+        )
+    done = torch.cuda.Event()
+    done.record(_a2a_stream)
+    linear._sp_a2a_weight = (full, done)
+
+
+def _a2a_gbar_matmul(linear, x: torch.Tensor) -> torch.Tensor:
+    """g-bar as an all-to-all of the input + one GEMM with the gathered weight.
+
+    Rank d pulls every rank's input columns for its own rows (copy engines, through
+    torch's symmetric workspace; no NCCL p2p buffers), so each output is one full-K
+    dot product. The weight comes from prefetch_a2a_weight, ideally issued earlier.
+    """
+    from torch.distributed._symmetric_memory import get_symm_mem_workspace
+
+    group = get_parallel().tp_group
+    tp, rank = group.world_size, group.rank_in_group
+    pending, linear._sp_a2a_weight = getattr(linear, "_sp_a2a_weight", None), None
+    if pending is None:
+        prefetch_a2a_weight(linear)
+        pending, linear._sp_a2a_weight = linear._sp_a2a_weight, None
+    rows, k = x.shape[0] // tp, x.shape[1]
+    size = x.element_size()
+    symm = get_symm_mem_workspace(group.device_group.group_name, x.numel() * size)
+    symm.get_buffer(rank, x.shape, x.dtype).copy_(x)
+    symm.barrier(channel=0)  # every rank's input is in its workspace
+    x_full = x.new_empty((rows, tp * k))
+    x_full[:, rank * k : (rank + 1) * k].copy_(x[rank * rows : (rank + 1) * rows])
+    main = torch.cuda.current_stream()
+    _a2a_stream.wait_stream(main)
+    for step in range(1, tp):
+        p = (rank + step) % tp
+        src = symm.get_buffer(p, x.shape, x.dtype).data_ptr() + rank * rows * k * size
+        _pull_2d(x_full[:, p * k : (p + 1) * k], tp * k * size, src, k * size, rows)
+    pulled = torch.cuda.Event()
+    pulled.record(_a2a_stream)
+    with torch.cuda.stream(_a2a_stream):
+        symm.barrier(channel=0)  # peers are done reading this rank's workspace
+    main.wait_event(pending[1])
+    main.wait_event(pulled)
+    out = torch.mm(x_full, pending[0].t())
+    main.wait_stream(_a2a_stream)
+    return out
+
+
 def row_parallel_gbar_matmul(linear, input_: torch.Tensor, bias) -> torch.Tensor:
     """Megatron SP g-bar for a RowParallelLinear participant (o_proj / down).
 
@@ -271,6 +393,8 @@ def row_parallel_gbar_matmul(linear, input_: torch.Tensor, bias) -> torch.Tensor
                 get_parallel().tp_group.device_group,
                 workspace=sp_collective_gemm_workspace,
             )
+        if _uses_a2a(linear):
+            return _a2a_gbar_matmul(linear, x)
         group_name = get_parallel().tp_group.device_group.group_name
         return torch.ops.symm_mem.fused_matmul_reduce_scatter(
             x,

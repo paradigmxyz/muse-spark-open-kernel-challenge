@@ -43,6 +43,22 @@ if TYPE_CHECKING:
 # Cap on the batched-expert intermediate, in elements (64 MiB at bf16).
 _EXPERT_GROUP_ELEMS = 32 << 20
 
+# From this many tokens the experts run as grouped BF16 GEMMs (~690 vs ~300 TFLOPS
+# for Triton on H100), keeping only the local routes' intermediates.
+_GROUPED_PREFILL_MIN_TOKENS = 4096
+
+
+def _grouped_prefill_supported(num_tokens: int, like: torch.Tensor) -> bool:
+    return (
+        num_tokens >= _GROUPED_PREFILL_MIN_TOKENS
+        and like.is_cuda
+        and like.dtype == torch.bfloat16
+        and torch.version.hip is None
+        and torch.cuda.get_device_capability(like.device)[0] == 9
+        and hasattr(torch, "_grouped_mm")
+        and not torch.cuda.is_current_stream_capturing()
+    )
+
 # BlockMajorK blocks along K in 128-*byte* units, and the row shuffle is defined
 # on the weight's byte view; both helpers therefore run over a uint8 view.
 _EPILOGUE_TILE_M = 128
@@ -395,6 +411,10 @@ class MuseSpark1xBf16Experts(nn.Module):
                 packed_topk_ids,
                 ar_workspace=ar_workspace,
             )
+        if self.uses_grouped_prefill(hidden_states.shape[0], hidden_states):
+            return self._forward_grouped(
+                hidden_states, topk_scores, topk_ids, post_expert_norm
+            )
         if self.use_triton:
             return self._forward_triton(
                 hidden_states, topk_scores, topk_ids, post_expert_norm
@@ -502,6 +522,74 @@ class MuseSpark1xBf16Experts(nn.Module):
             ar_workspace=ar_workspace,
         )
         return output.to(hidden_states.dtype)
+
+    def uses_grouped_prefill(self, num_tokens: int, like: torch.Tensor) -> bool:
+        """Whether ``forward`` takes the grouped GEMM path for this batch."""
+        return self.use_triton and self.top_k == 8 and _grouped_prefill_supported(num_tokens, like)
+
+    def _forward_grouped(
+        self,
+        hidden_states: torch.Tensor,
+        topk_scores: torch.Tensor,
+        topk_ids: torch.Tensor,
+        post_expert_norm: Optional[nn.Module],
+    ) -> torch.Tensor:
+        """Two grouped BF16 GEMMs over the local routes sorted by expert."""
+        from sglang.kernels.ops.activation.activation import silu_and_mul
+
+        num_tokens = hidden_states.shape[0]
+        topk = topk_ids.shape[1]
+        num_experts = self.num_local_experts
+        offset = self.local_expert_offset
+        flat_ids = topk_ids.reshape(-1)
+        expert_key = torch.where(
+            (flat_ids >= offset) & (flat_ids < offset + num_experts),
+            flat_ids - offset,
+            torch.full_like(flat_ids, num_experts),
+        )
+        expert_key, order = torch.sort(expert_key, stable=True)
+        counts = torch.zeros(
+            num_experts + 1, dtype=torch.int64, device=expert_key.device
+        ).scatter_add_(
+            0,
+            expert_key.long(),
+            torch.ones(expert_key.shape, dtype=torch.int64, device=expert_key.device),
+        )[:num_experts]
+        # Local routes sort first; their count (kept on the device up to 8192 tokens) sizes the buffers below.
+        sync_free = num_tokens <= 8192
+        num_active = counts.sum() if sync_free else int(counts.sum().item())
+        slot_rows = torch.empty_like(order)
+        slot_rows[order] = torch.arange(
+            order.numel(), dtype=order.dtype, device=order.device
+        )
+        slot_rows = torch.where(
+            slot_rows < num_active, slot_rows, torch.full_like(slot_rows, -1)
+        ).view(num_tokens, topk)
+        if sync_free or num_active:
+            offsets = torch.cumsum(counts, 0, dtype=torch.int32)
+            selected = hidden_states.index_select(0, (order if sync_free else order[:num_active]) // topk)
+            gate_up = torch._grouped_mm(
+                selected, self.gate_up_proj.transpose(1, 2), offs=offsets
+            )
+            del selected
+            activation = silu_and_mul(gate_up)
+            del gate_up
+            expert_output = torch._grouped_mm(
+                activation, self.down_proj.transpose(1, 2), offs=offsets
+            )
+        else:
+            expert_output = hidden_states.new_empty((0, self.expert_hidden_size))
+
+        weight, eps, weight_first = self._finalize_norm_params(post_expert_norm)
+        return fused_post_expert_norm_weighted_sum(
+            expert_output,
+            topk_scores,
+            norm_weight=weight,
+            eps=eps,
+            weight_first=weight_first,
+            apply_norm=post_expert_norm is not None,
+            slot_rows=slot_rows,
+        ).to(hidden_states.dtype)
 
     def _forward_triton(
         self,

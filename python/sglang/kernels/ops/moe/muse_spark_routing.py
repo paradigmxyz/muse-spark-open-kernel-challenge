@@ -132,6 +132,11 @@ def fused_muse_spark_routing_kernel_topk8(
                 topk_ids_ptr + token_id * stride_im + pad_k * stride_ik,
                 tl.full((8,), -1, tl.int32),
             )
+            # Zero weights: finalizers that sum every slot must not read NaN garbage.
+            tl.store(
+                topk_weights_ptr + token_id * stride_wm + pad_k * stride_wk,
+                tl.zeros((8,), tl.float32),
+            )
             if HAS_PACKED:
                 tl.store(
                     packed_ptr + token_id * stride_pm + pad_k,
@@ -336,6 +341,10 @@ def fused_muse_spark_routing_kernel(
             tl.store(
                 topk_ids_ptr + token_id * stride_im + pad_k * stride_ik,
                 tl.full((TOPK,), -1, tl.int32),
+            )
+            tl.store(
+                topk_weights_ptr + token_id * stride_wm + pad_k * stride_wk,
+                tl.zeros((TOPK,), tl.float32),
             )
             return
 
@@ -726,6 +735,35 @@ class FusedMuseSparkRouting(BaseFusedOp):
         # Set per-forward by MuseSparkMoE.forward; reset to None otherwise so
         # backends that don't expect -1 expert ids never see them.
         self.num_valid_tokens: Optional[torch.Tensor] = None
+        # Optional int32 route counter per emitted id (-1 routes add nothing).
+        self.expert_load: Optional[torch.Tensor] = None
+        # (block_size_m, align_num_experts, inactive_prefix) for Marlin tables, or None.
+        self.marlin_align_config: Optional[tuple] = None
+        self._marlin_align = None
+        self._align_ticket: Optional[torch.Tensor] = None
+
+    def set_marlin_align(self, config: Optional[tuple]) -> None:
+        """Request (or clear with ``None``) the Marlin route tables for the next call."""
+        self.marlin_align_config = config
+        self._marlin_align = None
+
+    def take_marlin_align(self):
+        """``MarlinRouteAlignment`` emitted by the last call, or None."""
+        out, self._marlin_align = self._marlin_align, None
+        return out
+
+    def set_expert_load(self, expert_load: Optional[torch.Tensor]) -> None:
+        """Set (or clear with ``None``) the per-expert route counter."""
+        self.expert_load = expert_load
+
+    def _count_expert_load(self, topk_ids: torch.Tensor) -> None:
+        # Unfused paths; the JIT kernel counts in place. Invalid ids add 0 at slot 0.
+        if self.expert_load is None:
+            return
+        ids = topk_ids.reshape(-1).long()
+        self.expert_load.scatter_add_(
+            0, ids.clamp(min=0), (ids >= 0).to(self.expert_load.dtype)
+        )
 
     def set_local_expert_mapping(self, mapping: Optional[torch.Tensor]) -> None:
         """Set the local expert mapping table for EP global→local remapping."""
@@ -773,7 +811,9 @@ class FusedMuseSparkRouting(BaseFusedOp):
         """Fused JIT CUDA kernel implementation."""
         assert renormalize, "MuseSpark routing requires renormalize=True"
         from sglang.kernels.ops.moe.muse_spark_routing_jit import (
+            fused_muse_spark_routing_align_jit,
             fused_muse_spark_routing_jit,
+            routing_align_supported,
         )
 
         # See forward_triton: the SoL buffer is written by the router itself.
@@ -788,6 +828,44 @@ class FusedMuseSparkRouting(BaseFusedOp):
             if want_packed
             else None
         )
+        # The align ticket must hold 0 before its first launch: allocate it on the first
+        # call outside capture (a captured zeros runs only on replay); no tables until then.
+        if self._align_ticket is None and not torch.cuda.is_current_stream_capturing():
+            self._align_ticket = torch.zeros(1, dtype=torch.int32, device=gating.device)
+        align_cfg = self.marlin_align_config
+        self._marlin_align = None
+        if (
+            align_cfg is not None
+            and self._align_ticket is not None
+            and routing_align_supported(gating.shape[0], topk, align_cfg[1])
+        ):
+            from sglang.srt.layers.muse_spark.muse_spark_fp4_moe import (
+                MarlinRouteAlignment,
+            )
+
+            block_size, align_num_experts, inactive_prefix = align_cfg
+            topk_weights, topk_ids, packed, tables = fused_muse_spark_routing_align_jit(
+                gating,
+                self.expert_bias,
+                topk,
+                self.route_scale,
+                router_output_multiplier=self.router_output_multiplier,
+                router_score_normalization=self.router_score_normalization,
+                router_score_division_eps=self.router_score_division_eps,
+                block_size=block_size,
+                align_num_experts=align_num_experts,
+                write_inactive_prefix_count=inactive_prefix,
+                topk_ids=cap,
+                local_expert_mapping=self.local_expert_mapping,
+                num_valid_tokens=self.num_valid_tokens,
+                packed_topk_ids=packed,
+                expert_load=self.expert_load,
+                ticket=self._align_ticket,
+            )
+            self._marlin_align = MarlinRouteAlignment(block_size, tables)
+            if want_packed:
+                return topk_weights, topk_ids, packed
+            return topk_weights, topk_ids
         topk_weights, topk_ids, packed = fused_muse_spark_routing_jit(
             gating,
             self.expert_bias,
@@ -800,6 +878,7 @@ class FusedMuseSparkRouting(BaseFusedOp):
             local_expert_mapping=self.local_expert_mapping,
             num_valid_tokens=self.num_valid_tokens,
             packed_topk_ids=packed,
+            expert_load=self.expert_load,
         )
         if want_packed:
             return topk_weights, topk_ids, packed
@@ -867,6 +946,7 @@ class FusedMuseSparkRouting(BaseFusedOp):
             topk_indices = torch.where(
                 pad_mask, torch.full_like(topk_indices, -1), topk_indices
             )
+        self._count_expert_load(topk_indices)
 
         if want_packed:
             return (
@@ -935,6 +1015,7 @@ class FusedMuseSparkRouting(BaseFusedOp):
             num_valid_tokens=self.num_valid_tokens,
             want_packed=want_packed,
         )
+        self._count_expert_load(topk_ids)
         if want_packed:
             return topk_weights, topk_ids, packed
         return topk_weights, topk_ids

@@ -264,9 +264,13 @@ def _sm107_configs(num_sm: int) -> dict[int, AllReduceConfig]:
 # SM90 (Hopper, H100/H200). Tuned on H200.
 @cache
 def _sm90_configs(num_sm: int) -> dict[int, AllReduceConfig]:
-    def config(world_size: int, *, graph: tuple, eager: tuple) -> AllReduceConfig:
+    def config(
+        world_size: int, *, graph: tuple, eager: tuple, graph_two_shot_push: int = 0
+    ) -> AllReduceConfig:
         return AllReduceConfig(
-            graph=_pack_heuristic(*graph),
+            graph=_pack_heuristic(*graph)._replace(
+                two_shot_push_threshold=int(graph_two_shot_push)
+            ),
             eager=_pack_heuristic(*eager),
             num_push_blocks=num_sm,
             num_pull_blocks=64,
@@ -304,10 +308,14 @@ def _sm90_configs(num_sm: int) -> dict[int, AllReduceConfig]:
             graph=(128.0 * KB, 128.0 * KB, 32.00 * MB, Range(1 * MB, 32 * MB)),
             eager=(128.0 * KB, 128.0 * KB, 32.00 * MB, Range(0, 32 * MB)),
         ),
+        # 8x H100 decode graphs: barrier-free 2shot_push beats 2shot_pull up to 4 MB
+        # (5.6 vs 12.1 us at 256 KB, 24.7 vs 27.0 us at 4 MB).
+        # 1shot push keeps its 128 KB edge, which the fused finalize + push AR follows.
         8: config(
             8,
             graph=(128.0 * KB, 128.0 * KB, 32.00 * MB, Range(512 * KB, 128 * MB)),
             eager=(128.0 * KB, 128.0 * KB, 128.0 * MB, Range(0, 128 * MB)),
+            graph_two_shot_push=4 * MB,
         ),
     }
 

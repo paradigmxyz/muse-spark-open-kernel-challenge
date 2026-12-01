@@ -51,8 +51,11 @@ SGL_DEVICE uint32_t begin_phase(const Params& params) {
 template <uint32_t kNLocal, int kNumThreads>
 SGL_DEVICE void push_local_slice(const Params& params, uint32_t half_off) {
   const uint32_t num_local = params.num_rows * kNLocal;
-  const uint32_t worker = blockIdx.x * kNumThreads + threadIdx.x;
-  const uint32_t stride = gridDim.x * kNumThreads * kVec;
+  // Several rows per block: 16 lanes push row by row, so early rows are normed while later ones arrive.
+  const uint32_t lanes = params.num_rows > gridDim.x ? 16 : kNumThreads;
+  if (threadIdx.x >= lanes) return;
+  const uint32_t worker = blockIdx.x * lanes + threadIdx.x;
+  const uint32_t stride = gridDim.x * lanes * kVec;
   for (uint32_t elem = worker * kVec; elem < num_local; elem += stride) {
     uint4 raw = *reinterpret_cast<const uint4*>(params.local + elem);
     uint32_t* w = reinterpret_cast<uint32_t*>(&raw);

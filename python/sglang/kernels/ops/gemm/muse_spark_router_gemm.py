@@ -8,6 +8,7 @@ import torch
 
 from sglang.kernels.jit.utils import (
     cache_once,
+    cuda_stubs_dir,
     is_arch_support_pdl,
     load_jit,
     make_cpp_args,
@@ -21,20 +22,29 @@ MAX_TOKENS = 8
 _SPLIT_K = 32
 _N_TILE = 64
 _THREADS = 256
+# H100: split 16 leaves the side-stream expert GEMM half the SMs (32 delayed it ~6 us);
+# 32-column x 128-thread tiles keep kPhases = 16 (same bits): 10.7 -> 8.8 us at T=8.
+_SM90_CONFIG = (16, 32, 128)  # (split_k, n_tile, threads)
 
 _workspaces: Dict[tuple, torch.Tensor] = {}
 
 
+def _config(device: torch.device) -> tuple[int, int, int]:
+    """(split_k, n_tile, threads) for ``device``."""
+    if torch.version.hip is None and torch.cuda.get_device_capability(device)[0] == 9:
+        return _SM90_CONFIG
+    return _SPLIT_K, _N_TILE, _THREADS
+
+
 @cache_once
-def _jit_module(max_tokens: int, hidden_size: int) -> Module:
-    args = make_cpp_args(
-        max_tokens, hidden_size, _SPLIT_K, _N_TILE, _THREADS, is_arch_support_pdl()
-    )
+def _jit_module(max_tokens: int, hidden_size: int, config: tuple) -> Module:
+    args = make_cpp_args(max_tokens, hidden_size, *config, is_arch_support_pdl())
     return load_jit(
         "muse_spark_router_gemm",
         *args,
         cuda_files=["muse_spark/router_gemm.cuh"],
         cuda_wrappers=[("run", f"MuseSparkRouterGemm<{args}>::run")],
+        extra_ldflags=[f"-L{cuda_stubs_dir()}", "-lcuda"],
     )
 
 
@@ -49,25 +59,31 @@ def _workspace(max_tokens: int, num_experts: int, device: torch.device) -> torch
     key = (max_tokens, num_experts, device)
     ws = _workspaces.get(key)
     if ws is None:
-        n_tiles = num_experts // _N_TILE
+        split_k, n_tile, _ = _config(device)
+        n_tiles = num_experts // n_tile
         ws = torch.zeros(
-            _SPLIT_K * max_tokens * num_experts + n_tiles,
+            split_k * max_tokens * num_experts + n_tiles,
             dtype=torch.float32,
             device=device,
         )
-        _workspaces[key] = ws
+        # A capture's zeros run only on its replays: eager calls must not reuse it.
+        if not torch.cuda.is_current_stream_capturing():
+            _workspaces[key] = ws
     return ws
 
 
 def router_gemm_supported(x: torch.Tensor, w: torch.Tensor) -> bool:
+    if not x.is_cuda:
+        return False
+    split_k, n_tile, threads = _config(x.device)
     return (
         x.is_cuda
         and x.dtype == torch.float32
         and w.dtype == torch.float32
         and x.dim() == 2
         and 1 <= x.shape[0] <= MAX_TOKENS
-        and w.shape[0] % (_SPLIT_K * _THREADS // (_N_TILE // 4)) == 0
-        and w.shape[1] % _N_TILE == 0
+        and w.shape[0] % (split_k * threads // (n_tile // 4)) == 0
+        and w.shape[1] % n_tile == 0
         and w.is_contiguous()
     )
 
@@ -78,12 +94,14 @@ def router_gemm(
     """``x @ w`` for fp32 ``x: [T, K]`` (T <= MAX_TOKENS) and ``w: [K, N]``."""
     assert router_gemm_supported(x, w)
     x = x.contiguous()
+    if x.data_ptr() % 16:  # the kernel stages x in 16-byte copies
+        x = x.clone()
     num_tokens, _ = x.shape
     num_experts = w.shape[1]
     if out is None:
         out = torch.empty(num_tokens, num_experts, dtype=torch.float32, device=x.device)
     max_tokens = _max_tokens_bucket(num_tokens)
-    _jit_module(max_tokens, w.shape[0]).run(
+    _jit_module(max_tokens, w.shape[0], _config(x.device)).run(
         x, w, out, _workspace(max_tokens, num_experts, x.device)
     )
     return out

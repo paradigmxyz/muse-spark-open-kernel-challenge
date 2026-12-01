@@ -369,12 +369,24 @@ def _prewarm_nccl() -> None:
     )
 
 
+# Expert weight moves are rare bulk copies: a few CTAs keep the P2P transports' per-peer
+# buffers at ~0.4 GB per GPU (8x H100) instead of ~3 GB, still at 150 GB/s.
+_EPLB_P2P_MAX_CTAS = 4
+
+
 def _prewarm_eplb_p2p() -> None:
-    """Materialize EPLB's default-group NCCL transports before KV sizing."""
+    """Create EPLB's expert-transfer NCCL group and its transports before KV sizing."""
+    from sglang.srt.eplb.expert_location_updater import set_expert_transfer_group
+
     warmup_start = time.perf_counter()
     rank = dist.get_rank()
     world_size = dist.get_world_size()
     free_before, _ = torch.cuda.mem_get_info()
+    options = dist.ProcessGroupNCCL.Options()
+    options.config.min_ctas = 1
+    options.config.max_ctas = _EPLB_P2P_MAX_CTAS
+    group = dist.new_group(list(range(world_size)), backend="nccl", pg_options=options)
+    set_expert_transfer_group(group)
     # Exercise bulk transfers as well as communicator creation.
     bytes_per_peer = 4 << 20
     send = torch.empty(bytes_per_peer, dtype=torch.uint8, device="cuda")
@@ -385,8 +397,8 @@ def _prewarm_eplb_p2p() -> None:
     for slot, peer in enumerate(p for p in range(world_size) if p != rank):
         ops.extend(
             [
-                dist.P2POp(dist.isend, send, peer),
-                dist.P2POp(dist.irecv, recv[slot], peer),
+                dist.P2POp(dist.isend, send, peer, group=group),
+                dist.P2POp(dist.irecv, recv[slot], peer, group=group),
             ]
         )
     for work in dist.batch_isend_irecv(ops):
@@ -396,7 +408,7 @@ def _prewarm_eplb_p2p() -> None:
     current_platform.empty_cache()
     free_after, _ = torch.cuda.mem_get_info()
     logger.info(
-        "EPLB default-group P2P warmup completed in %.3fs "
+        "EPLB expert-transfer P2P warmup completed in %.3fs "
         "(world_size=%d, free memory delta=%.2f MiB)",
         time.perf_counter() - warmup_start,
         world_size,
