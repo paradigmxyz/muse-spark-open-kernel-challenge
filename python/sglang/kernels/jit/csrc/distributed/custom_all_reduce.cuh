@@ -62,6 +62,7 @@ struct AllReducePullParams {
   uint32_t rank;
   void* const* __restrict__ graph_params;
   PullWorkSpace<kWorldSize> ws;
+  bool fuse_copy_out;
 };
 
 /// `vec_offset` is a *vector index* and must stay folded into the base pointers
@@ -74,6 +75,7 @@ struct AllReducePullParams {
 template <typename V, uint32_t kWorldSize, bool kUseGraph>
 struct LoadStoreImpl {
  public:
+  static constexpr bool kGraph = kUseGraph;
   static constexpr uint32_t size() {
     return kWorldSize;
   }
@@ -115,6 +117,7 @@ template <typename V, uint32_t kWorldSize, bool kUseGraph>
 struct MultiCastImpl {
  public:
   static_assert(kUseGraph == false);
+  static constexpr bool kGraph = false;
   static constexpr uint32_t size() {
     return kWorldSize;
   }
@@ -377,9 +380,26 @@ ALL_REDUCE_KERNEL void all_reduce_2shot_pull_kernel(const __grid_constant__ AllR
     impl.store_multi(vec, vid);
   }
 
-  PDLTriggerSecondary<kUsePDL>();
   __syncthreads();
   barrier.arrive_rel_acq(/*n=*/1);
+  if constexpr (!Impl::kGraph) {
+    if (params.fuse_copy_out) {
+      __syncthreads();
+      const auto* __restrict__ local_ws = reinterpret_cast<const vec_t*>(params.ws.workspaces[params.rank]);
+      auto* __restrict__ out_ptr = reinterpret_cast<vec_t*>(params.output);
+#pragma unroll
+      for (uint32_t p = 0; p < kWorldSize; ++p) {
+        const auto p_vecs = avg_vecs + (p < rem_vecs ? 1 : 0);
+        const auto p_off = p * avg_vecs + min(p, rem_vecs);
+        for (auto vid = global_tid; vid < p_vecs; vid += num_threads) {
+          vec_t vec;
+          vec.load(local_ws, p_off + vid);
+          vec.store(out_ptr, p_off + vid);
+        }
+      }
+    }
+  }
+  PDLTriggerSecondary<kUsePDL>();
 }
 
 template <uint32_t N>
@@ -418,12 +438,29 @@ struct AllReduceKernel {
   using vec_t = device::AlignedVector<packed_t<T>, 16 / (sizeof(T) * 2)>;
 
  public:
+  static void
+  run_ws(const CommunicatorRef comm_ref, const Tensor in, const bool use_multicast) {
+    run_impl(comm_ref, in, "2shot_pull", tvm::ffi::Optional<TensorView>{}, use_multicast, true);
+  }
+
   static Tensor
   run(const CommunicatorRef comm_ref,
       const Tensor in,
       const std::string algo,
       const tvm::ffi::Optional<TensorView> graph_params_opt,
       const bool use_multicast) {
+    return run_impl(comm_ref, in, algo, graph_params_opt, use_multicast, false);
+  }
+
+ private:
+  static Tensor
+  run_impl(
+      const CommunicatorRef comm_ref,
+      const Tensor in,
+      const std::string& algo,
+      const tvm::ffi::Optional<TensorView>& graph_params_opt,
+      const bool use_multicast,
+      const bool allow_ws_alias) {
     using namespace host;
     const auto& comm = *comm_ref.get();
     CHECK_HOST(algo == "1shot_pull" || algo == "2shot_pull" || algo == "1shot_push" || algo == "2shot_push") << algo;
@@ -465,9 +502,14 @@ struct AllReduceKernel {
     }
 
     const auto& pull = comm.get_pull_obj();
+    const auto pull_ws = pull.get_workspace<kWorldSize>(use_graph ? 0 : nbytes);
+    const auto local_workspace = pull_ws.workspaces[pull.rank];
     const auto graph_params = use_graph ? graph_params_opt.value().data_ptr() : nullptr;
+    const bool ws_inplace = allow_ws_alias && !use_graph && algo == "2shot_pull" && in.data_ptr() == local_workspace;
     // only 2shot pull + graph mode forces inplace implementation
-    const auto is_inplace = use_graph && algo == "2shot_pull";
+    const auto is_inplace = (use_graph && algo == "2shot_pull") || ws_inplace;
+    constexpr int64_t kFuseCopyOutMaxBytes = 4 * 1024 * 1024;
+    const bool fuse_copy_out = !use_graph && !ws_inplace && algo == "2shot_pull" && nbytes <= kFuseCopyOutMaxBytes;
     Tensor out = is_inplace ? in : ffi::empty_like(in);
     const auto params = PullParams{
         .output = out.data_ptr(),
@@ -476,7 +518,8 @@ struct AllReduceKernel {
         .graph_params = static_cast<void* const*>(graph_params),
         // Graph mode reduces over the caller's own registered buffers and only
         // barriers on this plane; the eager modes stage the input through it.
-        .ws = pull.get_workspace<kWorldSize>(use_graph ? 0 : nbytes),
+        .ws = pull_ws,
+        .fuse_copy_out = fuse_copy_out,
     };
     const auto& ws = params.ws;
     CHECK_HOST(!use_multicast || ws.mc_workspace != nullptr) << "multicast needs a plane with an mc workspace";
@@ -499,7 +542,6 @@ struct AllReduceKernel {
       CHECK_CUDA(cudaMemcpyAsync(dst, src, nbytes, cudaMemcpyDeviceToDevice, stream));
     };
     const uint32_t num_blocks = comm.get_pull_blocks();
-    const auto local_workspace = ws.workspaces[pull.rank];
 
     using LS = LoadStoreImpl<vec_t, kWorldSize, /*kUseGraph=*/false>;
     using LS_GRAPH = LoadStoreImpl<vec_t, kWorldSize, /*kUseGraph=*/true>;
@@ -507,7 +549,7 @@ struct AllReduceKernel {
     if (algo == "1shot_pull") {
       // first copy to the workspace
       CHECK_HOST(!use_multicast);
-      if (!use_graph) cuda_memcpy(local_workspace, in.data_ptr());
+      if (!use_graph && in.data_ptr() != local_workspace) cuda_memcpy(local_workspace, in.data_ptr());
       const auto kernel = use_graph ? all_reduce_1shot_pull_kernel<LS_GRAPH, T, kWorldSize, kUsePDL>
                                     : all_reduce_1shot_pull_kernel<LS, T, kWorldSize, kUsePDL>;
       // then launch kernel to reduce and write to output
@@ -516,7 +558,7 @@ struct AllReduceKernel {
     } else /* algo == "2shot_pull" */ {
       const uint32_t avg_vecs = div_ceil(num_vecs, kWorldSize);
       // first copy to the workspace
-      if (!use_graph) cuda_memcpy(local_workspace, in.data_ptr());
+      if (!use_graph && in.data_ptr() != local_workspace) cuda_memcpy(local_workspace, in.data_ptr());
 
       // then launch kernel to reduce in the workspace
       if (use_multicast) {
@@ -535,7 +577,7 @@ struct AllReduceKernel {
       }
 
       // finally copy from the workspace to output
-      if (!use_graph) cuda_memcpy(out.data_ptr(), local_workspace);
+      if (!use_graph && !ws_inplace && !fuse_copy_out) cuda_memcpy(out.data_ptr(), local_workspace);
     }
     return out;
   }

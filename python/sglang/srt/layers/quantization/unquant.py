@@ -11,6 +11,10 @@ import torch.nn.functional as F
 from torch.nn.parameter import Parameter
 
 from sglang.kernels.fused_op import BaseFusedOp
+from sglang.kernels.ops.gemm.muse_spark_small_gemm import (
+    small_gemm,
+    small_gemm_eligible,
+)
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.environ import envs
 from sglang.srt.layers.amx_utils import (
@@ -454,6 +458,8 @@ def _bf16_gemm_dispatch_impl(
         # a bias would need a third operand, so callers must exclude it.
         assert bias is None
         return torch.addmm(addend, x, weight.t(), out=addend)
+    elif small_gemm_eligible(x, weight, bias):
+        return small_gemm(x, weight)
     else:
         return F.linear(x, weight, bias)
 
@@ -611,6 +617,8 @@ class UnquantizedLinearMethod(LinearMethodBase):
                 return bf16_gemm_dispatch(x, layer.weight, bias)
             return _bf16_gemm_dispatch_impl(x, layer.weight, bias)
 
+        if small_gemm_eligible(x, layer.weight, bias):
+            return small_gemm(x, layer.weight)
         return F.linear(x, layer.weight, bias)
 
     def apply_with_addend(

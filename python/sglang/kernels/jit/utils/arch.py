@@ -192,6 +192,31 @@ def get_jit_cuda_arch() -> ArchInfo:
 
 
 @cache_once
+def _cuda_major(device_index: int | None) -> int:
+    if not is_cuda():
+        return 0
+    return torch.cuda.get_device_capability(device_index)[0]
+
+
+def cuda_major(device: torch.device | int | None = None) -> int:
+    """CUDA SM major capability of `device`, or 0 off CUDA."""
+    return _cuda_major(device.index if isinstance(device, torch.device) else device)
+
+
+@cache_once
+def get_sm_count(device_index: int) -> int:
+    """Number of streaming multiprocessors on the given CUDA device."""
+    return torch.cuda.get_device_properties(device_index).multi_processor_count
+
+
+@cache_once
+def is_sm90() -> bool:
+    """True when the JIT target is SM90 (Hopper)."""
+    arch = get_jit_cuda_arch()
+    return (arch.major, arch.minor) == (9, 0)
+
+
+@cache_once
 def is_arch_support_pdl() -> bool:
     if is_hip_runtime() or is_musa_runtime():
         return False

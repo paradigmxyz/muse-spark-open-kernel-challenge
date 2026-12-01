@@ -284,6 +284,12 @@ def parallel_prompt_encode(tokenizer, text, encode_kwargs=None):
         or backend.encode_special_tokens
     ):
         return tokenizer.encode(text, **encode_kwargs)
+    if (spans := _added_spans(text, pattern, npattern)) and (enc := _segment_encoder_for(tokenizer)):
+        segs, pos = [], 0
+        for s, e in spans:
+            segs.extend((text[pos:s], text[s:e]))
+            pos = e
+        return enc.encode(segs + [text[pos:]])
     chunks = split_prompt(text, pattern, npattern, intra)
     if len(chunks) < 2:
         return tokenizer.encode(text, **encode_kwargs)

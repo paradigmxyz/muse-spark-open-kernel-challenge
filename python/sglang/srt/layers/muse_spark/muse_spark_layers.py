@@ -17,9 +17,32 @@ from sglang.srt.layers.linear import (
     LinearParallelGroup,
     resolve_linear_parallel_group,
 )
+from sglang.srt.runtime_context import get_context, get_disagg, get_exec
 from sglang.srt.utils import is_cpu
+from sglang.srt.utils.common import is_cuda
 
 _is_cpu = is_cpu()
+_sgl_rmsnorm = None
+if is_cuda():
+    try:
+        from sgl_kernel import rmsnorm as _sgl_rmsnorm
+    except ImportError:
+        pass
+
+
+def forward_streams_overlap() -> bool:
+    """Whether the server may run two forward batches on separate streams at once."""
+    if not get_context().is_config_namespace_published("exec"):
+        return False
+    overlap = get_exec().overlap
+    return bool(
+        overlap.enable_two_batch_overlap
+        or overlap.enable_single_batch_overlap
+        or (
+            get_context().is_config_namespace_published("disagg")
+            and get_disagg().enable_pdmux
+        )
+    )
 
 
 class GainCenterType(enum.Enum):
@@ -73,6 +96,7 @@ class MuseSpark1xRMSNorm(nn.Module):
         # object.__setattr__ so this inference-only cache never registers as a
         # second Parameter; filled by precompute_effective_weight() after load.
         object.__setattr__(self, "_frozen_weight", None)
+        object.__setattr__(self, "_ones_weight", None)
         self.gain_center = 1.0
         if residual_id is not None and is_post_norm:
             self.gain_center = calculate_gain_center(
@@ -97,6 +121,24 @@ class MuseSpark1xRMSNorm(nn.Module):
                 self, "_frozen_weight", (self.weight + self.gain_center).detach()
             )
 
+    def _cuda_rmsnorm(
+        self, x: torch.Tensor, weight: Optional[torch.Tensor]
+    ) -> Optional[torch.Tensor]:
+        if _sgl_rmsnorm is None or not x.is_cuda or x.dtype not in (torch.bfloat16, torch.float16):
+            return None
+        if weight is None:
+            weight = self._ones_weight
+            if weight is None or weight.device != x.device or weight.dtype != x.dtype:
+                if torch.cuda.is_current_stream_capturing():
+                    return None
+                weight = torch.ones(self.hidden_size, dtype=x.dtype, device=x.device)
+                object.__setattr__(self, "_ones_weight", weight)
+        elif weight.device != x.device or weight.dtype != x.dtype or not weight.is_contiguous():
+            return None
+        x2 = x if x.dim() == 2 and x.is_contiguous() else x.contiguous().reshape(-1, self.hidden_size)
+        out = _sgl_rmsnorm(x2, weight, self.eps)
+        return out if x2 is x else out.reshape(x.shape)
+
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         if x.numel() == 0:
             return x
@@ -114,6 +156,8 @@ class MuseSpark1xRMSNorm(nn.Module):
                 else torch.ops.sgl_kernel.rmsnorm_cpu(x_2d, weight, self.eps)
             )
             return output.reshape(x.shape)
+        if (out := self._cuda_rmsnorm(x, weight)) is not None:
+            return out
         return F.rms_norm(x, (self.hidden_size,), weight, self.eps).to(dtype)
 
 
@@ -129,6 +173,8 @@ class MuseSpark1xRMSNormWithInputScale(MuseSpark1xRMSNorm):
             return torch.ops.sgl_kernel.l2norm_cpu(
                 x.reshape(-1, self.hidden_size), self.eps
             ).reshape(x.shape)
+        if (out := self._cuda_rmsnorm(x, None)) is not None:
+            return out
         return F.rms_norm(x, (self.hidden_size,), None, self.eps).to(dtype)
 
 

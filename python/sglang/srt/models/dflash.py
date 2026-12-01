@@ -759,7 +759,26 @@ class DFlashDraftModel(nn.Module):
         num_context_features = len(target_layer_ids)
 
         self.num_context_features = int(num_context_features)
-        if self.quantizable:
+        tp_size = get_parallel().tp_size
+        if (
+            isinstance(self, DFlash2DraftModel)
+            and not self.quantizable
+            and tp_size > 1
+            and hidden_size % tp_size == 0
+        ):
+            from sglang.srt.layers.communication.muse_spark_gemm_ag import (
+                reserve_projection_workspace,
+            )
+
+            self.fc = ColumnParallelLinear(
+                self.num_context_features * hidden_size,
+                hidden_size,
+                bias=False,
+                gather_output=True,
+                prefix=f"{prefix}.fc" if prefix else "fc",
+            )
+            reserve_projection_workspace(get_parallel().tp_group.ca_comm, hidden_size)
+        elif self.quantizable:
             fc_prefix = f"{prefix}.fc" if prefix else "fc"
             self.fc = ReplicatedLinear(
                 self.num_context_features * hidden_size,
@@ -829,7 +848,9 @@ class DFlashDraftModel(nn.Module):
 
     def project_target_hidden(self, target_hidden: torch.Tensor) -> torch.Tensor:
         """Project concatenated target-layer hidden states into draft hidden_size."""
-        expected = int(self.fc.input_size if self.quantizable else self.fc.in_features)
+        expected = int(
+            self.fc.input_size if hasattr(self.fc, "input_size") else self.fc.in_features
+        )
         if target_hidden.ndim != 2 or int(target_hidden.shape[-1]) != expected:
             raise ValueError(
                 "DFLASH target_hidden feature dim mismatch. "
@@ -840,7 +861,7 @@ class DFlashDraftModel(nn.Module):
                 "the draft checkpoint/config expects."
             )
         projected = self.fc(target_hidden)
-        if self.quantizable:
+        if isinstance(projected, tuple):
             projected = projected[0]
         return self.hidden_norm(projected)
 
@@ -963,7 +984,14 @@ class DFlashDraftModel(nn.Module):
                     else:
                         expected_shape = tuple(param.shape)
                         loaded_shape = tuple(loaded_weight.shape)
-                        shape_matches = loaded_shape == expected_shape
+                        shape_matches = loaded_shape == expected_shape or (
+                            isinstance(self.fc, ColumnParallelLinear)
+                            and loaded_shape
+                            == (
+                                int(self.config.hidden_size),
+                                int(self.num_context_features * self.config.hidden_size),
+                            )
+                        )
                     if not shape_matches:
                         raise ValueError(
                             "DFLASH fc.weight shape mismatch. This usually means the draft checkpoint's "
@@ -981,7 +1009,12 @@ class DFlashDraftModel(nn.Module):
                         f"{tuple(loaded_weight.shape)} from {name!r}."
                     )
                 weight_loader = getattr(param, "weight_loader", default_weight_loader)
-                weight_loader(param, loaded_weight)
+                if resolved_name.endswith("fc.weight") and tuple(
+                    loaded_weight.shape
+                ) == tuple(param.shape):
+                    param.data.copy_(loaded_weight)
+                else:
+                    weight_loader(param, loaded_weight)
                 loaded_params.add(resolved_name)
 
         if self.projector_type == "domino":

@@ -59,6 +59,16 @@ SGL_DEVICE uint32_t load_acquire_u32(uint32_t* addr) {
   return result;
 }
 
+SGL_DEVICE int32_t load_acquire_s32(const int32_t* addr) {
+  int32_t result;
+  asm volatile("ld.acquire.gpu.global.b32 %0, [%1];" : "=r"(result) : "l"(addr) : "memory");
+  return result;
+}
+
+SGL_DEVICE void red_release_add_s32(int32_t* ptr, int32_t n) {
+  asm volatile("red.release.gpu.global.add.s32 [%0], %1;" ::"l"(ptr), "r"(n) : "memory");
+}
+
 SGL_DEVICE uint32_t atom_acquire_add_u32(uint32_t* addr, uint32_t n) {
   uint32_t result;
   asm volatile("atom.acquire.gpu.global.add.u32 %0, [%1], %2;" : "=r"(result) : "l"(addr), "r"(n) : "memory");

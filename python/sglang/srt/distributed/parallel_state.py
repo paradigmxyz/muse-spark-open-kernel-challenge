@@ -58,7 +58,9 @@ from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph impo
 from sglang.srt.platforms.device_mixin import _DEVICE_TO_DISTRIBUTED_BACKEND
 from sglang.srt.runtime_context import (
     derive_parallel_widths,
+    get_exec,
     get_flags,
+    get_forward,
     get_global_dwdp_manager,
     get_parallel,
     set_global_dwdp_manager,
@@ -946,6 +948,43 @@ class GroupCoordinator:
         except Exception:
             return None
 
+    def custom_ar_fastpath_ok(self) -> bool:
+        from sglang.srt.distributed.device_communicators.custom_all_reduce_v2 import (
+            CustomAllReduceV2,
+        )
+
+        ca, ms = self.ca_comm, self.pymscclpp_comm
+        if (
+            _is_cpu
+            or self.world_size <= 1
+            or not isinstance(ca, CustomAllReduceV2)
+            or ca.disabled
+            or self._fi_workspace_hint is not None
+            or (ms is not None and not ms.disabled)
+            or getattr(get_forward(), "sp_active", False)
+            or get_exec().comm.enable_quant_communications
+            or torch.compiler.is_compiling()
+            or is_in_tc_piecewise_cuda_graph()
+        ):
+            return False
+        from sglang.srt.layers.muse_spark.muse_spark_layers import forward_streams_overlap
+
+        return not forward_streams_overlap()
+
+    def pull_all_reduce_input_buffer(
+        self, shape: Tuple[int, ...], dtype: torch.dtype
+    ) -> Optional[torch.Tensor]:
+        if not self.custom_ar_fastpath_ok() or not hasattr(self.ca_comm, "pull_input_buffer"):
+            return None
+        return self.ca_comm.pull_input_buffer(shape, dtype)
+
+    def all_reduce_transient(self, input_: torch.Tensor) -> torch.Tensor:
+        if self.custom_ar_fastpath_ok() and hasattr(self.ca_comm, "all_reduce_pull_inplace"):
+            out = self.ca_comm.all_reduce_pull_inplace(input_)
+            if out is not None:
+                return out
+        return self.all_reduce(input_)
+
     def _resolve_outplace_all_reduce_method(
         self,
         input_: torch.Tensor,
@@ -1408,6 +1447,24 @@ class GroupCoordinator:
         if dim < 0:
             # Convert negative dim to positive.
             dim += input_.dim()
+        if (
+            dim == 1
+            and input_.is_cuda
+            and input_.dim() == 2
+            and input_.dtype == torch.bfloat16
+            and self.custom_ar_fastpath_ok()
+            and getattr((ca := self.ca_comm), "has_multicast", False)
+            and ca.config.num_push_blocks >= 2
+        ):
+            from sglang.kernels.ops.communication.muse_spark_all_gather import (
+                MAX_TOKENS,
+                all_gather as push_all_gather,
+            )
+
+            m, k_local = input_.shape
+            n = k_local * world_size
+            if 1 <= m <= MAX_TOKENS and n in (4096, 8192) and m * n * 2 <= ca.max_push_size:
+                return push_all_gather(ca, input_, input_.new_empty((m, n)))
         input_size = input_.size()
         # NOTE: we have to use concat-style all-gather here,
         # stack-style all-gather has compatibility issues with

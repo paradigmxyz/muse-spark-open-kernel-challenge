@@ -22,6 +22,7 @@ from sglang.kernels.jit.utils import (
     load_jit,
     make_cpp_args,
 )
+from sglang.kernels.jit.utils.arch import cuda_major
 
 if TYPE_CHECKING:
     from tvm_ffi.module import Module
@@ -76,18 +77,28 @@ def _cluster_num_threads(hidden_size: int, cluster_size: int) -> Optional[int]:
     return num_threads
 
 
-def _cluster_size_for_shape(hidden_size: int, num_tokens: int) -> int:
-    cluster_size = cluster_size_for_num_tokens(num_tokens)
+def _cluster_size_for_shape(
+    hidden_size: int, num_tokens: int, max_cluster_size: int = 16
+) -> int:
+    cluster_size = min(cluster_size_for_num_tokens(num_tokens), max_cluster_size)
     while cluster_size > 1 and _cluster_num_threads(hidden_size, cluster_size) is None:
         cluster_size //= 2
     return cluster_size
 
 
+def max_cluster_size_for_device(device: Optional[torch.device] = None) -> int:
+    """Return the portable cluster-size cap for the target GPU architecture."""
+    major = cuda_major(device)
+    if major >= 10:
+        return 16
+    return 8 if major >= 9 else 1
+
+
 def norm_residual_launch_config(
-    hidden_size: int, num_tokens: int
+    hidden_size: int, num_tokens: int, max_cluster_size: int = 16
 ) -> tuple[int, int, bool]:
     """Return (cluster size, threads, prefetch) for the automatic shape policy."""
-    cluster_size = _cluster_size_for_shape(hidden_size, num_tokens)
+    cluster_size = _cluster_size_for_shape(hidden_size, num_tokens, max_cluster_size)
     threads, prefetch = _cluster_launch_config(hidden_size, num_tokens, cluster_size)
     return cluster_size, threads, prefetch
 
@@ -116,6 +127,8 @@ def _jit_module(
     num_threads: int,
     prefetch_weights: bool,
     cluster_size: int,
+    all_reduce_mode: int = 0,
+    world_size: int = 0,
 ) -> Module:
     args = make_cpp_args(
         hidden_size,
@@ -123,6 +136,8 @@ def _jit_module(
         is_arch_support_pdl(),
         prefetch_weights,
         cluster_size,
+        all_reduce_mode,
+        world_size,
     )
     return load_jit(
         "muse_spark_norm_residual",
@@ -135,6 +150,61 @@ def _jit_module(
             ("run_scale_router", f"MuseSparkNormResidual<{args}, true, true>::run"),
         ],
     )
+
+
+_FUSED_AR_MAX_TOKENS = 32
+
+
+def _resolve_fused_ar(
+    ar_comm: Optional[object],
+    hidden_size: int,
+    m: int,
+    cap: int,
+    pre_norm_bf16: bool,
+    cluster_size: Optional[int],
+) -> tuple[int, int, Optional[int], Optional[object]]:
+    ca = getattr(ar_comm, "ca_comm", None) if ar_comm is not None else None
+    nbytes = m * hidden_size * 2
+    if (
+        ca is None
+        or pre_norm_bf16
+        or cap <= 1
+        or getattr(ca, "disabled", True)
+        or ca.world_size not in (4, 8)
+        or ca.override_algo is not None
+        or not (1 <= m <= _FUSED_AR_MAX_TOKENS)
+        or nbytes % 16 != 0
+        or not getattr(ca, "has_multicast", False)
+        or nbytes > ca.max_push_size
+    ):
+        return 0, 0, cluster_size, None
+    max_cs = min(cap, ca.config.num_push_blocks // m)
+    if max_cs < 2:
+        return 0, 0, cluster_size, None
+    cs = (
+        _cluster_size_for_shape(hidden_size, m, max_cs)
+        if cluster_size is None
+        else cluster_size
+    )
+    if cs < 2 or cs > max_cs or _cluster_num_threads(hidden_size, cs) is None:
+        return 0, 0, cluster_size, None
+    return 1, ca.world_size, cs, ca.obj
+
+
+def can_defer_ar_to_norm(
+    group: Optional[object], num_tokens: int, hidden_size: int, device: torch.device
+) -> bool:
+    if group is None or not getattr(group, "custom_ar_fastpath_ok", lambda: False)():
+        return False
+    mode, _, _, _ = _resolve_fused_ar(
+        group,
+        hidden_size,
+        num_tokens,
+        max_cluster_size_for_device(device),
+        False,
+        None,
+    )
+    return mode != 0
 
 
 def fused_norm_residual(
@@ -154,6 +224,7 @@ def fused_norm_residual(
     router_out: Optional[torch.Tensor] = None,
     launch_config: Optional[tuple[int, bool]] = None,
     cluster_size: Optional[int] = None,
+    ar_comm: Optional[object] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
     """Return ``(output, new_stream, router_out)`` for a ``[M, H]`` row batch.
 
@@ -182,12 +253,24 @@ def fused_norm_residual(
     if m == 0:
         return output, new_stream_out, router_out
 
-    auto_cluster = cluster_size is None
-    if auto_cluster:
-        supports_clusters = torch.cuda.get_device_capability(branch.device)[0] >= 10
+    cap = max_cluster_size_for_device(branch.device)
+    all_reduce_mode, world_size, resolved_cs, comm_obj = _resolve_fused_ar(
+        ar_comm,
+        hidden_size,
+        m,
+        cap,
+        pre_norm_bf16,
+        cluster_size,
+    )
+    if ar_comm is not None and all_reduce_mode == 0:
+        branch = ar_comm.all_reduce_transient(branch)
+        resolved_cs = cluster_size
+
+    cluster_size = resolved_cs
+    if cluster_size is None:
         cluster_size = (
-            _cluster_size_for_shape(hidden_size, m)
-            if supports_clusters and not pre_norm_bf16
+            _cluster_size_for_shape(hidden_size, m, cap)
+            if cap > 1 and not pre_norm_bf16
             else 1
         )
 
@@ -203,7 +286,14 @@ def fused_norm_residual(
             raise ValueError("launch_config only applies to cluster_size=1")
         if pre_norm_bf16:
             raise ValueError("cluster kernel requires FP32 pre-norm input")
-    module = _jit_module(hidden_size, num_threads, prefetch_weights, cluster_size)
+    module = _jit_module(
+        hidden_size,
+        num_threads,
+        prefetch_weights,
+        cluster_size,
+        all_reduce_mode,
+        world_size,
+    )
     fn = getattr(
         module,
         ("run_scale" if post_norm_is_input_scale else "run_std")
@@ -222,5 +312,6 @@ def fused_norm_residual(
         float(post_eps),
         float(pre_eps),
         bool(pre_norm_bf16),
+        comm_obj,
     )
     return output, new_stream_out, router_out

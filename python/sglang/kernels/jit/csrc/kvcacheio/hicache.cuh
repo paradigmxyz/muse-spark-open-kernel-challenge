@@ -254,24 +254,37 @@ SGL_HICACHE_KERNEL void hicache_transfer_per_layer(const __grid_constant__ Hicac
     kv_cache_src_stride, kv_cache_dst_stride, length, _ // metadata
   ] = params;
 
+  constexpr uint32_t kItems = 2;
+  using Vec = decltype(load_vec<kElementSize, kLanesPerWorker>(nullptr));
+
   const uint32_t work_id = blockIdx.x * kWorkersPerBlock + threadIdx.x / kLanesPerWorker;
-  for (uint32_t i = work_id; i < length; i += kNumWorkers) {
-    const auto pos_src = static_cast<const T*>(indices_src)[i];
-    const auto pos_dst = static_cast<const T*>(indices_dst)[i];
-    const auto src_k = pointer::offset(k_cache_src, pos_src * kv_cache_src_stride);
-    const auto dst_k = pointer::offset(k_cache_dst, pos_dst * kv_cache_dst_stride);
-    const auto vec_k = load_vec<kElementSize, kLanesPerWorker>(src_k);
-    // Both loads are issued before either store: the compiler cannot prove
-    // dst_k and src_v disjoint, so it will not hoist the V load on its own.
-    std::decay_t<decltype(vec_k)> vec_v;
-    if constexpr (!kIsMLA) {
-      const auto src_v = pointer::offset(v_cache_src, pos_src * kv_cache_src_stride);
-      vec_v = load_vec<kElementSize, kLanesPerWorker>(src_v);
+  for (uint32_t base = work_id; base < length; base += kNumWorkers * kItems) {
+    T pos_src[kItems], pos_dst[kItems];
+    Vec vec_k[kItems], vec_v[kItems];
+#pragma unroll
+    for (uint32_t j = 0; j < kItems; ++j) {
+      if (base + j * kNumWorkers < length) {
+        pos_src[j] = static_cast<const T*>(indices_src)[base + j * kNumWorkers];
+        pos_dst[j] = static_cast<const T*>(indices_dst)[base + j * kNumWorkers];
+      }
     }
-    store_vec<kElementSize, kLanesPerWorker>(dst_k, vec_k);
-    if constexpr (!kIsMLA) {
-      const auto dst_v = pointer::offset(v_cache_dst, pos_dst * kv_cache_dst_stride);
-      store_vec<kElementSize, kLanesPerWorker>(dst_v, vec_v);
+#pragma unroll
+    for (uint32_t j = 0; j < kItems; ++j) {
+      if (base + j * kNumWorkers < length) {
+        vec_k[j] = load_vec<kElementSize, kLanesPerWorker>(pointer::offset(k_cache_src, pos_src[j] * kv_cache_src_stride));
+        if constexpr (!kIsMLA) {
+          vec_v[j] = load_vec<kElementSize, kLanesPerWorker>(pointer::offset(v_cache_src, pos_src[j] * kv_cache_src_stride));
+        }
+      }
+    }
+#pragma unroll
+    for (uint32_t j = 0; j < kItems; ++j) {
+      if (base + j * kNumWorkers < length) {
+        store_vec<kElementSize, kLanesPerWorker>(pointer::offset(k_cache_dst, pos_dst[j] * kv_cache_dst_stride), vec_k[j]);
+        if constexpr (!kIsMLA) {
+          store_vec<kElementSize, kLanesPerWorker>(pointer::offset(v_cache_dst, pos_dst[j] * kv_cache_dst_stride), vec_v[j]);
+        }
+      }
     }
   }
 }
