@@ -125,6 +125,18 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
     )
 
     def _process_weights_for_marlin(self, layer):
+        from sglang.srt.layers.muse_spark import muse_spark_hopper_moe
+
+        if muse_spark_hopper_moe.hopper_moe_fits(layer):
+            # supported config and layer: repack the native NVFP4 experts into muse_spark_hopper_moe_fused's
+            # layout (lossless) and free them; Marlin's repack and kernels never run.
+            layer.hopper_moe_state = muse_spark_hopper_moe.hopper_moe_pack_layer(layer)
+            for _, native in self._MARLIN_PARAM_ALIASES:
+                if native in layer._parameters:
+                    del layer._parameters[native]
+                elif hasattr(layer, native):
+                    delattr(layer, native)
+            return None
         for alias, native in self._MARLIN_PARAM_ALIASES:
             setattr(layer, alias, getattr(layer, native))
         result = super().process_weights_after_loading(layer)

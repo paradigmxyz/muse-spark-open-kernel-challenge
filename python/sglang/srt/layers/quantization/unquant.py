@@ -424,6 +424,12 @@ def _bf16_gemm_dispatch_impl(
     bias: Optional[torch.Tensor],
     addend: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
+    if addend is None:
+        from sglang.srt.layers.muse_spark.muse_spark_hopper_proj import hopper_proj_gemm
+
+        hopper_out = hopper_proj_gemm(x, weight, bias)
+        if hopper_out is not None:
+            return hopper_out
     m = x.numel() // x.shape[-1]
     if _enable_bf16_splitk_gemm and use_bf16_splitk_gemm(
         m, weight.shape[0], weight.shape[1]
@@ -575,6 +581,11 @@ class UnquantizedLinearMethod(LinearMethodBase):
         x: torch.Tensor,
         bias: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
+        from sglang.srt.layers.muse_spark.muse_spark_hopper_proj import hopper_proj_gemm
+
+        hopper_out = hopper_proj_gemm(x, layer.weight, bias)
+        if hopper_out is not None:
+            return hopper_out
         if use_intel_amx_backend(layer):
             x_shapes = x.shape
             if len(x_shapes) == 3:

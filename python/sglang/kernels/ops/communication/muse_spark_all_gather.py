@@ -53,6 +53,7 @@ def gemm_ag_supported(
     from sglang.srt.distributed.device_communicators.custom_all_reduce_v2 import (
         CustomAllReduceV2,
     )
+    from sglang.srt.layers.muse_spark.muse_spark_hopper import hopper_ag_fits
 
     if (
         not isinstance(comm, CustomAllReduceV2)
@@ -74,6 +75,8 @@ def gemm_ag_supported(
                 and n in (4096, 8192)
                 and torch.cuda.get_device_capability(x.device) == (10, 3)
             )
+            # SM90 at TP8, rows capped per projection (muse_spark_hopper.HOPPER_AG_MAX_ROWS)
+            or hopper_ag_fits(comm.world_size, m, n, k)
         )
         and weight.shape[1] == k
         and n % (comm.world_size * _VEC) == 0

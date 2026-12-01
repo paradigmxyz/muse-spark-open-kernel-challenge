@@ -183,6 +183,37 @@ inline bool try_copy_page_first_pages_batch(
 #endif
 }
 
+// one copy per run of pages with consecutive host rows, the same bytes as the
+// per-page copies below; false (stock's paths run) for page spans >= 128 KB, where stock's batch copy applies.
+inline bool copy_page_runs(
+    const std::vector<tvm::ffi::TensorView>& src,
+    const std::vector<tvm::ffi::TensorView>& dst,
+    const int64_t* idx,
+    int64_t num_pages,
+    int64_t page_size,
+    cudaStream_t stream) {
+  using namespace host;
+  RuntimeCheck(src.size() == dst.size(), "Source and destination tensors must have the same count");
+  for (size_t t = 0; t < src.size(); ++t) {
+    RuntimeCheck(src[t].dtype() == dst[t].dtype() && src[t].stride(0) == dst[t].stride(0), "page spans must match");
+    if (page_size * src[t].stride(0) * dtype_bytes(src[t].dtype()) >= 128 * 1024) return false;
+  }
+  for (size_t t = 0; t < src.size(); ++t) {
+    const int64_t row = src[t].stride(0) * dtype_bytes(src[t].dtype());
+    for (int64_t a = 0, b = 0; a < num_pages; a = b) {
+      for (b = a + 1; b < num_pages && idx[b * page_size] == idx[a * page_size] + (b - a) * page_size; ++b) {
+      }
+      RuntimeDeviceCheck(cudaMemcpyAsync(
+          static_cast<char*>(dst[t].data_ptr()) + idx[a * page_size] * row,
+          static_cast<const char*>(src[t].data_ptr()) + a * page_size * row,
+          static_cast<size_t>((b - a) * page_size * row),
+          cudaMemcpyDeviceToHost,
+          stream));
+    }
+  }
+  return true;
+}
+
 template <int64_t kElementSize, uint32_t kUnroll, uint32_t kBlockQuota, uint32_t kBlockSize>
 struct HiCacheStagedWriteBackKernel {
  private:
@@ -270,6 +301,11 @@ struct HiCacheStagedWriteBackKernel {
 
     auto stream = LaunchKernel::resolve_device(device);
     const int64_t* dst_indices_ptr = static_cast<const int64_t*>(dst_indices_cpu.data_ptr());
+    if (kIsMLA ? copy_page_runs({staging_k}, {k_cache_dst}, dst_indices_ptr, P.unwrap(), page_size, stream)
+               : copy_page_runs({staging_k, staging_v}, {k_cache_dst, v_cache_dst}, dst_indices_ptr, P.unwrap(),
+                                    page_size, stream)) {
+      return;  // page runs copied
+    }
     if constexpr (kIsMLA) {
       if (!try_copy_page_first_pages_batch(
               {staging_k}, {k_cache_dst}, dst_indices_ptr, P.unwrap(), page_size, device.device_id, stream)) {

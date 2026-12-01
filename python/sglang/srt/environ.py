@@ -1676,6 +1676,9 @@ class Envs:
     # Shorter prompts use the single-call encode; below this the gain is eaten
     # by rayon dispatch and the id merge.
     SGLANG_PARALLEL_PROMPT_ENCODE_MIN_CHARS = EnvInt(32768)
+    # Token budget of the tokenizer prefix cache, which re-tokenizes only the new
+    # tail of a long prompt that extends an earlier one (exact; 0 turns it off).
+    SGLANG_TOKENIZER_PREFIX_CACHE_TOKENS = EnvInt(1 << 23)
     SGLANG_REQUEST_STATE_WAIT_TIMEOUT = EnvInt(4)
     SGLANG_DEFAULT_THINKING = EnvBool(False)
 
