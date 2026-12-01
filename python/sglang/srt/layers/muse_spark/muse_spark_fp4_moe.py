@@ -51,6 +51,7 @@ _NVFP4_PER_TOKEN_SCALE_INV = 1.0 / (448.0 * 6.0)
 
 _MARLIN_SHAPE_ALIGNMENT = 64
 _MARLIN_BLOCK_SIZE_M_CANDIDATES = (8, 16, 32, 48, 64)
+_MARLIN_TILE_MEAN_OCCUPANCY = 0.4
 
 
 def _resolve_moe_runner_backend():
@@ -83,6 +84,12 @@ class MuseSpark1xFp4Experts(nn.Module):
     Weight *preparation* is delegated to the public ModelOpt method with Muse's
     gated aligner; only the forward is hand-written, because of the
     post-expert norm.
+
+    With the SM90 expert kernels (muse_spark_moe_kernels) enabled, prepared weights
+    are immutable serving state on the load device, held outside Module parameters/buffers. Module.to()/state_dict() do
+    not move/export them. Load on the final device; updates require restarting
+    the model and recapturing graphs. The weight updater rejects them through
+    _derived_weight_cache_error before modifying tensors. No native copy remains.
     """
 
     def __init__(
@@ -407,8 +414,14 @@ class MuseSpark1xFp4Experts(nn.Module):
         local_topk_ids = local_topk_ids.contiguous()
         topk_weights = topk_scores.to(torch.float32).contiguous()
 
+        # Each expert receives tokens * topk / global_num_experts rows on average,
+        # however the experts are divided among EP ranks. Routing is skewed, so the
+        # tile has to hold the busy experts rather than the mean one.
         for block_size_m in _MARLIN_BLOCK_SIZE_M_CANDIDATES:
-            if num_tokens * topk / self.num_local_experts / block_size_m < 0.9:
+            if (
+                num_tokens * topk / self.global_num_experts / block_size_m
+                < _MARLIN_TILE_MEAN_OCCUPANCY
+            ):
                 break
 
         if num_tokens == 1 and topk <= 32 and expert_map is None:
@@ -538,6 +551,11 @@ class MuseSpark1xFp4Experts(nn.Module):
             )
         if pre_expert_norm is not None:
             hidden_states = pre_expert_norm(hidden_states)
+        kernel_state = getattr(self, "_moe_kernel_state", None)
+        if kernel_state is not None:
+            return self._forward_moe_kernels(
+                kernel_state, hidden_states, topk_scores, topk_ids, post_expert_norm
+            )
         expert_outputs, local_topk_ids = self._marlin_expert_outputs(
             hidden_states, topk_scores, topk_ids
         )
@@ -558,6 +576,29 @@ class MuseSpark1xFp4Experts(nn.Module):
             post_expert_norm=post_expert_norm,
             out_dtype=hidden_states.dtype,
             slot_expert_ids=local_topk_ids,
+        )
+
+    def _forward_moe_kernels(
+        self, kernel_state, hidden_states, topk_scores, topk_ids, post_expert_norm
+    ):
+        from sglang.srt.layers.muse_spark.muse_spark_moe_kernels import forward_experts
+
+        # With the standard contiguous EP split the kernels take the router's global ids
+        # (they subtract this rank's first expert id); other placements map through the table.
+        local_topk_ids = topk_ids.to(torch.int32)
+        id_map = kernel_state["id_map"]
+        if id_map is not None:
+            local_topk_ids = id_map[local_topk_ids]
+        if self._post_expert_norm is not post_expert_norm:
+            self.set_post_expert_norm(post_expert_norm)
+        return forward_experts(
+            kernel_state,
+            hidden_states,
+            topk_scores,
+            local_topk_ids.to(torch.int32).contiguous(),
+            self._post_expert_norm_weight,
+            self._post_expert_norm_eps,
+            self._post_expert_norm_weight_first,
         )
 
     def prepare_input(

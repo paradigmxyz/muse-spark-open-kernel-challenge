@@ -28,7 +28,8 @@ _VEC = 8
 
 @cache_once
 def _supports_clusters() -> bool:
-    return torch.cuda.get_device_capability()[0] >= 10
+    # Thread-block clusters exist from SM90; norm_residual_launch_config keeps SM90 at 8 CTAs.
+    return torch.cuda.get_device_capability()[0] >= 9
 
 
 @cache_once

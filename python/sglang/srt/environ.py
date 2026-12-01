@@ -1164,6 +1164,9 @@ class Envs:
     # MUSA
     # ===================================================================
     SGLANG_MUSA_FA3_FORCE_UPDATE_METADATA = EnvBool(False)
+    # FA3 verify on SM90: one tile schedule per step, built on device and shared by the layers.
+    # Not model-specific, so off here; arg_groups/muse_spark_hook.py turns it on for Muse Spark.
+    SGLANG_FA3_VERIFY_SCHEDULE = EnvBool(False)
 
     # ===================================================================
     # Intel XPU
@@ -1494,6 +1497,9 @@ class Envs:
     SGLANG_MINICPM_FORCE_DENSE = EnvBool(False)
 
     SGLANG_USE_SGL_FA3_KERNEL = EnvBool(True)
+    # SM90 TP8 sliding-window layers at decode and DFlash verify: the whole gated attention as one
+    # cluster kernel (layers/muse_spark_sliding_attn_kernels.py) instead of FA3.
+    SGLANG_MUSE_SPARK_SLIDING_ATTN_KERNEL = EnvBool(True)
     # Force every sglang.kernels BaseFusedOp onto one backend (a KernelBackend
     # value, e.g. "torch" / "torch_compile" / "triton" / "helion" / "aot"); unset =
     # auto-select by priority. "torch" flips all fused ops to their pure-torch
@@ -1567,6 +1573,14 @@ class Envs:
     SGLANG_OPT_FUSED_KDA_VERIFY = EnvBool(False)
     # A/B: keep the DFLASH draft greedy head eager (not folded in-graph).
     SGLANG_DFLASH_EAGER_DRAFT_SAMPLER = EnvBool(False)
+    # Run the replicated DFLASH draft fc as per-rank column slices plus an all-gather. Off by default; Muse Spark turns it
+    # on in arg_groups/muse_spark_hook.py.
+    SGLANG_DFLASH_SPLIT_FC = EnvBool(False)
+    # Draft from the request's own history when its tail matches an earlier position
+    # for at least this many tokens; target verification still checks every token. Off by default; Muse Spark turns it
+    # on in arg_groups/muse_spark_hook.py.
+    SGLANG_DFLASH_PROMPT_LOOKUP = EnvBool(False)
+    SGLANG_DFLASH_PROMPT_LOOKUP_MIN_MATCH = EnvInt(5)
     SGLANG_ENABLE_LILICORR_SAMPLING = EnvBool(False)
     SGLANG_LILICORR_REQUIRE_SAMPLING = EnvBool(False)
     SGLANG_RAGGED_VERIFY_MODE = EnvStr("static")
@@ -2024,11 +2038,39 @@ class Envs:
     # Muse Spark
     # ===================================================================
     SGLANG_ENABLE_MUSE_SPARK_FINALIZE_AR = EnvBool(True)
+    # SM90 NVFP4 experts (Marlin backend): repack at load and run the CUDA kernels in
+    # layers/muse_spark/muse_spark_moe_kernels.py instead of Marlin. Online weight updates need 0.
+    SGLANG_MUSE_SPARK_MOE_KERNELS = EnvBool(True)
+    # SM90 TP4/8: run the pooler and unpooler as a slice GEMM plus an all-gather up
+    # to these row counts (clamped to 0..512; 0 never splits that width).
+    SGLANG_MUSE_SPARK_SM90_PROJECTION_SPLIT = EnvBool(True)
+    SGLANG_MUSE_SPARK_SM90_POOLER_MAX_TOKENS = EnvInt(512)
+    SGLANG_MUSE_SPARK_SM90_UNPOOLER_MAX_TOKENS = EnvInt(64)
+    # Let Muse Spark's fused QK norm store the FP8 KV on the FA3 decode path.
+    SGLANG_MUSE_SPARK_FA3_FUSED_KV = EnvBool(True)
+    # FA3 prefill with an FP8 KV cache: store K/V and cast Q in one kernel, and copy
+    # long full-attention context into contiguous rows for the non-paged path. Off by default; Muse Spark turns both
+    # on in arg_groups/muse_spark_hook.py.
+    SGLANG_FA3_FUSED_EXTEND_KV = EnvBool(False)
+    SGLANG_FA3_GATHER_EXTEND_KV = EnvBool(False)
+    # Back up page_first KV pages below 128 KiB with one all-layer kernel per pool
+    # instead of one device-to-host memcpy per page. Off by default; Muse Spark turns it on in
+    # arg_groups/muse_spark_hook.py.
+    SGLANG_HICACHE_DIRECT_BACKUP = EnvBool(False)
     # Fuse the unpooler all-gather into the FFN-boundary norm-residual kernel.
     SGLANG_ENABLE_MUSE_SPARK_AG_NORM_FUSION = EnvBool(True)
     SGLANG_USE_CUSTOM_ROUTER_SUM = EnvBoolWithAlias(
         False, deprecated_name="SGLANG_USE_TRITON_ROUTER_SUM"
     )
+    # Prefill forwards of at least this many rows hold 1/TP of the rows between
+    # collectives: boundaries, router, pooler and unpooler run on the shard. Below the
+    # threshold the replicated work is small and the forward keeps the all-reduce path;
+    # 8192 covers full 16K prefill chunks and their 8K+ tails, and is a tuning choice.
+    SGLANG_MUSE_SPARK_ROW_SHARDED_PREFILL = EnvBool(True)
+    SGLANG_MUSE_SPARK_ROW_SHARDED_PREFILL_MIN_TOKENS = EnvInt(8192)
+    # Row-sharded prefill graphs overlap the QKV all-gather with the QKV GEMM
+    # through the Torch symmetric-memory op LayerNorm SP uses.
+    SGLANG_MUSE_SPARK_ROW_SHARDED_FUSED_QKV_GATHER = EnvBool(True)
 
     # ===================================================================
     # MiniMax M3
