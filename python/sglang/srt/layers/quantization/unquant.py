@@ -11,6 +11,7 @@ import torch.nn.functional as F
 from torch.nn.parameter import Parameter
 
 from sglang.kernels.fused_op import BaseFusedOp
+from sglang.kernels.ops.gemm.bf16_cw import bf16_cw_try, bf16_cw_unpack_weight
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.environ import envs
 from sglang.srt.layers.amx_utils import (
@@ -425,6 +426,12 @@ def _bf16_gemm_dispatch_impl(
     addend: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     m = x.numel() // x.shape[-1]
+    # Registered Hopper weights at decode sizes: the 12-bit cw stream (ops/gemm/bf16_cw.py).
+    if bias is None and addend is None:
+        if (output := bf16_cw_try(x, weight)) is not None:
+            return output
+    else:
+        bf16_cw_unpack_weight(weight)  # a weight held as 12-bit code: make its BF16 values readable
     if _enable_bf16_splitk_gemm and use_bf16_splitk_gemm(
         m, weight.shape[0], weight.shape[1]
     ):
@@ -611,6 +618,11 @@ class UnquantizedLinearMethod(LinearMethodBase):
                 return bf16_gemm_dispatch(x, layer.weight, bias)
             return _bf16_gemm_dispatch_impl(x, layer.weight, bias)
 
+        if bias is None:
+            if (output := bf16_cw_try(x, layer.weight)) is not None:
+                return output
+        else:
+            bf16_cw_unpack_weight(layer.weight)
         return F.linear(x, layer.weight, bias)
 
     def apply_with_addend(

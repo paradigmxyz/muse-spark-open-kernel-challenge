@@ -31,6 +31,12 @@ Everything SP lives here so the feature stays decoupled from model code and from
 
 SP runs for prefill (EXTEND) only and is off by default; with the flag off,
 nothing in this module executes.
+
+Changes: without the fused collective GEMMs (Hopper), large prefill participants
+overlap their all-gather / reduce-scatter with the GEMM through the copy engines
+(``layers/communication/sp_copy_engine.py``), falling back to NCCL otherwise;
+torch's fused all-gather-matmul keeps every symmetric workspace it has used alive
+(captured graphs point at them) and is skipped in a capture that would grow it.
 """
 
 from __future__ import annotations
@@ -73,16 +79,21 @@ def layernorm_sp_enabled() -> bool:
     return get_flags().sp.enabled
 
 
-def runs_sp(forward_mode) -> bool:
-    """Whether this forward runs SP: an enabled model, prefill only.
+def runs_sp(forward_mode, num_tokens: Optional[int] = None) -> bool:
+    """Whether this forward runs SP: an enabled model, prefill only, and at least
+    ``SGLANG_LAYERNORM_SP_MIN_TOKENS`` tokens. Every call site of one forward
+    passes the same (padded) token count, so they agree on every TP rank.
 
     Code outside the CUDA-graph-captured region must use this and not
     ``get_forward().sp_active``: Python writes made inside that region do not
     re-execute on graph replay, so the flag is stale there.
     """
+    from sglang.srt.environ import envs
     from sglang.srt.model_executor.forward_batch_info import ForwardMode
 
-    return layernorm_sp_enabled() and forward_mode == ForwardMode.EXTEND
+    if not (layernorm_sp_enabled() and forward_mode == ForwardMode.EXTEND):
+        return False
+    return num_tokens is None or num_tokens >= envs.SGLANG_LAYERNORM_SP_MIN_TOKENS.get()
 
 
 class _SPForwardState:
@@ -156,7 +167,7 @@ def maybe_exit_gather(
     and the predicate from ``runs_sp``, so this stays correct on CUDA graph
     replay, where the writes made inside the captured region do not re-execute.
     """
-    if not runs_sp(forward_mode) or input_ids is None:
+    if input_ids is None or not runs_sp(forward_mode, input_ids.shape[0]):
         return hidden_states, hidden_states_before_norm
     num_tokens = input_ids.shape[0]
     hidden_states = sp_exit_gather(hidden_states, num_tokens=num_tokens)
@@ -193,6 +204,7 @@ def sp_fused_matmul_eligible(linear) -> bool:
     """
     if (
         not (_HAS_TORCH_SYMM_MEM_FUSED or getattr(linear, "_sp_use_cutlass", False))
+        or getattr(linear, "_sp_disable_fused", False)
         or linear.bias is not None
     ):
         return False
@@ -201,6 +213,33 @@ def sp_fused_matmul_eligible(linear) -> bool:
     if not isinstance(linear.quant_method, UnquantizedLinearMethod):
         return False
     return linear.weight.dtype in (torch.bfloat16, torch.float16)
+
+
+# Every workspace tensor torch's fused ops have used, per group. get_symm_mem_workspace replaces (and so frees) the
+# group's workspace when a larger one is requested; a CUDA graph captured earlier still points at the old one, and
+# its replay would then touch freed peer memory. Holding the old tensors keeps every captured pointer mapped.
+_torch_symm_workspaces: dict = {}
+
+
+def _torch_symm_workspace_ready(group_name: str, nbytes: int) -> bool:
+    """Whether torch's fused all-gather-matmul may run now: it cannot grow its workspace while a graph is being
+    captured (it raises), so a capture that would need a larger one takes the fallback path instead. Every rank
+    sees the same shapes and capture state, so every rank makes the same choice."""
+    if not torch.cuda.is_current_stream_capturing():
+        return True
+    import torch.distributed._symmetric_memory as symm_mem
+
+    ws = getattr(symm_mem, "_group_name_to_workspace_tensor", {}).get(group_name)
+    return ws is not None and ws.numel() * ws.element_size() >= nbytes
+
+
+def _keep_torch_symm_workspace(group_name: str) -> None:
+    import torch.distributed._symmetric_memory as symm_mem
+
+    ws = getattr(symm_mem, "_group_name_to_workspace_tensor", {}).get(group_name)
+    kept = _torch_symm_workspaces.setdefault(group_name, [])
+    if ws is not None and not any(t is ws for t in kept):
+        kept.append(ws)
 
 
 def column_parallel_g_matmul(
@@ -229,14 +268,23 @@ def column_parallel_g_matmul(
                 get_parallel().tp_group.device_group,
                 workspace=sp_collective_gemm_workspace,
             )[:num_tokens]
+        from sglang.kernels.ops.gemm.bf16_cw import bf16_cw_unpack_weight
+
         group_name = get_parallel().tp_group.device_group.group_name
-        _, mm_outputs = torch.ops.symm_mem.fused_all_gather_matmul(
-            input_parallel.contiguous(),
-            [linear.weight.t()],
-            gather_dim=0,
-            group_name=group_name,
-        )
-        return mm_outputs[0][:num_tokens]
+        shard = input_parallel.contiguous()
+        if _torch_symm_workspace_ready(group_name, shard.numel() * shard.element_size()):
+            bf16_cw_unpack_weight(linear.weight)  # a weight held as 12-bit code: make its BF16 values readable
+            _, mm_outputs = torch.ops.symm_mem.fused_all_gather_matmul(
+                shard,
+                [linear.weight.t()],
+                gather_dim=0,
+                group_name=group_name,
+            )
+            _keep_torch_symm_workspace(group_name)
+            return mm_outputs[0][:num_tokens]
+    output = _copy_engine_all_gather_matmul(linear, input_parallel, bias)
+    if output is not None:
+        return output[:num_tokens]
     gathered = sp_exit_gather(input_parallel, num_tokens=num_tokens)
     return linear.quant_method.apply(linear, gathered, bias)
 
@@ -279,7 +327,58 @@ def row_parallel_gbar_matmul(linear, input_: torch.Tensor, bias) -> torch.Tensor
             scatter_dim=0,
             group_name=group_name,
         )
+    output = _copy_engine_matmul_reduce_scatter(linear, x, bias)
+    if output is not None:
+        return output
     full = linear.quant_method.apply(linear, x, bias)
     output = full.new_empty((padded // tp_size, *full.shape[1:]))
     get_parallel().tp_group.reduce_scatter_tensor(output, full)
     return output
+
+
+# --- copy-engine overlap for the unfused participants (Hopper) ------------------
+def _plain_gemm_into(linear, bias):
+    """``out = x @ W.T`` into a preallocated block, for a linear whose prefill route
+    is the plain cuBLAS GEMM of ``UnquantizedLinearMethod.apply``; else None."""
+    from sglang.srt.layers.quantization.unquant import (
+        UnquantizedLinearMethod,
+        get_bf16_gemm_backend,
+    )
+
+    weight = linear.weight
+    backend = get_bf16_gemm_backend()
+    if (
+        bias is not None
+        or type(linear.quant_method) is not UnquantizedLinearMethod
+        or weight.dim() != 2
+        or weight.dtype not in (torch.bfloat16, torch.float16)
+        or backend.is_cutedsl()
+        or backend.is_gemv()
+    ):
+        return None
+    from sglang.kernels.ops.gemm.bf16_cw import bf16_cw_unpack_weight
+
+    bf16_cw_unpack_weight(weight)  # a weight held as 12-bit code: make its BF16 values readable
+    weight_t = weight.t()
+    return lambda x, out: torch.mm(x, weight_t, out=out)
+
+
+def _copy_engine_all_gather_matmul(linear, input_parallel, bias):
+    from sglang.srt.layers.communication.sp_copy_engine import sp_copy_engine_group
+
+    group = sp_copy_engine_group(input_parallel, input_parallel.shape[0])
+    gemm = _plain_gemm_into(linear, bias) if group is not None else None
+    if gemm is None or input_parallel.dtype != linear.weight.dtype:
+        return None
+    return group.all_gather_matmul(input_parallel, gemm, linear.weight.shape[0])
+
+
+def _copy_engine_matmul_reduce_scatter(linear, x, bias):
+    from sglang.srt.layers.communication.sp_copy_engine import sp_copy_engine_group
+
+    tp_size = get_parallel().tp_group.world_size
+    group = sp_copy_engine_group(x, x.shape[0] // tp_size)
+    gemm = _plain_gemm_into(linear, bias) if group is not None else None
+    if gemm is None or x.dtype != linear.weight.dtype:
+        return None
+    return group.matmul_reduce_scatter(x, gemm, linear.weight.shape[0])

@@ -820,6 +820,9 @@ class Envs:
     # HiCache host<->device transfers use the TMA staging kernel when the GPU
     # (sm_90+), row size and page size allow; set to 0 to force the register kernel.
     SGLANG_HICACHE_TMA_TRANSFER = EnvBool(True)
+    # Upload CPU host indices for the kernel io backend through pinned memory: a pageable
+    # .to(device) blocks the scheduler thread until its stream drains (the running forward).
+    SGLANG_HICACHE_PINNED_INDEX_UPLOAD = EnvBool(True)
     # Base token count for each MLA/DSA dedup broadcast chunk.
     SGLANG_MLA_DEDUP_CHUNK_TOKENS = EnvInt(2048)
     SGLANG_HICACHE_HF3FS_CONFIG_PATH = EnvStr(None)
@@ -2026,6 +2029,34 @@ class Envs:
     SGLANG_ENABLE_MUSE_SPARK_FINALIZE_AR = EnvBool(True)
     # Fuse the unpooler all-gather into the FFN-boundary norm-residual kernel.
     SGLANG_ENABLE_MUSE_SPARK_AG_NORM_FUSION = EnvBool(True)
+    # --enable-layernorm-sp: prefill forwards with fewer tokens stay replicated, where
+    # the extra per-layer collectives are bound by latency rather than bandwidth. At the
+    # default every SP forward has at least SGLANG_SP_COPY_ENGINE_MIN_ROWS rows per rank
+    # at TP8, so small, unevenly padded shards never take the SP collectives.
+    SGLANG_LAYERNORM_SP_MIN_TOKENS = EnvInt(4096)
+    # --prefill-decode-interval: a prefill forward of a few hundred tokens costs about as
+    # much as one of a few thousand (weight reads and per-layer launches dominate), and it
+    # stalls every running decode. With this set, only a prefill batch of at most this many
+    # new tokens that is not part of a chunked prefill arms the interval, and the decode
+    # rounds it holds are capped at half the running batch, so later arrivals share one
+    # forward while long prompts are never held. At the default, a chunked-prefill size of
+    # 16384, every batch that is not a chunk arms it. 0: the interval follows every prefill
+    # batch, as before.
+    SGLANG_PREFILL_DECODE_INTERVAL_SMALL_TOKENS = EnvInt(16384)
+    # --enable-layernorm-sp without fused collective GEMMs (Hopper): move the participant
+    # linears' all-gather / reduce-scatter by copy engine, overlapped with the GEMM, from
+    # this many token rows per rank (layers/communication/sp_copy_engine.py).
+    SGLANG_SP_COPY_ENGINE = EnvBool(True)
+    SGLANG_SP_COPY_ENGINE_MIN_ROWS = EnvInt(512)
+    SGLANG_SP_COPY_ENGINE_STREAMS = EnvInt(2)
+    # The same for the SP MoE stage's expert-input all-gather and partial-sum reduce-scatter
+    # (Hopper w4moe experts): the experts run per arrival group of source ranks. Groups: peers
+    # per call after the own rows, e.g. "5,2"; empty = all peers but one, then the last.
+    SGLANG_SP_COPY_ENGINE_MOE = EnvBool(True)
+    SGLANG_SP_COPY_ENGINE_MOE_GROUPS = EnvStr("")
+    # Device-side copy-engine barriers trap after this many ms instead of spinning forever
+    # when a peer never arrives (a fault on one rank), so the failure surfaces. 0 = no limit.
+    SGLANG_SP_COPY_ENGINE_BARRIER_TIMEOUT_MS = EnvInt(120000)
     SGLANG_USE_CUSTOM_ROUTER_SUM = EnvBoolWithAlias(
         False, deprecated_name="SGLANG_USE_TRITON_ROUTER_SUM"
     )

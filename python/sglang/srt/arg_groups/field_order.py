@@ -1,3 +1,4 @@
+# Changes (2026-11-13): appended speculative_dflash_prompt_lookup_min_match.
 """Field order preserving the ServerArgs positional constructor signature.
 
 Append new built-in fields to this tuple; inserting or regrouping changes existing
@@ -552,5 +553,6 @@ POSITIONAL_FIELD_ORDER = (
     "enable_return_aux_hidden_states",
     "aux_hidden_state_capture",
     "return_aux_hidden_state_layer_ids",
+    "speculative_dflash_prompt_lookup_min_match",
 )
 # fmt: on

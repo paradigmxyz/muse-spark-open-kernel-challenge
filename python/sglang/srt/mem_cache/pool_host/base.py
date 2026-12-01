@@ -28,6 +28,8 @@ _is_hip = is_hip()
 HICACHE_HOST_MEMORY_RESERVE_BYTES: int = 10 * (1024**3)
 
 _WRITE_BACK_STAGING_PAGE_CHUNK = 64
+# the batched-copy threshold of staged_write_back.cuh: smaller pages take the all-layer transfer kernel instead
+_WRITE_BACK_STAGING_MIN_PAGE_BYTES = 128 * 1024
 
 
 _host_memory_budget: ContextVar[Optional[int]] = ContextVar(

@@ -1,3 +1,4 @@
+# Changes (2026-11-13): new field speculative_dflash_prompt_lookup_min_match.
 """Config fields of the ``spec`` namespace."""
 
 from __future__ import annotations
@@ -71,6 +72,10 @@ class Spec(msgspec.Struct):
         Optional[int],
         "DFLASH only. Block size (verify window length). Alias of --speculative-num-draft-tokens for DFLASH.",
     ] = None
+    speculative_dflash_prompt_lookup_min_match: A[
+        int,
+        "DFLASH only. When > 0, a request's draft block is replaced by a continuation copied from its own earlier tokens (prompt and output) whenever its last N >= this many tokens recur there and the copy agrees with the drafter's first token (or N is at least twice this). Verification is unchanged, so outputs are too. 0 disables.",
+    ] = 0
     speculative_domino_candidate_pool_size: A[
         int,
         "Domino only. Size of the approximate block-shared base-logit candidate pool. Set to 0 to score the full vocabulary.",

@@ -29,8 +29,14 @@ from sglang.kernels.ops.layernorm.muse_spark_rmsnorm_nvfp4_quant import (
 from sglang.kernels.ops.moe.muse_spark_post_expert_finalize_triton import (
     fused_post_expert_norm_weighted_sum,
 )
+from sglang.kernels.ops.moe.nvfp4_w4moe import (
+    NvFp4W4MoeBank,
+    nvfp4_w4moe_forward,
+    nvfp4_w4moe_supports,
+)
 from sglang.srt.layers.moe import MoeRunnerBackend, get_moe_runner_backend
 from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
+from sglang.srt.layers.muse_spark.muse_spark_layers import MuseSpark1xRMSNorm
 from sglang.srt.layers.muse_spark.muse_spark_nvfp4_moe import (
     MuseSparkNvFp4FusedMoEMethod,
 )
@@ -132,6 +138,18 @@ class MuseSpark1xFp4Experts(nn.Module):
         capability = get_device_capability() if is_cuda() else None
         self.use_marlin = self.moe_runner_backend.is_marlin()
         self._sm_major = capability[0] if capability is not None else 0
+        # Replaces Marlin's bank; Marlin stays for shapes and devices this kernel doesn't build for.
+        self.use_w4moe = (
+            self.use_marlin
+            and self._sm_major == 9
+            and nvfp4_w4moe_supports(
+                hidden_size=hidden_size,
+                intermediate_size=intermediate_size,
+                num_local_experts=num_local_experts,
+                top_k=top_k,
+            )
+        )
+        self.w4moe_bank: Optional[NvFp4W4MoeBank] = None
         if not self.use_marlin and capability is not None and capability < (10, 0):
             raise ValueError(
                 f"--moe-runner-backend {self.moe_runner_backend.value} needs a "
@@ -166,6 +184,7 @@ class MuseSpark1xFp4Experts(nn.Module):
             )
         )
         self.register_buffer("_post_expert_norm_weight", None, persistent=False)
+        self.register_buffer("_w4moe_ss_weight", None, persistent=False)
 
         expert_map = None
         if num_local_experts != num_experts:
@@ -218,6 +237,7 @@ class MuseSpark1xFp4Experts(nn.Module):
             # not treated as submodules.
             object.__setattr__(self, "_post_expert_norm", None)
             self._post_expert_norm_weight = None
+            self._w4moe_ss_weight = None
             return
         # Lazy import to avoid circular import at module load.
         from sglang.srt.layers.muse_spark.muse_spark_layers import (
@@ -235,6 +255,11 @@ class MuseSpark1xFp4Experts(nn.Module):
         self._post_expert_norm_weight = weight.detach().to(torch.bfloat16)
         eps = float(getattr(post_expert_norm, "eps", 1e-8))
         weight_first = isinstance(post_expert_norm, MuseSpark1xRMSNormWithInputScale)
+        self._w4moe_ss_weight = (
+            self._post_expert_norm_weight
+            if weight_first
+            else torch.ones_like(self._post_expert_norm_weight)
+        )
         self._post_expert_norm_eps = eps
         self._post_expert_norm_weight_first = weight_first
         # Rebuild the fused op with the correct eps/weight_first; the old
@@ -536,13 +561,34 @@ class MuseSpark1xFp4Experts(nn.Module):
                 "outputs are mis-scaled per expert. Run this checkpoint on "
                 "SM100+ with --moe-runner-backend flashinfer_trtllm instead."
             )
-        if pre_expert_norm is not None:
+        # w4moe folds a plain pre-expert RMSNorm into its permute kernel, which reads every token row anyway.
+        fuse_pre_norm = (
+            self.use_w4moe
+            and type(pre_expert_norm) is MuseSpark1xRMSNorm
+            and pre_expert_norm.weight is not None
+            and hidden_states.dtype == torch.bfloat16
+        )
+        if pre_expert_norm is not None and not fuse_pre_norm:
             hidden_states = pre_expert_norm(hidden_states)
+        if self._post_expert_norm is not post_expert_norm:
+            self.set_post_expert_norm(post_expert_norm)
+        if self.use_w4moe:
+            return nvfp4_w4moe_forward(
+                hidden_states,
+                topk_scores,
+                topk_ids,
+                bank=self.w4moe_bank,
+                local_expert_offset=self.local_expert_offset,
+                num_experts=self.global_num_experts,
+                ss_weight=self._w4moe_ss_weight,
+                norm_weight=self._post_expert_norm_weight,
+                eps=self._post_expert_norm_eps,
+                pre_norm_weight=pre_expert_norm._get_effective_weight() if fuse_pre_norm else None,
+                pre_norm_eps=pre_expert_norm.eps if fuse_pre_norm else 0.0,
+            )
         expert_outputs, local_topk_ids = self._marlin_expert_outputs(
             hidden_states, topk_scores, topk_ids
         )
-        if self._post_expert_norm is not post_expert_norm:
-            self.set_post_expert_norm(post_expert_norm)
         if self._post_expert_norm_weight is not None:
             return fused_post_expert_norm_weighted_sum(
                 expert_outputs,

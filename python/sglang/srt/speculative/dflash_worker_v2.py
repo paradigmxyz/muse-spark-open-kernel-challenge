@@ -1,3 +1,5 @@
+# Changes (2026-11-13): optional prompt-lookup drafts (--speculative-dflash-prompt-lookup-min-match;
+# speculative/dflash_prompt_lookup.py) replace the DFlash block where the context recurs.
 import logging
 import math
 import os
@@ -59,6 +61,10 @@ from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
 from sglang.srt.speculative.dflash_dp import gather_draft_embedding
 from sglang.srt.speculative.dflash_info import DFlashVerifyInput
 from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
+from sglang.srt.speculative.dflash_prompt_lookup import (
+    check_prompt_lookup_min_match,
+    maybe_create_prompt_lookup,
+)
 from sglang.srt.speculative.dflash_utils import (
     _get_or_create_chain_verify_buffers,
     apply_dflash_simulated_acceptance,
@@ -614,6 +620,48 @@ class DFlashWorkerV2(BaseSpecWorker):
         self._out_tokens_bufs: List[torch.Tensor] = []
         self._new_seq_lens_bufs: List[torch.Tensor] = []
         self._target_logits_processor = self._defer_target_verify_gather()
+        # Built on first use: the req-to-token pool may not exist yet here.
+        self._prompt_lookup_min_match = get_spec().speculative_dflash_prompt_lookup_min_match
+        check_prompt_lookup_min_match(self._prompt_lookup_min_match)
+        self._prompt_lookup_reason = (
+            self._prompt_lookup_unsupported_reason(server_args) if self._prompt_lookup_min_match else None
+        )
+        self._prompt_lookup_obj = None
+        self._prompt_lookup_ready = not self._prompt_lookup_min_match
+
+    @property
+    def _prompt_lookup(self):
+        if not self._prompt_lookup_ready:
+            pool = self.model_runner.req_to_token_pool
+            if pool is None:
+                return None
+            self._prompt_lookup_ready = True
+            self._prompt_lookup_obj = maybe_create_prompt_lookup(
+                min_match=self._prompt_lookup_min_match,
+                req_to_token_pool=pool,
+                max_bs=pool.req_to_token.shape[0],
+                unsupported_reason=self._prompt_lookup_reason,
+                device=self.device,
+                log=get_parallel().tp_rank == 0,
+            )
+        return self._prompt_lookup_obj
+
+    def _prompt_lookup_unsupported_reason(self, server_args) -> Optional[str]:
+        # Lookup drafts are point masses: the greedy and target-only sampled
+        # accept paths take any chain, the selector/LiLiCorr q-based paths do not.
+        # With a candidate selector the lookup applies only on steps whose accept
+        # is point-mass (no selector sample staged: all-greedy batches).
+        if self._is_domino or self.lilicorr is not None:
+            return "the draft head proposes sampled or rollout tokens"
+        if get_parallel().attn_dp_enabled:
+            return "dp attention is not supported"
+        if int(getattr(server_args, "pp_size", 1) or 1) > 1:
+            return "pipeline parallelism is not supported"
+        if str(getattr(server_args, "disaggregation_mode", "null")) != "null":
+            return "PD disaggregation is not supported (decode never sees the prompt)"
+        if not (is_cuda() or is_hip()):
+            return "needs a Triton GPU backend"
+        return None
 
     def _defer_target_verify_gather(self) -> Optional[LogitsProcessor]:
         processors = [
@@ -2412,6 +2460,9 @@ class DFlashWorkerV2(BaseSpecWorker):
                 extend_lens=ctx_lens,
             )
 
+            if self._prompt_lookup is not None:
+                self._prompt_lookup.record_extend(batch)
+
             # Avoid copying large hidden-state buffers to CPU in overlap scheduling.
             logits_output.hidden_states = None
 
@@ -2810,6 +2861,14 @@ class DFlashWorkerV2(BaseSpecWorker):
         draft_tokens = self._draft_block_tokens_buf[:bs]
         draft_tokens[:, 0].copy_(block_ids[:, 0])
         draft_tokens[:, 1:].copy_(draft_next)
+        if self._prompt_lookup is not None and self._selector_sample is None:
+            # Same chain shape; only the token ids may change. Skipped when the
+            # selector's q-based sampled accept will read the drafts.
+            self._prompt_lookup.apply(
+                draft_tokens=draft_tokens,
+                seq_lens=prefix_lens,
+                req_pool_indices=batch.req_pool_indices,
+            )
 
         # Must stay ahead of the target verify launch below.
         grammar_tree = (
