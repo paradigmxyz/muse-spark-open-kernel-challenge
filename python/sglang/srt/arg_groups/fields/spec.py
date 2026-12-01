@@ -281,3 +281,9 @@ class Spec(msgspec.Struct):
         int,
         "Fail startup if the tokenized external ngram corpus exceeds this many tokens. Tune this based on your CPU memory budget.",
     ] = 10000000
+    enable_muse_spark_dflash_fusion: A[
+        bool,
+        "Muse Spark DFlash drafter: a Triton kernel for the grouped convolutions in place of "
+        "the torch.compile one (same FP32 arithmetic, bf16 output) and FlashAttention 3 reading "
+        "the drafter's strided q in place instead of a contiguous copy.",
+    ] = False

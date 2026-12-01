@@ -453,6 +453,13 @@ class ExecKernel(msgspec.Struct):
             resolvable=True,
         ),
     ] = None
+    enable_muse_spark_fa3_decode_fusion: A[
+        bool,
+        "Muse Spark with the FlashAttention-3 backend and an FP8 KV cache: in decode and "
+        "target-verify CUDA graphs, build the FA3 scheduler metadata once per step instead of in "
+        "every layer's attention call, and fuse the Q/K RMSNorm, RoPE, FP8 Q cast and KV-cache "
+        "store into one kernel. Same outputs as the unfused path. SM90 only; prefill is unchanged.",
+    ] = False
 
 
 class ExecMamba(msgspec.Struct):
@@ -763,6 +770,15 @@ class ExecComm(msgspec.Struct):
         "Enable INT8 quantization of TP communications (limited support).",
     ] = False
     enable_flashinfer_allreduce_fusion: A[bool, Arg(no_cli=True)] = False
+    enable_muse_spark_hopper_decode_shard: A[
+        bool,
+        "On SM90, run the Muse Spark pooler and unpooler projections as SM100 does for "
+        "batches of up to 512 tokens outside sequence-parallel prefill: each TP rank "
+        "computes its column slice and a multicast all-gather assembles the rows; the "
+        "unpooler gather is fused into the one-CTA FFN norm-residual kernel. TP4/TP8 with "
+        "a multicast-capable custom all-reduce only. Same precision as the replicated "
+        "GEMM; only the GEMM summation order can differ.",
+    ] = False
     enforce_disable_flashinfer_allreduce_fusion: A[
         bool,
         "Enforce disable FlashInfer allreduce fusion.",
@@ -1009,6 +1025,25 @@ class ExecMoe(msgspec.Struct):
         "Number of routed experts per MoE layer kept resident on the GPU. Required with "
         "--enable-paged-experts; at least the router's top-k.",
     ] = None
+    enable_muse_spark_trackb_moe: A[
+        bool,
+        "Run the Muse Spark NVFP4 routed experts with the Track B kernels instead of "
+        "Marlin W4A16 when --moe-runner-backend is marlin: a persistent fused MoE kernel "
+        "for small batches (decode, verify) and a grouped wgmma kernel for prefill, both "
+        "reading one lossless repack of the NVFP4 weights (Marlin's copy is never built). "
+        "Same precision as Marlin (BF16 MMA, FP32 accumulation); only the summation "
+        "order differs. SM90 only, 32 local experts of 256, top-8, hidden and "
+        "intermediate size 4096; other layers keep Marlin. Kernels are JIT-compiled at "
+        "load (needs nvcc and ninja).",
+    ] = False
+    enable_muse_spark_router_hoist: A[
+        bool,
+        "Muse Spark MoE: run the router side stream at priority -1 and, for Marlin and "
+        "Track B experts outside sequence-parallel prefill, apply the pre-expert norm "
+        "on the main stream while the router runs instead of after the router join. "
+        "On SM90 the pre-expert norm also runs as a PDL CUDA kernel that reproduces "
+        "torch's RMSNorm reduction order. Results are bit-identical.",
+    ] = False
 
     # -------------------------------------------------------------------------
     # Ktransformers/AMX expert parallelism

@@ -58,6 +58,9 @@ class AttentionType(Enum):
 
 
 class RadixAttention(nn.Module):
+    # FA3 may read a row-strided q in place; the DFlash drafter attention sets it True.
+    fa_strided_q: bool = False
+
     def __init__(
         self,
         num_heads: int,

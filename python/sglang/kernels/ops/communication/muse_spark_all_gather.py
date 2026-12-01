@@ -35,6 +35,15 @@ MAX_TOKENS = 512
 _VEC = 8
 
 
+def hopper_decode_shard_enabled(device: Optional[torch.device] = None) -> bool:
+    from sglang.srt.runtime_context import get_exec
+
+    return (
+        torch.cuda.get_device_capability(device) == (9, 0)
+        and get_exec().comm.enable_muse_spark_hopper_decode_shard
+    )
+
+
 @cache_once
 def _jit_module(n: int, world_size: int) -> Module:
     args = make_cpp_args(n, world_size, is_arch_support_pdl())
@@ -72,7 +81,10 @@ def gemm_ag_supported(
             or (
                 comm.world_size in (4, 8)
                 and n in (4096, 8192)
-                and torch.cuda.get_device_capability(x.device) == (10, 3)
+                and (
+                    torch.cuda.get_device_capability(x.device) == (10, 3)
+                    or hopper_decode_shard_enabled(x.device)
+                )
             )
         )
         and weight.shape[1] == k

@@ -26,6 +26,7 @@ from sglang.kernels.ops.layernorm.muse_spark_rmsnorm_nvfp4_quant import (
     fused_norm_fp4_quant,
     fused_norm_fp4_quant_static,
 )
+from sglang.kernels.ops.moe import muse_spark_trackb
 from sglang.kernels.ops.moe.muse_spark_post_expert_finalize_triton import (
     fused_post_expert_norm_weighted_sum,
 )
@@ -35,6 +36,10 @@ from sglang.srt.layers.muse_spark.muse_spark_nvfp4_moe import (
     MuseSparkNvFp4FusedMoEMethod,
 )
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
+from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
+    eager_on_graph,
+)
+from sglang.srt.runtime_context import get_exec
 from sglang.srt.utils.common import get_device_capability, is_cuda
 
 if TYPE_CHECKING:
@@ -51,6 +56,9 @@ _NVFP4_PER_TOKEN_SCALE_INV = 1.0 / (448.0 * 6.0)
 
 _MARLIN_SHAPE_ALIGNMENT = 64
 _MARLIN_BLOCK_SIZE_M_CANDIDATES = (8, 16, 32, 48, 64)
+# A break in breakable (prefill) graphs, so every prefill replay runs it on the host;
+# decode graphs only publish the error word, which the next prefill reads.
+_check_trackb_error_word = eager_on_graph(muse_spark_trackb.check_error_word)
 
 
 def _resolve_moe_runner_backend():
@@ -131,6 +139,11 @@ class MuseSpark1xFp4Experts(nn.Module):
 
         capability = get_device_capability() if is_cuda() else None
         self.use_marlin = self.moe_runner_backend.is_marlin()
+        self.use_trackb_moe = (
+            self.use_marlin and get_exec().moe.enable_muse_spark_trackb_moe
+        )
+        # Set at load when the Marlin-backend experts are repacked for Track B instead.
+        self.trackb_bank: Optional[muse_spark_trackb.TrackBBank] = None
         self._sm_major = capability[0] if capability is not None else 0
         if not self.use_marlin and capability is not None and capability < (10, 0):
             raise ValueError(
@@ -538,6 +551,10 @@ class MuseSpark1xFp4Experts(nn.Module):
             )
         if pre_expert_norm is not None:
             hidden_states = pre_expert_norm(hidden_states)
+        if self.trackb_bank is not None:
+            return self._forward_trackb(
+                hidden_states, topk_scores, topk_ids, post_expert_norm
+            )
         expert_outputs, local_topk_ids = self._marlin_expert_outputs(
             hidden_states, topk_scores, topk_ids
         )
@@ -558,6 +575,32 @@ class MuseSpark1xFp4Experts(nn.Module):
             post_expert_norm=post_expert_norm,
             out_dtype=hidden_states.dtype,
             slot_expert_ids=local_topk_ids,
+        )
+
+    def _forward_trackb(
+        self,
+        hidden_states: torch.Tensor,
+        topk_scores: torch.Tensor,
+        topk_ids: torch.Tensor,
+        post_expert_norm: nn.Module,
+    ) -> torch.Tensor:
+        if self._post_expert_norm is not post_expert_norm:
+            self.set_post_expert_norm(post_expert_norm)
+        if not self._post_expert_norm_weight_first:
+            raise RuntimeError(
+                "Track B's finalize fuses only the weight-first post-expert norm"
+            )
+        muse_spark_trackb.log_load_once(hidden_states.device)
+        if self.trackb_bank.watch:
+            _check_trackb_error_word(hidden_states.device)
+        return muse_spark_trackb.forward(
+            self.trackb_bank,
+            hidden_states,
+            topk_ids,
+            topk_scores,
+            local_start=self.local_expert_offset,
+            norm_weight=self._post_expert_norm_weight,
+            eps=self._post_expert_norm_eps,
         )
 
     def prepare_input(

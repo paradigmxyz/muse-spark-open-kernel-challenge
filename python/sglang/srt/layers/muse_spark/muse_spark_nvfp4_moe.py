@@ -4,13 +4,18 @@ from __future__ import annotations
 
 from typing import cast
 
+import logging
+
 import torch
 
+from sglang.kernels.ops.moe import muse_spark_trackb
 from sglang.srt.layers.quantization.modelopt_quant import (
     ModelOptNvFp4FusedMoEMethod,
     _compute_gemm1_alphas,
 )
 from sglang.srt.layers.utils import copy_or_rebind_param
+
+logger = logging.getLogger(__name__)
 
 
 def _align_fp4_moe_weights_for_flashinfer_trtllm(layer) -> None:
@@ -138,10 +143,48 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
                 delattr(layer, native)
         return result
 
+    def _process_weights_for_trackb(self, layer) -> bool:
+        """Repack into Track B's layout and free the loaded copy; False leaves the layer untouched."""
+        if not muse_spark_trackb.supports(
+            num_experts=layer.global_num_experts,
+            num_local_experts=layer.num_local_experts,
+            hidden_size=layer.hidden_size,
+            intermediate_size=layer.intermediate_size_per_partition,
+            top_k=layer.top_k,
+        ):
+            logger.warning(
+                "--enable-muse-spark-trackb-moe: unsupported device or expert shape "
+                "(needs SM90, 256 experts with 32 per rank, top-8, hidden and "
+                "intermediate 4096); this layer runs the Marlin MoE."
+            )
+            return False
+        bank = muse_spark_trackb.repack_experts(
+            w13=layer.gate_up_proj.data,
+            w13_sf=layer.gate_up_proj_weight_scale.data,
+            # One w1/w3 global scale, the gate's, as the Marlin branch of
+            # ModelOptNvFp4FusedMoEMethod collapses it; the post-expert norm cancels the gain.
+            w13_gs=layer.gate_up_proj_weight_scale_2.data[:, 0],
+            w2=layer.down_proj.data,
+            w2_sf=layer.down_proj_weight_scale.data,
+            w2_gs=layer.down_proj_weight_scale_2.data,
+        )
+        if bank is None:
+            logger.warning(
+                "--enable-muse-spark-trackb-moe: subnormal or NaN block scales; "
+                "this layer runs the Marlin MoE."
+            )
+            return False
+        layer.trackb_bank = bank
+        for _, native in self._MARLIN_PARAM_ALIASES:
+            del layer._parameters[native]
+        return True
+
     def process_weights_after_loading(self, layer):
         """Prepare the TRT-LLM layout from native HF parameters in place."""
         backend = getattr(self, "_moe_runner_backend", None)
         if backend is not None and backend.is_marlin():
+            if layer.use_trackb_moe and self._process_weights_for_trackb(layer):
+                return None
             return self._process_weights_for_marlin(layer)
         input_scale = layer.gate_up_proj_input_scale.max().float()
         output_scale = layer.down_proj_input_scale.max().float()

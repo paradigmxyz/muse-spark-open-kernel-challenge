@@ -104,6 +104,25 @@ def handle_layernorm_sp(server_args: ServerArgs) -> None:
                 "SGLANG_MOE_NVFP4_DISPATCH=0 so FlashInfer A2A transports "
                 "BF16 activations and sizes its workspace for the BF16 payload."
             )
+        if cfg.moe_runner_backend == "marlin":
+            from sglang.srt.model_executor.cuda_graph_config import Backend
+
+            # The SP linears' symmetric workspace is sized by the captured buckets.
+            prefill = cfg.cuda_graph_config.prefill
+            if (
+                prefill.backend == Backend.BREAKABLE
+                and prefill.bs
+                and (
+                    cfg.chunked_prefill_size <= 0
+                    or max(prefill.bs) < cfg.chunked_prefill_size
+                )
+            ):
+                raise ValueError(
+                    "Muse Spark --enable-layernorm-sp with --moe-runner-backend marlin "
+                    "requires the largest prefill capture bucket to cover "
+                    "--chunked-prefill-size; a larger eager prefill could replace "
+                    "captured SP workspaces."
+                )
 
 
 def validate_layernorm_sp(
@@ -153,22 +172,31 @@ def validate_layernorm_sp(
                 "weights with --quantization modelopt_fp4, or BF16 weights with "
                 "--enable-megamoe-for-layernorm-sp."
             )
-        if enable_megamoe_for_layernorm_sp:
-            if moe_a2a_backend not in ("none", "flashinfer"):
+        if moe_runner_backend == "marlin":
+            # The Marlin-backend experts stay rank-local: SP gathers the token
+            # shards, runs them and reduce-scatters, so no A2A backend is involved.
+            if enable_megamoe_for_layernorm_sp or moe_a2a_backend != "none":
                 raise ValueError(
-                    "Muse MegaMoE prefill requires --moe-a2a-backend none or flashinfer; "
-                    "MegaMoE performs its own dispatch/combine and decode uses all-reduce."
+                    "Muse Spark --enable-layernorm-sp with --moe-runner-backend marlin "
+                    "requires --moe-a2a-backend none and no MegaMoE."
                 )
-        elif moe_a2a_backend != "flashinfer":
-            raise ValueError(
-                "Muse Spark --enable-layernorm-sp requires "
-                "--moe-a2a-backend flashinfer."
-            )
-        if moe_runner_backend != "flashinfer_trtllm":
-            raise ValueError(
-                "Muse Spark --enable-layernorm-sp requires "
-                "--moe-runner-backend flashinfer_trtllm."
-            )
+        else:
+            if enable_megamoe_for_layernorm_sp:
+                if moe_a2a_backend not in ("none", "flashinfer"):
+                    raise ValueError(
+                        "Muse MegaMoE prefill requires --moe-a2a-backend none or flashinfer; "
+                        "MegaMoE performs its own dispatch/combine and decode uses all-reduce."
+                    )
+            elif moe_a2a_backend != "flashinfer":
+                raise ValueError(
+                    "Muse Spark --enable-layernorm-sp requires "
+                    "--moe-a2a-backend flashinfer."
+                )
+            if moe_runner_backend != "flashinfer_trtllm":
+                raise ValueError(
+                    "Muse Spark --enable-layernorm-sp requires "
+                    "--moe-runner-backend flashinfer_trtllm or marlin."
+                )
     if attn_dp_enabled:
         raise ValueError(
             "--enable-layernorm-sp is not compatible with attention DP: "

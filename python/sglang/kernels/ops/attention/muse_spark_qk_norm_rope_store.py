@@ -159,12 +159,16 @@ class FusedQKNorm(BaseFusedOp):
         num_q_heads: int,
         num_kv_heads: int,
         eps: float,
+        tile_by_qk_rows: bool = False,
     ):
         super().__init__()
         self._head_dim = head_dim
         self._num_q_heads = num_q_heads
         self._num_kv_heads = num_kv_heads
         self._eps = eps
+        # Pick the tile from the Q and K rows even with a KV store, so the norm
+        # reduces in the order of the same call without the store.
+        self._tile_by_qk_rows = tile_by_qk_rows
 
     def _slices(self, qkv: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         q_size = self._num_q_heads * self._head_dim
@@ -333,7 +337,12 @@ class FusedQKNorm(BaseFusedOp):
         has_kv = kv_store is not None
         heads = self._num_q_heads + self._num_kv_heads * (2 if has_kv else 1)
         n_rows = tokens * heads
-        block_m, num_warps = _triton_config(n_rows)
+        tile_rows = (
+            tokens * (self._num_q_heads + self._num_kv_heads)
+            if self._tile_by_qk_rows
+            else n_rows
+        )
+        block_m, num_warps = _triton_config(tile_rows)
         has_rope = positions is not None
         pdl = {"USE_PDL": True, "launch_pdl": True} if is_arch_support_pdl() else {}
         if has_rope:

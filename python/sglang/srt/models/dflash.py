@@ -12,12 +12,18 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from sglang.kernels.ops.speculative.dflash import selector_walk_triton
+from sglang.kernels.ops.speculative.dflash import (
+    grouped_conv2_supported,
+    grouped_conv2_triton,
+    selector_walk_triton,
+)
+from sglang.kernels.ops.communication.muse_spark_all_gather import gemm_ag_supported
 from sglang.kernels.ops.speculative.lilicorr import lilicorr_topk_lse
 from sglang.srt.configs.draft_parallel import DraftParallelSpec, DraftTPExecution
 from sglang.srt.configs.laguna import normalize_gating
 from sglang.srt.distributed.communication_op import tensor_model_parallel_all_gather
 from sglang.srt.layers.activation import SiluAndMul
+from sglang.srt.layers.communication.muse_spark_gemm_ag import gemm_ag
 from sglang.srt.layers.layernorm import GemmaRMSNorm, RMSNorm
 from sglang.srt.layers.linear import (
     ColumnParallelLinear,
@@ -331,6 +337,8 @@ class DFlashAttention(nn.Module):
             attn_type=self.attn_type,
             quant_config=quant_config,
         )
+        # q is a strided view of the fused qkv; FA3 reads it in place.
+        self.attn.fa_strided_q = get_spec().enable_muse_spark_dflash_fusion
 
     def _build_qkv_proj(self, bias: bool, quant_config, prefix: str) -> nn.Module:
         return QKVParallelLinear(
@@ -554,6 +562,7 @@ class DFlashGroupedConv(nn.Module):
         self.taps = int(taps)
         self.group_size = int(group_size)
         self.num_groups = hidden_size // self.group_size
+        self.fused_conv = get_spec().enable_muse_spark_dflash_fusion
         # [input/output, tap, channel], the layout training exports.
         base_kernel = torch.zeros(2, self.taps, hidden_size)
         base_kernel[:, 0] = 1.0
@@ -563,6 +572,22 @@ class DFlashGroupedConv(nn.Module):
         )
 
     def _convolve(self, hidden_states, delta, side: int) -> torch.Tensor:
+        base = self.base_kernel[side]
+        if self.fused_conv and grouped_conv2_supported(
+            hidden_states=hidden_states,
+            delta=delta,
+            base=base,
+            block_size=self.block_size,
+            group_size=self.group_size,
+            taps=self.taps,
+        ):
+            return grouped_conv2_triton(
+                hidden_states=hidden_states,
+                delta=delta,
+                base=base,
+                block_size=self.block_size,
+                group_size=self.group_size,
+            )
         # Marked here, not inside: by the time the compiled function traces, the dim
         # is symbolic and the group index costs an integer div and mod per element.
         torch._dynamo.mark_static(hidden_states, 1)
@@ -571,7 +596,7 @@ class DFlashGroupedConv(nn.Module):
         return _grouped_conv(
             hidden_states,
             delta,
-            self.base_kernel[side],
+            base,
             self.block_size,
             self.num_groups,
             self.group_size,
@@ -705,6 +730,9 @@ class DFlashDraftModel(nn.Module):
         self.lilicorr: Optional[nn.Module] = None
         self.is_nemotron_35_draft = is_nemotron_35_draft_config(config)
         self.quantizable = self.supports_quantization or self.is_nemotron_35_draft
+        self.shard_fc = (
+            not self.quantizable and get_spec().enable_muse_spark_dflash_fusion
+        )
         self.embed_tokens: Optional[VocabParallelEmbedding] = None
         if self.is_nemotron_35_draft:
             embed_prefix = f"{prefix}.embed_tokens" if prefix else "embed_tokens"
@@ -839,7 +867,14 @@ class DFlashDraftModel(nn.Module):
                 "This usually means the target model is capturing a different number of layer features than "
                 "the draft checkpoint/config expects."
             )
-        projected = self.fc(target_hidden)
+        comm = get_parallel().tp_group.ca_comm if self.shard_fc else None
+        if self.shard_fc and gemm_ag_supported(
+            comm=comm, x=target_hidden, weight=self.fc.weight
+        ):
+            # Each rank computes its 1/tp column slice of fc; one multicast gather.
+            projected = gemm_ag(comm=comm, x=target_hidden, weight=self.fc.weight)
+        else:
+            projected = self.fc(target_hidden)
         if self.quantizable:
             projected = projected[0]
         return self.hidden_norm(projected)
