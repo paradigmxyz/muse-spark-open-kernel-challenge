@@ -31,6 +31,7 @@ if TYPE_CHECKING:
     )
 
 SMALL_PROJECTION_MAX_TOKENS = 8
+SM90_OK = None  # H200 past M 8: the TP-wide vote in reserve_projection_workspace
 MAX_TOKENS = 512
 _VEC = 8
 
@@ -72,7 +73,7 @@ def gemm_ag_supported(
             or (
                 comm.world_size in (4, 8)
                 and n in (4096, 8192)
-                and torch.cuda.get_device_capability(x.device) == (10, 3)
+                and (torch.cuda.get_device_capability(x.device) == (10, 3) or SM90_OK and m <= (128 if k <= 4096 else 512))
             )
         )
         and weight.shape[1] == k

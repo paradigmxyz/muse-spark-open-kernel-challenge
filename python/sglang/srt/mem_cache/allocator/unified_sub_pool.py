@@ -1838,10 +1838,11 @@ class MultiEndedAllocator(BaseTokenToKVPoolAllocator):
             if self._free_phys_pages.numel() > 1:
                 self._free_phys_pages, _ = torch.sort(self._free_phys_pages)
 
-            all_cpu = self._free_phys_pages.tolist()  # one batched D2H sync
-
-            # `holes_cpu` = interior holes; `_free_phys_pages == holes_cpu` after.
-            new_wm, holes_cpu = self._absorb_boundary_holes(all_cpu)
+            if urgent:
+                new_wm, holes_cpu = self.watermark_physical, self._free_phys_pages
+            else:
+                all_cpu = self._free_phys_pages.tolist()  # one batched D2H sync
+                new_wm, holes_cpu = self._absorb_boundary_holes(all_cpu)
 
             latest_event = self._latest_forward_done_event
 
@@ -1850,7 +1851,6 @@ class MultiEndedAllocator(BaseTokenToKVPoolAllocator):
             # hazards and the walk then runs race-free (empty write_set).
             single_pass_absorb = urgent and len(holes_cpu) > 0
             if single_pass_absorb:
-                self._settle_inflight_forward()
                 latest_event = None  # reads/writes settled -> srcs are fired
 
             # write_set: None = not yet materialized (do it inline on the first
@@ -1880,6 +1880,32 @@ class MultiEndedAllocator(BaseTokenToKVPoolAllocator):
             move_cap = self._lazy_max_moves_per_call if not urgent else None
 
             n_moves = 0
+            if single_pass_absorb:
+                f = holes_cpu
+                M = len(f)
+                up = self.grow_direction == "up"
+                final_wm = new_wm - M if up else new_wm + M
+                cut = int(torch.searchsorted(f, final_wm, right=not up).item())
+                n_moves = cut if up else (M - cut)
+                if n_moves > 0:
+                    self._settle_inflight_forward()
+                    keep = torch.ones(M, dtype=torch.bool, device=f.device)
+                    if up:
+                        dst_t = f[:cut]
+                        keep[f[cut:] - final_wm] = False
+                        src_t = (final_wm + torch.nonzero(keep).view(-1)).flip(0)
+                    else:
+                        dst_t = f[cut:].flip(0)
+                        keep[f[:cut] - (new_wm + 1)] = False
+                        src_t = new_wm + 1 + torch.nonzero(keep).view(-1)
+                    v_t = self.physical_to_virtual[src_t]
+                    torch._assert_async((v_t >= 0).all(), "invalid p2v mapping in MultiEndedAllocator._flush")
+                    self._move_pages(src_t, dst_t)
+                    self.virtual_to_physical[v_t] = dst_t
+                    self.physical_to_virtual[dst_t] = v_t
+                    self.physical_to_virtual.index_fill_(0, src_t, -1)
+                    self._inverse_history.append((src_t, dst_t, v_t))
+                n_dst_consumed = M
             while n_dst_consumed < len(holes_cpu):
                 src, j_cursor = self._topmost_survivor(
                     start_hint=cursor,

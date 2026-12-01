@@ -41,6 +41,7 @@ import re
 import threading
 import time
 import weakref
+from array import array
 from collections import OrderedDict
 from itertools import chain
 
@@ -445,3 +446,85 @@ def encode_prompt_segments(tokenizer, segments, encode_kwargs=None):
     ):
         return parallel_prompt_encode(tokenizer, "".join(segments), encode_kwargs)
     return encoder.encode(segments)
+
+
+# Prompt-prefix cache (SGLANG_PROMPT_ENCODE_CACHE). A chat client resends the whole conversation every turn, so the
+# rendered prompt of turn t starts with the prompt of turn t-1 up to its last added token. Keep the ids of that
+# prefix and encode only what follows it. The ids are those of a full encode: see _PrefixCache._lookup.
+_PREFIX_TAIL_MAX_CHARS = 4096
+_prefix_caches = weakref.WeakKeyDictionary()
+
+
+class _PrefixCache:
+    def __init__(self, backend, pattern):
+        self.backend = backend
+        self.pattern = pattern
+        self.longest = max(len(t.content) for t in backend.get_added_tokens_decoder().values())
+        self.lock = threading.Lock()
+        # prompt text up to the end of its last added token -> (start of that token, ids of that text)
+        self.entries = OrderedDict()
+
+    def _lookup(self, text):
+        best = None
+        with self.lock:
+            for prefix in self.entries:
+                if (best is None or len(prefix) > len(best)) and text.startswith(prefix):
+                    best = prefix
+            if best is None:
+                return "", array("i")
+            self.entries.move_to_end(best)
+            token_start, ids = self.entries[best]
+        # The backend takes added tokens out of the text first (leftmost, longest), then encodes each gap on its
+        # own. The prefix ends right after such a token, so its matches and ids stay the same in this text unless a
+        # longer added token now starts at or just before that token and runs past the cut. Then encode it all.
+        for pos in range(max(0, token_start - self.longest + 1), token_start + 1):
+            m = self.pattern.match(text, pos)
+            if m is not None and m.end() > len(best):
+                return "", array("i")
+        return best, ids
+
+    def encode(self, tokenizer, text, encode_kwargs, cap):
+        prefix, kept = self._lookup(text)
+        new_ids = parallel_prompt_encode(tokenizer, text[len(prefix) :], encode_kwargs)
+        ids = kept.tolist() + new_ids
+        last = None
+        for last in self.pattern.finditer(text, len(prefix)):
+            pass
+        if last is None or len(text) - last.start() > _PREFIX_TAIL_MAX_CHARS or len(ids) > _SEGMENT_CACHE_MAX_TOKENS:
+            return ids
+        # Keep this text up to the end of its last added token, if the backend splits the ids at that token too.
+        tail = self.backend.encode(text[last.start() :], add_special_tokens=False)
+        keep = len(new_ids) - len(tail.ids) + 1
+        if tail.ids and tail.offsets[0] == (0, last.end() - last.start()) and keep >= 1 and new_ids[keep - 1 :] == tail.ids:
+            with self.lock:
+                self.entries.pop(prefix, None)
+                self.entries[text[: last.end()]] = (last.start(), kept + array("i", new_ids[:keep]))
+                while len(self.entries) > cap:
+                    self.entries.popitem(last=False)
+        return ids
+
+
+def cached_prompt_encode(tokenizer, text, encode_kwargs=None):
+    """Drop-in for parallel_prompt_encode that reuses the ids of an earlier prompt this text starts with."""
+    cap = envs.SGLANG_PROMPT_ENCODE_CACHE.get()
+    encode_kwargs = encode_kwargs or {}
+    plain = cap > 0 and isinstance(text, str) and not set(encode_kwargs) - {"add_special_tokens"}
+    plan = _plan_for(tokenizer) if plain else None
+    if plan is None:
+        return parallel_prompt_encode(tokenizer, text, encode_kwargs)
+    backend, specials_added, pattern = plan[:3]
+    if (
+        pattern is None
+        or (encode_kwargs.get("add_special_tokens", True) and specials_added)
+        or backend.truncation is not None
+        or backend.padding is not None
+        or backend.encode_special_tokens
+    ):
+        return parallel_prompt_encode(tokenizer, text, encode_kwargs)
+    try:
+        cache = _prefix_caches.get(tokenizer)
+        if cache is None:
+            cache = _prefix_caches[tokenizer] = _PrefixCache(backend, pattern)
+    except TypeError:
+        return parallel_prompt_encode(tokenizer, text, encode_kwargs)
+    return cache.encode(tokenizer, text, encode_kwargs, cap)

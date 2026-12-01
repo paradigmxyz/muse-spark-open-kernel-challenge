@@ -639,6 +639,8 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
 
     # === Per-forward overrides passed explicitly to init_new ===
     capture_hidden_mode: CaptureHiddenMode = None
+    # SV-RIDEV: the last ride_n requests of a MIXED forward are verify blocks.
+    ride_n: int = 0
     # CUDA-graph runners may capture only the transformer body and execute the
     # logits processor eagerly after replay.
     defer_logits_to_eager: bool = False
@@ -1039,6 +1041,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
         ret = cls(
             # Required core inputs
             forward_mode=batch.forward_mode,
+            ride_n=batch.ride_n if batch.forward_mode.is_mixed() else 0,
             batch_size=len(batch.seq_lens),
             input_ids=batch.input_ids,
             req_pool_indices=batch.req_pool_indices,

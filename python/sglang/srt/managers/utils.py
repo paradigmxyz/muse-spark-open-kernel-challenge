@@ -106,6 +106,9 @@ class GenerationBatchResult:
 
     # Next-iter seq_lens; published via on_publish.
     new_seq_lens: Optional[torch.Tensor] = None
+    # SV-RIDEV: per ridden tail, the block's out tokens [n, k] and commit lengths [n].
+    ride_tokens: Optional[torch.Tensor] = None
+    ride_commit: Optional[torch.Tensor] = None
 
     # relay path: forward stream -> next step forward
     next_draft_input: Optional[SpecInput] = None
@@ -208,6 +211,10 @@ class GenerationBatchResult:
 
         if self.cap_lens is not None:
             self.cap_lens = _async_d2h(self.cap_lens)
+
+        if self.ride_tokens is not None:
+            self.ride_tokens = _async_d2h(self.ride_tokens)
+            self.ride_commit = _async_d2h(self.ride_commit)
 
         # Sub-objects only declare their device fields; the single copy+safety
         # primitive (_async_d2h: pinned D2H + record_stream) is injected here so

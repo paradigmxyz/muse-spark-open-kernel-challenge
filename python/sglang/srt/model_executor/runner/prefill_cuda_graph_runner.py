@@ -745,7 +745,8 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
 
     def _prefill_logits_buffer_rows(self, forward_batch: ForwardBatch) -> int:
         if not forward_batch.return_logprob:
-            return forward_batch.batch_size
+            n = forward_batch.ride_n
+            return forward_batch.batch_size + (sum(forward_batch.extend_seq_lens_cpu[-n:]) - n if n else 0)
         assert self._uses_eager_prefill_tail(), (
             "Prefill return_logprob requires an eager logits tail."
         )
@@ -2023,6 +2024,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             spec_algorithm=forward_batch.spec_algorithm,
             spec_info=padded_spec_info,
             capture_hidden_mode=forward_batch.capture_hidden_mode,
+            ride_n=forward_batch.ride_n,
             num_token_non_padded=num_token_non_padded,
             global_num_token_non_padded_cpu=forward_batch.global_num_token_non_padded_cpu,
             attn_tp_sequence_sharded=self.model_runner.attn_tp_sequence_sharded(

@@ -31,18 +31,33 @@ def reserve_projection_workspace(comm: Optional[CustomAllReduceV2], n: int) -> N
     Keep the all-reduce thresholds and counter/launch geometry unchanged.
     The gather strides over its output using the existing counter capacity.
     """
+    from sglang.kernels.ops.communication import muse_spark_all_gather as ag
+    from sglang.srt.runtime_context import get_parallel
     from sglang.srt.distributed.device_communicators.custom_all_reduce_v2 import (
         CustomAllReduceV2,
     )
 
+    if torch.cuda.get_device_capability() == (9, 0) and ag.SM90_OK is None:  # once: all TP ranks gather, or none
+        tp = get_parallel().tp_group
+        f = torch.tensor([int(isinstance(comm, CustomAllReduceV2) and not comm.disabled and comm.has_multicast)])
+        torch.distributed.all_reduce(f, op=torch.distributed.ReduceOp.MIN, group=tp.cpu_group)
+        ag.SM90_OK = bool(f.item())
+        print(f"FIRED gagh_sm90 rank{tp.rank_in_group} {int(ag.SM90_OK)}", flush=True)
     if (
         isinstance(comm, CustomAllReduceV2)
+        and (torch.cuda.get_device_capability() != (9, 0) or ag.SM90_OK)
         and not comm.disabled
         and comm.has_multicast
         and comm.world_size in (4, 8)
         and n in (4096, 8192)
     ):
         comm.reserve_push_capacity(MAX_TOKENS * n * 2)
+        if ag.SM90_OK:  # the re-alloc recomputes has_multicast per rank: vote again (sv36 note 1)
+            f = torch.tensor([int(comm.has_multicast)])
+            torch.distributed.all_reduce(f, op=torch.distributed.ReduceOp.MIN, group=get_parallel().tp_group.cpu_group)
+            ag.SM90_OK = bool(f.item())
+            if not ag.SM90_OK:
+                print(f"FIRED gagh_sm90 rank{get_parallel().tp_group.rank_in_group} 0 (after reserve)", flush=True)
 
 
 def gemm_local(

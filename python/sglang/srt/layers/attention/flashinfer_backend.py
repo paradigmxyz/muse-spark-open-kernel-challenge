@@ -866,9 +866,16 @@ class FlashInferAttnBackend(AttentionBackend):
             and spec_info.spec_input_type == SpecInputType.DFLASH_VERIFY
             and getattr(spec_info, "custom_mask", None) is None
             and self.prefill_backend == "fa2"
-            # Host-rebuilt layout only matches full attention (single wrapper);
-            # SWA/cross-attn keep the plain plan().
-            and self.dispatch_reason is None
+            # Host-rebuilt layout: full attention (single wrapper), or sliding
+            # window with the per-wrapper host lengths of update_sliding_window;
+            # cross-attn keeps the plain plan().
+            and (
+                self.dispatch_reason is None
+                or (
+                    self.dispatch_reason == WrapperDispatch.SLIDING_WINDOW
+                    and envs.SGLANG_MUSE_SWA_VERIFY_HOST_PLAN.get()
+                )
+            )
         ):
             # DFLASH target-verify replays are shape-static per
             # (bs, draft_token_num): qo_indptr is a constant arange stride of
@@ -2072,6 +2079,20 @@ class FlashInferIndicesUpdaterPrefill:
             use_sliding_window_kv_pool = (
                 wrapper_id == 0 and self._swa_kv_pool is not None
             )
+            # Sync-free verify plan (installed at capture): the host mirror of
+            # the device kv lengths generate_attn_arg_prefill produces. The
+            # batch carries seq_lens_cpu = prefix + verify block; the window
+            # wrapper reads min(prefix, window) + verify block per request.
+            host_lens = None
+            if (
+                getattr(prefill_wrappers[wrapper_id].begin_forward, "func", None)
+                is fast_prefill_plan
+            ):
+                assert seq_lens_cpu is not None and prefix_is_full_seq
+                host_lens = seq_lens_cpu
+                if wrapper_id == 0:
+                    n = spec_info.num_tokens_per_req
+                    host_lens = torch.clamp(seq_lens_cpu - n, max=sliding_window_size) + n
 
             self.call_begin_forward(
                 self.prefill_wrapper_ragged,
@@ -2086,6 +2107,7 @@ class FlashInferIndicesUpdaterPrefill:
                 self.qo_indptr[wrapper_id],
                 use_ragged,
                 spec_info,
+                seq_lens_cpu=host_lens,
                 use_sliding_window_kv_pool=use_sliding_window_kv_pool,
                 fixed_split_size=fixed_split_size,
                 multi_item_params=multi_item_params,
@@ -2305,7 +2327,9 @@ class FlashInferIndicesUpdaterPrefill:
 
         if use_sliding_window_kv_pool and not use_swa_source:
             assert self._swa_kv_pool is not None
-            kv_last_index = kv_indptr[-1]
+            kv_last_index = (
+                kv_indptr[-1] if seq_lens_cpu is None else int(seq_lens_cpu.sum())
+            )
             kv_indices[:kv_last_index] = (
                 self._swa_kv_pool.translate_loc_from_full_to_swa(
                     kv_indices[:kv_last_index]

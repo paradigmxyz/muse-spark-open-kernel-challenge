@@ -135,6 +135,10 @@ def resolve_forward_inputs(batch: ScheduleBatch, future_map: FutureMap) -> None:
                     future_map.output_tokens_buf,
                     batch.mix_running_indices,
                 )
+            if batch.ride_n:  # SV-RIDEV: [bonus, 0 x (k-1)], drafts filled by the worker
+                decode_gpu = torch.nn.functional.pad(
+                    decode_gpu.view(-1, 1), (0, batch.ride_k - 1)
+                ).view(-1)
             batch.input_ids = torch.cat([prefill_gpu, decode_gpu])
         else:
             batch.input_ids = prefill_gpu
@@ -554,12 +558,19 @@ class FutureMap:
             else:
                 self.publish_ready.wait()
         fresh = self.new_seq_lens_buf[idx]
+        ext = batch.ride_k if batch.ride_n else 1
         seq_lens = batch.seq_lens.clone()
-        seq_lens[-n:] = fresh + 1
+        seq_lens[-n:] = fresh + ext
         batch.seq_lens = seq_lens
         out_cache_loc = batch.out_cache_loc.clone()
-        out_cache_loc[-n:] = self.req_to_token[idx.long(), fresh.long()].to(
-            out_cache_loc.dtype
+        out_cache_loc[-n * ext :] = (
+            self.req_to_token[
+                idx.long()[:, None],
+                fresh.long()[:, None]
+                + torch.arange(ext, dtype=torch.int64, device=fresh.device),
+            ]
+            .reshape(-1)
+            .to(out_cache_loc.dtype)
         )
         batch.out_cache_loc = out_cache_loc
 
@@ -577,7 +588,7 @@ class FutureMap:
             fresh_cpu = self.new_seq_lens_cpu_pinned[batch.mix_running_indices_cpu]
         if batch.seq_lens_cpu is not None:
             seq_lens_cpu = batch.seq_lens_cpu.clone()
-            seq_lens_cpu[-n:] = fresh_cpu + 1
+            seq_lens_cpu[-n:] = fresh_cpu + ext
             batch.seq_lens_cpu = seq_lens_cpu
             batch.seq_lens_sum = int(batch.seq_lens_cpu.sum())
         batch.prefix_lens = batch.prefix_lens[:-n] + [

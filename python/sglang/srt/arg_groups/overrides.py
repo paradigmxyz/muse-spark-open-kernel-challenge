@@ -325,6 +325,21 @@ def _muse_spark_overrides(server_args: Any, hf_config: Any) -> dict:
             "Enable the data-parallel mm encoder for Muse Spark under attention DP"
         )
         overrides["mm_enable_dp_encoder"] = True
+    # KV residency: keep every running conversation's full KV on device at
+    # max-running-requests 32 (one decode wave). A smaller SWA share buys
+    # full-attention tokens (SWA layers only keep the window), the DFlash
+    # admission hold (min free slots 4) would cap the batch at 28, and lpm
+    # admits the requests whose prefix is already cached first. With the
+    # DFlash draft KV on SWA slots, 0.1 still leaves ~3x the SWA slots a c32
+    # wave holds (32 windows + 2 prefill chunks) and gives it its full tokens.
+    if cfg.swa_full_tokens_ratio is None:
+        overrides["swa_full_tokens_ratio"] = 0.1
+    if cfg.min_free_slots_delay is None and cfg.pp_size == 1:
+        overrides["min_free_slots_delay"] = 1
+    if cfg.schedule_policy == "fcfs" and not cfg.enable_priority_scheduling:
+        overrides["schedule_policy"] = "lpm"
+    if overrides.keys() & {"swa_full_tokens_ratio", "schedule_policy"}:
+        logger.info(f"Muse Spark KV residency defaults: {overrides}")
     return overrides
 
 

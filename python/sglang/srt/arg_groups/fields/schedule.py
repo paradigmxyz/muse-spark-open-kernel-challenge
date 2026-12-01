@@ -98,6 +98,7 @@ class Schedule(msgspec.Struct):
                 "hrrn",
                 "shortest-prefill-first",
             ],
+            resolvable=True,
         ),
     ] = "fcfs"
     enable_priority_scheduling: A[
@@ -272,14 +273,17 @@ class Schedule(msgspec.Struct):
     # -------------------------------------------------------------------------
     min_free_slots_delay: A[
         Optional[int],
-        (
-            "Hold new prefills until at least N running-request slots have freed "
-            "up, so they are admitted in one batch instead of one at a time. "
-            "Useful when each admission is disproportionately expensive, e.g. "
-            "speculative decoding with a separate draft prefill pass. An "
-            "explicit value always wins, capped by max-running-requests "
-            "(1 disables). When unset, DFlash workloads auto-enable the "
-            "formula; other workloads stay disabled. Not supported with "
-            "pipeline parallelism."
+        Arg(
+            help=(
+                "Hold new prefills until at least N running-request slots have freed "
+                "up, so they are admitted in one batch instead of one at a time. "
+                "Useful when each admission is disproportionately expensive, e.g. "
+                "speculative decoding with a separate draft prefill pass. An "
+                "explicit value always wins, capped by max-running-requests "
+                "(1 disables). When unset, DFlash workloads auto-enable the "
+                "formula; other workloads stay disabled. Not supported with "
+                "pipeline parallelism."
+            ),
+            resolvable=True,
         ),
     ] = None

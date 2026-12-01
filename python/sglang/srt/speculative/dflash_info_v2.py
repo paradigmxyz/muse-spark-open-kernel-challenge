@@ -144,7 +144,8 @@ class DFlashDraftInputV2(SpecInput):
             raise ValueError(
                 f"DFLASH invalid speculative_num_draft_tokens={block_size}."
             )
-        reserve = 2 * block_size
+        # a step commits up to two blocks with SGLANG_DFLASH_COPY_LONG: twice the slots ahead
+        reserve = (4 if envs.SGLANG_DFLASH_COPY_LONG.get() else 2) * block_size
         page_size = batch.token_to_kv_pool_allocator.page_size
 
         cur_kv_lens, nxt_kv_lens, num_needed_tokens = page_aligned_decode_alloc_lens(
