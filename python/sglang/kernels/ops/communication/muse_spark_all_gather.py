@@ -31,8 +31,14 @@ if TYPE_CHECKING:
     )
 
 SMALL_PROJECTION_MAX_TOKENS = 8
-MAX_TOKENS = 512
+# 768 covers a 753-token follow-up turn (its graph bucket). The push slot is
+# MAX_TOKENS * 8192 * 2 bytes; keep MAX_TOKENS <= 1024 so the slot stays within
+# the 16 MiB all-reduce size, which sets where the split prefill starts.
+MAX_TOKENS = 768
 _VEC = 8
+# GPUs that column-parallelize the 4096/8192-wide projections above
+# SMALL_PROJECTION_MAX_TOKENS; each needs the SM90+ multimem push plane.
+_PROJECTION_ARCHS = ((9, 0), (10, 3))
 
 
 @cache_once
@@ -45,6 +51,11 @@ def _jit_module(n: int, world_size: int) -> Module:
         cuda_wrappers=[("run", f"MuseSparkAllGather<{args}>::run")],
         extra_cuda_cflags=["-O3"],
     )
+
+
+def projection_arch_supported(device=None) -> bool:
+    """Whether this GPU takes the column-parallel projection path at any M."""
+    return torch.cuda.get_device_capability(device) in _PROJECTION_ARCHS
 
 
 def gemm_ag_supported(
@@ -72,7 +83,7 @@ def gemm_ag_supported(
             or (
                 comm.world_size in (4, 8)
                 and n in (4096, 8192)
-                and torch.cuda.get_device_capability(x.device) == (10, 3)
+                and projection_arch_supported(x.device)
             )
         )
         and weight.shape[1] == k

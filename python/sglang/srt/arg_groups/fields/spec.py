@@ -71,6 +71,18 @@ class Spec(msgspec.Struct):
         Optional[int],
         "DFLASH only. Block size (verify window length). Alias of --speculative-num-draft-tokens for DFLASH.",
     ] = None
+    speculative_dflash_split_context_projection: A[
+        bool,
+        Arg(
+            help="DFLASH only. Under LayerNorm SP, each rank applies the draft's "
+            "context projection (fc and its norm, row-wise) to its own rows of the "
+            "captured target hidden states before the gather, so the gather moves "
+            "the draft hidden size instead of every captured layer and fc is not "
+            "repeated on every rank. Use --no-speculative-dflash-split-context-"
+            "projection to gather first and project on every rank.",
+            action=argparse.BooleanOptionalAction,
+        ),
+    ] = True
     speculative_domino_candidate_pool_size: A[
         int,
         "Domino only. Size of the approximate block-shared base-logit candidate pool. Set to 0 to score the full vocabulary.",

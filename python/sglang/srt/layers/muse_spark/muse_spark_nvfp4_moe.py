@@ -2,15 +2,41 @@
 
 from __future__ import annotations
 
+import functools
+import logging
 from typing import cast
 
 import torch
 
+from sglang.kernels.ops.moe.muse_spark_nvfp4_experts_sm90 import (
+    block_scales_supported,
+    build_nvfp4_experts_sm90,
+    pack_nvfp4_expert_weights,
+)
 from sglang.srt.layers.quantization.modelopt_quant import (
     ModelOptNvFp4FusedMoEMethod,
     _compute_gemm1_alphas,
 )
 from sglang.srt.layers.utils import copy_or_rebind_param
+from sglang.srt.utils.common import print_info_once
+
+logger = logging.getLogger(__name__)
+
+
+@functools.lru_cache(maxsize=None)
+def _sm90_experts_kernel_builds() -> bool:
+    # Built here, while the native weights still exist, so a failed build can
+    # leave the layer to Marlin instead of surfacing in the first forward.
+    try:
+        build_nvfp4_experts_sm90()
+    except Exception:
+        logger.warning(
+            "Muse Spark NVFP4 experts: the sm_90 kernel failed to build, "
+            "the experts use Marlin.",
+            exc_info=True,
+        )
+        return False
+    return True
 
 
 def _align_fp4_moe_weights_for_flashinfer_trtllm(layer) -> None:
@@ -124,18 +150,64 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
         ("w2_weight_scale_2", "down_proj_weight_scale_2"),
     )
 
+    @staticmethod
+    def _process_weights_for_sm90(layer) -> bool:
+        """Repack for the Hopper kernel; False leaves the layer to Marlin."""
+        if not block_scales_supported(
+            layer.gate_up_proj_weight_scale, layer.down_proj_weight_scale
+        ):
+            logger.warning(
+                "Muse Spark NVFP4 experts: block scales outside the sm_90 kernel's "
+                "exact range, this layer uses Marlin."
+            )
+            return False
+        if not _sm90_experts_kernel_builds():
+            return False
+        layer.sm90_gate_up = pack_nvfp4_expert_weights(
+            layer.gate_up_proj, layer.gate_up_proj_weight_scale, gated=True
+        )
+        layer.sm90_down = pack_nvfp4_expert_weights(
+            layer.down_proj, layer.down_proj_weight_scale, gated=False
+        )
+        # The values Marlin uses: the gate column for both halves, rounded to the
+        # parameter dtype. The post-expert norm cancels the up half's gain.
+        dtype = layer.params_dtype
+        gate_up_scale = layer.gate_up_proj_weight_scale_2
+        if gate_up_scale.dim() == 2:
+            gate_up_scale = gate_up_scale[:, 0]
+        layer.sm90_gate_up_scale = gate_up_scale.to(dtype).float().contiguous()
+        layer.sm90_down_scale = (
+            layer.down_proj_weight_scale_2.to(dtype).float().contiguous()
+        )
+        return True
+
     def _process_weights_for_marlin(self, layer):
-        for alias, native in self._MARLIN_PARAM_ALIASES:
-            setattr(layer, alias, getattr(layer, native))
-        result = super().process_weights_after_loading(layer)
-        # Marlin repacks into freshly allocated parameters. Drop the native
-        # names so the unpacked originals are freed instead of being kept
-        # alive at full size alongside the repacked copies.
+        result = None
+        if layer.use_sm90_experts:
+            # Post-load staging keeps the previous layer's natives alive until its
+            # hook returns, so they are only free by now. Return them before this
+            # layer repacks: its tensors differ in size from the natives and would
+            # split those blocks, stranding ~0.2 GB per layer.
+            torch.cuda.empty_cache()
+            layer.use_sm90_experts = self._process_weights_for_sm90(layer)
+        if not layer.use_sm90_experts:
+            for alias, native in self._MARLIN_PARAM_ALIASES:
+                setattr(layer, alias, getattr(layer, native))
+            result = super().process_weights_after_loading(layer)
+        # Both repacks allocate fresh tensors. Drop the native names so the
+        # unpacked originals are freed instead of being kept alive at full
+        # size alongside the repacked copies.
         for _, native in self._MARLIN_PARAM_ALIASES:
             if native in layer._parameters:
                 del layer._parameters[native]
             elif hasattr(layer, native):
                 delattr(layer, native)
+        if layer.use_sm90_experts:
+            # Return the repack's temporaries.
+            torch.cuda.empty_cache()
+            print_info_once(
+                "Muse Spark NVFP4 experts run on the sm_90 kernel instead of Marlin."
+            )
         return result
 
     def process_weights_after_loading(self, layer):

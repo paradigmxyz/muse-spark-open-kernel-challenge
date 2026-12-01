@@ -350,3 +350,15 @@ register_kernel(
         capabilities=CUDA_ONLY,
     )
 )
+# Muse Spark NVFP4 experts on Hopper: both expert GEMMs and the SwiGLU in one
+# persistent kernel, selected per layer by MuseSpark1xFp4Experts.
+register_kernel(
+    KernelSpec(
+        op="moe.muse_spark_nvfp4_experts",
+        backend=KernelBackend.JIT,
+        target="sglang.kernels.ops.moe.muse_spark_nvfp4_experts_sm90:nvfp4_experts_sm90",
+        capabilities=frozenset(
+            {CapabilityRequirement.cuda(min_sm=(9, 0), max_sm=(9, 0))}
+        ),
+    )
+)

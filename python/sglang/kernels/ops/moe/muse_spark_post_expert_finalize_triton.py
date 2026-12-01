@@ -21,6 +21,7 @@ def _post_expert_norm_weighted_sum_kernel(
     HAS_WEIGHT: tl.constexpr,
     WEIGHT_FIRST: tl.constexpr,
     HAS_IDS: tl.constexpr,
+    IDS_ARE_ROWS: tl.constexpr,
     ROUND_PRODUCT: tl.constexpr,
     BLOCK_H: tl.constexpr,
 ):
@@ -37,7 +38,10 @@ def _post_expert_norm_weighted_sum_kernel(
         base = (tok * TOPK + k) * H
         live = True
         if HAS_IDS:
-            live = tl.load(ids_ptr + tok * TOPK + k) >= 0
+            slot_id = tl.load(ids_ptr + tok * TOPK + k)
+            live = slot_id >= 0
+            if IDS_ARE_ROWS:
+                base = slot_id.to(tl.int64) * H
         if live:
             x = tl.load(x_ptr + base + offs, mask=mask, other=0.0).to(tl.float32)
 
@@ -73,14 +77,24 @@ def fused_post_expert_norm_weighted_sum(
     apply_norm: bool = True,
     slot_expert_ids: Optional[torch.Tensor] = None,
     round_product: bool = False,
+    slot_rows: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """Normalize and combine experts without reading inactive slots.
 
     round_product preserves input-dtype multiplication before FP32 accumulation
     when combining an already normalized low-precision tensor.
+
+    slot_rows ([tokens, topk] int32) makes expert_output a 2D [rows, hidden]
+    tensor: each slot reads the row it names, and a negative row is inactive.
     """
     x = expert_output.contiguous()
-    tokens, topk, hidden = x.shape
+    if slot_rows is not None:
+        assert slot_expert_ids is None and x.dim() == 2
+        slot_expert_ids = slot_rows
+        tokens, topk = slot_rows.shape
+        hidden = x.shape[1]
+    else:
+        tokens, topk, hidden = x.shape
     out = torch.empty((tokens, hidden), dtype=x.dtype, device=x.device)
     if tokens == 0:
         return out
@@ -116,6 +130,7 @@ def fused_post_expert_norm_weighted_sum(
         HAS_WEIGHT=norm_weight is not None,
         WEIGHT_FIRST=weight_first,
         HAS_IDS=slot_expert_ids is not None,
+        IDS_ARE_ROWS=slot_rows is not None,
         ROUND_PRODUCT=round_product,
         BLOCK_H=block_h,
         num_warps=8 if block_h >= 4096 else 4,
