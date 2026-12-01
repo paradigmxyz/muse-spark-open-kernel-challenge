@@ -20,6 +20,7 @@ from sglang.kernels.ops.attention.trtllm_mha_page_table import (
 )
 from sglang.kernels.ops.attention.utils import assert_buffer_fits
 from sglang.srt.configs.model_config import AttentionArch
+from sglang.srt.environ import envs
 from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
 from sglang.srt.layers.attention.kv_shard_hooks import (
     get_kv_shard_pool,
@@ -64,6 +65,11 @@ from sgl_kernel import merge_state_v2
 from sglang.kernels.ops.attention.flash_attention import (
     flash_attn_varlen_func,
     flash_attn_with_kvcache,
+)
+from sglang.kernels.ops.attention.gqa_verify_attention import (
+    GqaVerifyConfig,
+    GqaVerifyTable,
+    gqa_verify_attention,
 )
 
 
@@ -379,6 +385,27 @@ class FlashAttentionBackend(AttentionBackend):
         self._disable_scheduler_metadata_precompute = (
             _should_disable_scheduler_metadata_precompute()
         )
+        # Target verify shares one FA3 tile schedule per window kind across its
+        # layers, which skips FA3's per-call prepare kernel; outputs are unchanged.
+        self.share_verify_schedule = (
+            self._get_scheduler_metadata is not None
+            and not self.use_mla
+            and not self._disable_scheduler_metadata_precompute
+            and envs.SGLANG_USE_SGL_FA3_KERNEL.get()
+            and envs.SGLANG_OPT_FA3_SHARED_VERIFY_SCHEDULE.get()
+        )
+        self._verify_schedules: dict = {}
+        # Uniform target verify over a page-size-1 cache may take the Triton GQA
+        # kernel; only shapes and batch sizes in the device's table do.
+        self.gqa_verify_table = (
+            GqaVerifyTable(device=self.device)
+            if self.page_size == 1
+            and not self.is_draft_runner
+            and not self.use_mla
+            and self.topk <= 1
+            and not model_runner.spec_algorithm.supports_ragged_verify()
+            else None
+        )
 
     def _maybe_init_local_attn_builder(
         self, model_runner: ModelRunner
@@ -433,6 +460,100 @@ class FlashAttentionBackend(AttentionBackend):
             causal=True,
             has_softcap=self.has_softcap,
             num_splits=self.num_splits,
+        )
+
+    def _shared_verify_schedule(
+        self,
+        *,
+        layer: RadixAttention,
+        q: torch.Tensor,
+        key_cache: torch.Tensor,
+        page_table: torch.Tensor,
+        cache_seqlens: torch.Tensor,
+        cu_seqlens_q: torch.Tensor,
+        max_seqlen_q: int,
+        causal: bool,
+        window_size: tuple,
+    ) -> torch.Tensor:
+        """FA3 tile schedule of this verify forward for the layer's window kind,
+        built at its first layer with the arguments FA3's own prepare kernel uses."""
+        page_size = key_cache.shape[1]
+        has_softcap = layer.logit_cap > 0
+        signature = (
+            q.dtype,
+            layer.tp_q_head_num,
+            key_cache.shape[2],
+            layer.head_dim,
+            layer.v_head_dim,
+            has_softcap,
+            page_size,
+            tuple(page_table.shape),
+            page_table.data_ptr(),
+            cache_seqlens.data_ptr(),
+            cu_seqlens_q.data_ptr(),
+            max_seqlen_q,
+        )
+        kind = (window_size, causal)
+        cached = self._verify_schedules.get(kind)
+        # Layer ids rise within a forward, so a lower one means this forward built it.
+        if cached is not None and cached[0] < layer.layer_id and cached[1] == signature:
+            return cached[2]
+        schedule = self._get_scheduler_metadata(
+            batch_size=cu_seqlens_q.shape[0] - 1,
+            max_seqlen_q=max_seqlen_q,
+            max_seqlen_k=page_table.shape[1] * page_size,
+            num_heads=layer.tp_q_head_num,
+            num_heads_k=key_cache.shape[2],
+            headdim=layer.head_dim,
+            headdim_v=layer.v_head_dim,
+            cache_seqlens=cache_seqlens,
+            qkv_dtype=q.dtype,
+            cu_seqlens_q=cu_seqlens_q,
+            page_size=page_size,
+            causal=causal,
+            window_size=window_size,
+            has_softcap=has_softcap,
+            num_splits=self.num_splits,
+        )
+        self._verify_schedules[kind] = (layer.layer_id, signature, schedule)
+        return schedule
+
+    def _gqa_verify_config(
+        self,
+        *,
+        layer: RadixAttention,
+        forward_batch: ForwardBatch,
+        metadata: "FlashAttentionMetadata",
+        q: torch.Tensor,
+        key_cache: torch.Tensor,
+        causal: bool,
+        window_size: tuple,
+        batch_size: int,
+    ) -> Optional[GqaVerifyConfig]:
+        """The Triton GQA kernel's config for this target-verify layer, else None."""
+        if (
+            self.gqa_verify_table is None
+            or not forward_batch.forward_mode.is_target_verify()
+            or not causal
+            or layer.is_cross_attention
+            or layer.logit_cap > 0
+            or layer.head_dim != layer.v_head_dim
+            or q.dtype != key_cache.dtype
+            or key_cache.shape[1] != 1
+            or window_size[1] > 0
+            or metadata.swa_spec_metadata is not None
+            or metadata.max_seq_len_q != self.speculative_num_draft_tokens
+        ):
+            return None
+        return self.gqa_verify_table.lookup(
+            shape=(
+                layer.tp_q_head_num,
+                key_cache.shape[2],
+                layer.head_dim,
+                self.speculative_num_draft_tokens,
+            ),
+            window=window_size[0] >= 0,
+            batch=batch_size,
         )
 
     def validate_elastic_cuda_graph_recapture(self) -> None:
@@ -1438,9 +1559,20 @@ class FlashAttentionBackend(AttentionBackend):
             k_rope = k_rope.to(self.kv_cache_dtype) if k_rope is not None else None
         return q, q_rope, k_rope, k_descale, v_descale
 
-    def get_fused_kv_write_buffers(self, layer, forward_batch):
+    def get_fused_kv_write_buffers(self, layer, forward_batch, allow_fp8=False):
+        # FA3 casts K and V to the cache dtype unscaled when no scales are loaded,
+        # and Q too in every mode (prepare_paged_mha_query); FA4 leaves extend Q.
+        fp8_writable = (
+            allow_fp8
+            and self.kv_cache_dtype == torch.float8_e4m3fn
+            and not self.kv_cache_is_mxfp8
+            and self.fa_impl_ver == 3
+            and layer.head_dim <= 256
+            and layer.k_scale is None
+            and layer.v_scale is None
+        )
         if (
-            self.kv_cache_dtype != torch.bfloat16
+            (self.kv_cache_dtype != torch.bfloat16 and not fp8_writable)
             or self.use_mla
             or layer.is_cross_attention
             or self.kv_index_translator.is_translating
@@ -1785,7 +1917,54 @@ class FlashAttentionBackend(AttentionBackend):
                     out=_fa_out,
                     **kwargs,
                 )
+            elif (
+                not (use_cascade_attn or use_local_attn or return_lse or kwargs)
+                and (
+                    gqa_config := self._gqa_verify_config(
+                        layer=layer,
+                        forward_batch=forward_batch,
+                        metadata=metadata,
+                        q=q,
+                        key_cache=key_cache,
+                        causal=causal,
+                        window_size=window_size,
+                        batch_size=cache_seqlens.shape[0],
+                    )
+                )
+                is not None
+            ):
+                kv_heads = key_cache.shape[2]
+                result = gqa_verify_attention(
+                    q=q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim),
+                    k_cache=key_cache.view(-1, kv_heads, layer.head_dim),
+                    v_cache=value_cache.view(-1, kv_heads, layer.v_head_dim),
+                    page_table=page_table,
+                    seq_lens=cache_seqlens,
+                    q_len=self.speculative_num_draft_tokens,
+                    sm_scale=layer.scaling,
+                    window_left=window_size[0],
+                    config=gqa_config,
+                    out=_fa_out,
+                )
             else:
+                schedule = None
+                if (
+                    self.share_verify_schedule
+                    and forward_batch.forward_mode.is_target_verify()
+                    and not (use_cascade_attn or use_local_attn)
+                    and not layer.is_cross_attention
+                ):
+                    schedule = self._shared_verify_schedule(
+                        layer=layer,
+                        q=q,
+                        key_cache=key_cache,
+                        page_table=page_table,
+                        cache_seqlens=cache_seqlens,
+                        cu_seqlens_q=cu_seqlens_q,
+                        max_seqlen_q=max_seqlen_q,
+                        causal=causal,
+                        window_size=window_size,
+                    )
                 result = flash_attn_with_kvcache(
                     q=q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim),
                     k_cache=key_cache,
@@ -1800,6 +1979,7 @@ class FlashAttentionBackend(AttentionBackend):
                     window_size=window_size,
                     softcap=layer.logit_cap,
                     return_softmax_lse=use_cascade_attn or return_lse,
+                    scheduler_metadata=schedule,
                     num_splits=self.num_splits,
                     out=_fa_out,
                     ver=self.fa_impl_ver,

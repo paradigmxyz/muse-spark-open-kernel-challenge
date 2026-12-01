@@ -48,8 +48,13 @@ def _jit_module(n: int, world_size: int) -> Module:
 
 
 def gemm_ag_supported(
-    comm: Optional[CustomAllReduceV2], x: torch.Tensor, weight: torch.Tensor
+    comm: Optional[CustomAllReduceV2],
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    *,
+    max_tokens: int = 0,
 ) -> bool:
+    """Above SMALL_PROJECTION_MAX_TOKENS only TP4/8: on B300, elsewhere up to ``max_tokens``."""
     from sglang.srt.distributed.device_communicators.custom_all_reduce_v2 import (
         CustomAllReduceV2,
     )
@@ -72,7 +77,10 @@ def gemm_ag_supported(
             or (
                 comm.world_size in (4, 8)
                 and n in (4096, 8192)
-                and torch.cuda.get_device_capability(x.device) == (10, 3)
+                and (
+                    m <= max_tokens
+                    or torch.cuda.get_device_capability(x.device) == (10, 3)
+                )
             )
         )
         and weight.shape[1] == k

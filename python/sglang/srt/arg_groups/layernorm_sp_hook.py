@@ -138,7 +138,19 @@ def validate_layernorm_sp(
             "shard across a single TP rank."
         )
     if is_muse_spark_architecture(architecture):
-        if (tp_size, ep_size) not in ((4, 4), (8, 8)):
+        # Marlin experts see every token (all-gather in, reduce-scatter out),
+        # so any TP=EP group works; the A2A and MegaMoE paths need TP4 or TP8.
+        gathers_experts = (
+            moe_runner_backend == "marlin" and not enable_megamoe_for_layernorm_sp
+        )
+        if gathers_experts:
+            if ep_size != tp_size or moe_a2a_backend != "none":
+                raise ValueError(
+                    "Muse Spark --enable-layernorm-sp with --moe-runner-backend "
+                    "marlin requires EP equal to TP and --moe-a2a-backend none; "
+                    f"got TP{tp_size}/EP{ep_size}, --moe-a2a-backend {moe_a2a_backend}."
+                )
+        elif (tp_size, ep_size) not in ((4, 4), (8, 8)):
             raise ValueError(
                 "Muse Spark --enable-layernorm-sp requires TP4/EP4 or TP8/EP8; "
                 f"got TP{tp_size}/EP{ep_size}."
@@ -159,15 +171,15 @@ def validate_layernorm_sp(
                     "Muse MegaMoE prefill requires --moe-a2a-backend none or flashinfer; "
                     "MegaMoE performs its own dispatch/combine and decode uses all-reduce."
                 )
-        elif moe_a2a_backend != "flashinfer":
+        elif not gathers_experts and moe_a2a_backend != "flashinfer":
             raise ValueError(
                 "Muse Spark --enable-layernorm-sp requires "
                 "--moe-a2a-backend flashinfer."
             )
-        if moe_runner_backend != "flashinfer_trtllm":
+        if not gathers_experts and moe_runner_backend != "flashinfer_trtllm":
             raise ValueError(
                 "Muse Spark --enable-layernorm-sp requires "
-                "--moe-runner-backend flashinfer_trtllm."
+                "--moe-runner-backend flashinfer_trtllm or marlin."
             )
     if attn_dp_enabled:
         raise ValueError(

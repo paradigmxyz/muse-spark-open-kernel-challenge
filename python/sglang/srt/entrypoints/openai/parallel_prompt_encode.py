@@ -30,6 +30,8 @@ segments with their special tokens on their own. Those are the cut points, so
 the prompt is not scanned and no length threshold applies, and the ids of the
 text between them are cached per tokenizer: text that recurs across requests,
 like the system prompt, the tool list and earlier turns, is encoded once.
+A long rendered prompt is cut at its added-token matches into the same kind
+of segments and goes through the same cache.
 
 Gated by SGLANG_PARALLEL_PROMPT_ENCODE and SGLANG_PARALLEL_PROMPT_ENCODE_MIN_CHARS.
 """
@@ -41,6 +43,7 @@ import re
 import threading
 import time
 import weakref
+from array import array
 from collections import OrderedDict
 from itertools import chain
 
@@ -54,7 +57,9 @@ _MIN_CHUNK_CHARS = 2048
 _MAX_CHUNKS = 64
 
 # Per tokenizer; a text longer than the entry limit is encoded but not kept.
-_SEGMENT_CACHE_MAX_TOKENS = 1 << 20
+# Every turn of every live conversation is an entry: sized for tens of prompts
+# of 100K tokens, 4 bytes per cached id.
+_SEGMENT_CACHE_MAX_TOKENS = 1 << 22
 _SEGMENT_CACHE_MAX_ENTRY_TOKENS = _SEGMENT_CACHE_MAX_TOKENS // 8
 
 # Pre-tokenizers that act on each piece independently of its position in the
@@ -234,6 +239,17 @@ def _added_spans(text, pattern, npattern):
     return spans
 
 
+def _added_token_segments(text, pattern, npattern):
+    """Text as its added-token matches and the text between them, in order."""
+    segments, pos = [], 0
+    for start, end in _added_spans(text, pattern, npattern):
+        segments.append(text[pos:start])
+        segments.append(text[start:end])
+        pos = end
+    segments.append(text[pos:])
+    return segments
+
+
 def split_prompt(text, pattern, npattern, intra=None, max_chunks=_MAX_CHUNKS):
     """Split text into at most ~max_chunks pieces at added-token ends and, if
     intra is given, at its matches strictly inside the gaps between them."""
@@ -284,6 +300,11 @@ def parallel_prompt_encode(tokenizer, text, encode_kwargs=None):
         or backend.encode_special_tokens
     ):
         return tokenizer.encode(text, **encode_kwargs)
+    encoder = _segment_encoder_for(tokenizer)
+    if encoder is not None:
+        # A conversation resends its earlier turns: the text between added
+        # tokens recurs from request to request and its ids are cached.
+        return encoder.encode(_added_token_segments(text, pattern, npattern))
     chunks = split_prompt(text, pattern, npattern, intra)
     if len(chunks) < 2:
         return tokenizer.encode(text, **encode_kwargs)
@@ -396,8 +417,9 @@ class _SegmentEncoder:
         encodings = self.backend.encode_batch(chunks, add_special_tokens=False)
         encoded, start = {}, 0
         for text, count in zip(texts, counts):
-            encoded[text] = tuple(
-                chain.from_iterable(e.ids for e in encodings[start : start + count])
+            encoded[text] = array(
+                "I",
+                chain.from_iterable(e.ids for e in encodings[start : start + count]),
             )
             start += count
 

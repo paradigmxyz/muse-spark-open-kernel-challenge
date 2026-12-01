@@ -780,7 +780,14 @@ class FusedMuseSparkRouting(BaseFusedOp):
         cap = self.sol_topk_out
         if cap is not None and gating_output.shape[0] > cap.shape[0]:
             cap = None
-        gating = gating_output.float().contiguous()
+        gating_lo = None
+        if self._is_split_pair(gating_output):
+            # The kernel adds the halves as it loads them: no separate add.
+            num_experts = self.expert_bias.shape[0]
+            gating = gating_output[:, :num_experts]
+            gating_lo = gating_output[:, num_experts:]
+        else:
+            gating = gating_output.float().contiguous()
         packed = (
             torch.empty(
                 (gating.shape[0], topk), dtype=torch.int32, device=gating.device
@@ -800,10 +807,24 @@ class FusedMuseSparkRouting(BaseFusedOp):
             local_expert_mapping=self.local_expert_mapping,
             num_valid_tokens=self.num_valid_tokens,
             packed_topk_ids=packed,
+            gating_lo=gating_lo,
         )
         if want_packed:
             return topk_weights, topk_ids, packed
         return topk_weights, topk_ids
+
+    def _is_split_pair(self, gating_output: torch.Tensor) -> bool:
+        """``[T, 2E]`` fp32: the split-bf16 router's hi and lo products side by side."""
+        return (
+            gating_output.dtype == torch.float32
+            and gating_output.shape[-1] == 2 * self.expert_bias.shape[0]
+        )
+
+    def _summed_logits(self, gating_output: torch.Tensor) -> torch.Tensor:
+        if not self._is_split_pair(gating_output):
+            return gating_output
+        num_experts = self.expert_bias.shape[0]
+        return gating_output[:, :num_experts] + gating_output[:, num_experts:]
 
     def forward_native(
         self,
@@ -815,6 +836,7 @@ class FusedMuseSparkRouting(BaseFusedOp):
     ):
         """PyTorch reference implementation."""
         assert renormalize, "MuseSpark routing requires renormalize=True"
+        gating_output = self._summed_logits(gating_output)
         if self.router_output_multiplier is not None:
             gating_output = gating_output * self.router_output_multiplier
 
@@ -890,6 +912,7 @@ class FusedMuseSparkRouting(BaseFusedOp):
         with renormalize=False and ``_finalize`` does the scaling.
         """
         assert renormalize, "MuseSpark routing requires renormalize=True"
+        gating_output = self._summed_logits(gating_output)
         if self.router_output_multiplier is not None:
             gating_output = gating_output * self.router_output_multiplier
 
@@ -923,7 +946,7 @@ class FusedMuseSparkRouting(BaseFusedOp):
         if cap is not None and gating_output.shape[0] > cap.shape[0]:
             cap = None
         topk_weights, topk_ids, packed = fused_muse_spark_routing(
-            gating_output.float().contiguous(),
+            self._summed_logits(gating_output).float().contiguous(),
             self.expert_bias,
             topk,
             self.route_scale,

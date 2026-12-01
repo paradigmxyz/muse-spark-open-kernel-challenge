@@ -31,6 +31,7 @@ from sglang.kernels.ops.moe.muse_spark_post_expert_finalize_triton import (
 )
 from sglang.srt.layers.moe import MoeRunnerBackend, get_moe_runner_backend
 from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
+from sglang.srt.layers.muse_spark import muse_spark_fused_moe
 from sglang.srt.layers.muse_spark.muse_spark_nvfp4_moe import (
     MuseSparkNvFp4FusedMoEMethod,
 )
@@ -128,6 +129,10 @@ class MuseSpark1xFp4Experts(nn.Module):
             inplace=False,
         )
         self.dispatcher = _DirectDispatcher()
+        # Packed-kernel state, set by process_weights_after_loading on Hopper.
+        self.muse_fused_moe = None
+        # The parent block's pre-expert norm; not a submodule.
+        self.muse_pre_expert_norm = None
 
         capability = get_device_capability() if is_cuda() else None
         self.use_marlin = self.moe_runner_backend.is_marlin()
@@ -645,6 +650,21 @@ class MuseSpark1xFp4Experts(nn.Module):
         *,
         ar_workspace: FinalizePushWorkspace | None = None,
     ) -> torch.Tensor:
+        if self.muse_fused_moe is not None:
+            return muse_spark_fused_moe.forward(
+                self.muse_fused_moe,
+                hidden_states,
+                topk_scores,
+                topk_ids,
+                pre_expert_norm,
+                lambda: self._forward_marlin(
+                    hidden_states,
+                    topk_scores,
+                    topk_ids,
+                    post_expert_norm,
+                    pre_expert_norm=pre_expert_norm,
+                ),
+            )
         if self.use_marlin:
             return self._forward_marlin(
                 hidden_states,
