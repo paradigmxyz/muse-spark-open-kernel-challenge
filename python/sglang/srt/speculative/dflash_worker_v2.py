@@ -26,6 +26,7 @@ from sglang.srt.layers.logits_processor import (
     should_apply_lm_head_quant_method,
 )
 from sglang.srt.layers.logprob_processor import compute_spec_logprobs
+from sglang.srt.layers.muse_spark_sm90 import sm90_active
 from sglang.srt.lora.layers import unwrap_lora_layer
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.scheduler import GenerationBatchResult
@@ -55,6 +56,7 @@ from sglang.srt.runtime_context import (
 )
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
 from sglang.srt.server_args import ServerArgs
+from sglang.srt.speculative import prompt_lookup
 from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
 from sglang.srt.speculative.dflash_dp import gather_draft_embedding
 from sglang.srt.speculative.dflash_info import DFlashVerifyInput
@@ -614,6 +616,20 @@ class DFlashWorkerV2(BaseSpecWorker):
         self._out_tokens_bufs: List[torch.Tensor] = []
         self._new_seq_lens_bufs: List[torch.Tensor] = []
         self._target_logits_processor = self._defer_target_verify_gather()
+        self._prompt_lookup: Optional[prompt_lookup.LookupDrafter] = None
+        if sm90_active():
+            prompt_lookup.lookup_ops.warmup()
+
+    def _prompt_lookup_drafter(self) -> "prompt_lookup.LookupDrafter":
+        if not sm90_active():
+            return None
+        if self._prompt_lookup is None:
+            self._prompt_lookup = prompt_lookup.LookupDrafter(
+                self.model_runner.req_to_token_pool.req_to_token,
+                int(self.model_runner.model_config.vocab_size),
+                self.device,
+            )
+        return self._prompt_lookup
 
     def _defer_target_verify_gather(self) -> Optional[LogitsProcessor]:
         processors = [
@@ -2415,6 +2431,12 @@ class DFlashWorkerV2(BaseSpecWorker):
             # Avoid copying large hidden-state buffers to CPU in overlap scheduling.
             logits_output.hidden_states = None
 
+            drafter = self._prompt_lookup_drafter()
+            if drafter is not None and batch.forward_mode.is_extend():
+                drafter.fill_extend(
+                    batch.reqs, batch.prefix_lens, batch.extend_lens, next_token_ids
+                )
+
             batch_output.next_draft_input = self._make_next_draft_input_prefill(
                 bonus_tokens=next_token_ids,
                 seq_lens=new_seq_lens,
@@ -2810,6 +2832,11 @@ class DFlashWorkerV2(BaseSpecWorker):
         draft_tokens = self._draft_block_tokens_buf[:bs]
         draft_tokens[:, 0].copy_(block_ids[:, 0])
         draft_tokens[:, 1:].copy_(draft_next)
+        drafter = (
+            self._prompt_lookup_drafter() if self._selector_sample is None else None
+        )
+        if drafter is not None:
+            drafter.draft(draft_tokens, batch.req_pool_indices, prefix_lens)
 
         # Must stay ahead of the target verify launch below.
         grammar_tree = (
@@ -2934,6 +2961,11 @@ class DFlashWorkerV2(BaseSpecWorker):
             bs=bs,
             target_predict=target_predict,
         )
+
+        if self._prompt_lookup is not None:
+            self._prompt_lookup.append(
+                batch.req_pool_indices, prefix_lens, out_tokens, commit_lens
+            )
 
         sampling_mask_capture = SpeculativeSamplingMaskCapture.from_logits(
             sampling_info,

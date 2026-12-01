@@ -288,6 +288,22 @@ register_kernel(
     )
 )
 
+# Muse Spark on Hopper: called through ops.moe.muse_spark_sm90, which checks for SM90.
+from sglang.kernels.kda_kernels.muse_spark_sm90 import ATTENTION_FNS as _SM90_FNS
+
+for _fn in _SM90_FNS:
+    register_kernel(
+        KernelSpec(
+            op=f"attention.muse_spark_sm90_{_fn}",
+            backend=KernelBackend.KDA,
+            target=f"sglang.kernels.kda_kernels.muse_spark_sm90:{_fn}",
+            capabilities=frozenset(
+                {CapabilityRequirement.cuda(min_sm=(9, 0), max_sm=(9, 0))}
+            ),
+        )
+    )
+del _fn
+
 
 # Public entry points inventoried by logical operator group (RFC #29630).
 register_kernel(

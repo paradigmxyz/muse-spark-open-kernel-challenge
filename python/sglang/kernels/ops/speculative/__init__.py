@@ -71,4 +71,20 @@ register_kernel(
     )
 )
 
+# Prompt-lookup drafts: called through ops.speculative.prompt_lookup.
+for _op, _fn in (
+    ("prompt_lookup", "prompt_lookup"),
+    ("prompt_lookup_hist_append", "hist_append"),
+    ("prompt_lookup_hist_fill", "hist_fill"),
+):
+    register_kernel(
+        KernelSpec(
+            op=f"speculative.{_op}",
+            backend=KernelBackend.KDA,
+            target=f"sglang.kernels.kda_kernels.prompt_lookup:{_fn}",
+            capabilities=CUDA_ONLY,
+        )
+    )
+del _op, _fn
+
 __all__ = []
