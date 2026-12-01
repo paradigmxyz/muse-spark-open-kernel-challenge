@@ -144,8 +144,23 @@ def candidate_topk(
     if tp:
         return ids.long(), vals, lse
     global_ids = ids.long() + int(lm_head.shard_indices.org_vocab_start_index)
-    gathered_vals = tensor_model_parallel_all_gather(vals.float(), dim=-1)
-    gathered_ids = tensor_model_parallel_all_gather(global_ids, dim=-1)
+    if (
+        isinstance(lm_head, VocabParallelEmbedding)
+        and not use_quant_head
+        and lm_head.org_vocab_size <= torch.iinfo(torch.int32).max
+    ):
+        # Standard vocabulary shards use nonnegative original-vocabulary ids.
+        # Gather each FP32 bit pattern beside its losslessly narrowed id, using
+        # one collective while preserving the rank-major candidate order.
+        packed = torch.stack(
+            (vals.float().view(torch.int32), global_ids.to(torch.int32)), dim=-1
+        )
+        gathered = tensor_model_parallel_all_gather(packed, dim=-2)
+        gathered_vals = gathered[..., 0].contiguous().view(torch.float32)
+        gathered_ids = gathered[..., 1]
+    else:
+        gathered_vals = tensor_model_parallel_all_gather(vals.float(), dim=-1)
+        gathered_ids = tensor_model_parallel_all_gather(global_ids, dim=-1)
     top_vals, sel = torch.topk(gathered_vals, k, dim=-1)
     if lse is not None:
         lse = torch.logsumexp(
