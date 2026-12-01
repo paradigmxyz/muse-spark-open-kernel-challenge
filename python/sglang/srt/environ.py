@@ -2024,6 +2024,21 @@ class Envs:
     # Muse Spark
     # ===================================================================
     SGLANG_ENABLE_MUSE_SPARK_FINALIZE_AR = EnvBool(True)
+    # Run the NVFP4 routed experts on the fused pf2 kernel instead of Marlin where it
+    # applies (sm_90, 32 local experts, Marlin runner; srt/layers/moe/muse_pf2.py).
+    SGLANG_ENABLE_MUSE_PF2_MOE = EnvBool(True)
+    # Split the DFlash2 drafter's replicated context projection (fc) column-wise
+    # across TP ranks and all-gather its output (srt/models/dflash.py).
+    SGLANG_ENABLE_DFLASH_FC_TP_SHARD = EnvBool(True)
+    # On sm_90 (srt/models/muse_spark.py):
+    # compute the split bf16 router's hi and lo halves with one GEMM (up to 2048
+    # rows), enqueued before the pooler, and, under prefill SP, route this rank's
+    # rows only.
+    SGLANG_ENABLE_MUSE_MERGED_ROUTER = EnvBool(True)
+    SGLANG_ENABLE_MUSE_SP_SHARD_ROUTER = EnvBool(True)
+    # Run the fp32 router on its GEMM kernel instead of cuBLAS for up to 8 tokens on
+    # sm_90; the weight is stored hidden-major (srt/models/muse_spark.py).
+    SGLANG_ENABLE_MUSE_ROUTER_GEMM = EnvBool(True)
     # Fuse the unpooler all-gather into the FFN-boundary norm-residual kernel.
     SGLANG_ENABLE_MUSE_SPARK_AG_NORM_FUSION = EnvBool(True)
     SGLANG_USE_CUSTOM_ROUTER_SUM = EnvBoolWithAlias(

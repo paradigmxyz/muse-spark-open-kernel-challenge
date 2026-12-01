@@ -616,6 +616,15 @@ class SpFlags(_FlagGroupBase):
     config). See ``layers.layernorm_sp``."""
 
     enabled: bool = False
+    # --layernorm-sp-min-tokens, resolved: extend forwards with at most this many
+    # tokens (padded graph bucket) skip SP.
+    min_tokens: int = 0
+    # Replicated-token MoE (no MoE all-to-all): the participant linears and the MoE
+    # reduce-scatter their partial sums to this rank's rows (all-reduce + slice under
+    # deterministic inference; no fused kernels).
+    replicated_moe: bool = False
+    # Bytes of the persistent buffer the in-layer all-gathers write into (0: per call).
+    gather_buffer_bytes: int = 0
 
 
 class Flags(_FlagGroupBase):

@@ -13,6 +13,7 @@ from sglang.srt.mem_cache.pool_host.common import (
     get_allocator_from_storage,
 )
 from sglang.srt.utils import is_cuda, is_hip
+from sglang.srt.utils.common import async_h2d_tensor
 
 _is_cuda = is_cuda()
 _is_hip = is_hip()
@@ -850,8 +851,8 @@ class UnifiedPageEnvelopeHostPool(HostKVCache):
         )
         if io_backend == "kernel":
             if not host_indices.is_cuda:
-                host_indices = host_indices.to(
-                    self._device_page_buffer.device, non_blocking=True
+                host_indices = async_h2d_tensor(
+                    host_indices, device=self._device_page_buffer.device
                 )
             return host_indices, device_indices
         if io_backend == "direct":

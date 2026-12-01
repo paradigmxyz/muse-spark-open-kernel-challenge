@@ -44,6 +44,7 @@ from sglang.srt.mem_cache.pool_host.base import (
 from sglang.srt.mem_cache.pool_host.common import (
     ALLOC_MEMORY_FUNCS,
     _cuda_host_unregister,
+    _has_single_cuda_host_registration,
     get_allocator_from_storage,
     make_kernel_ptr_table,
 )
@@ -92,6 +93,19 @@ if _is_npu:
 
 logger = logging.getLogger(__name__)
 
+# Measured at page size 1: staging 512 tokens instead of 64 cuts the host time of a
+# 16K-token write-back about 5x; page sizes of 8 and up keep the shared page chunk.
+_MHA_WRITE_BACK_STAGING_MIN_TOKENS = 512
+
+
+def mha_write_back_staging_pages(page_size: int) -> int:
+    # Measured on CUDA only; other platforms keep the shared page chunk.
+    if not _is_cuda:
+        return _WRITE_BACK_STAGING_PAGE_CHUNK
+    return max(
+        _WRITE_BACK_STAGING_PAGE_CHUNK, _MHA_WRITE_BACK_STAGING_MIN_TOKENS // page_size
+    )
+
 
 def prepare_mha_write_back_staging(
     buffer_info: MHABufferInfo,
@@ -111,7 +125,9 @@ def prepare_mha_write_back_staging(
         for dim in (buffer_info.head_dim, buffer_info.v_head_dim)
     ):
         return None
-    token_capacity = min(page_capacity, _WRITE_BACK_STAGING_PAGE_CHUNK) * page_size
+    token_capacity = (
+        min(page_capacity, mha_write_back_staging_pages(page_size)) * page_size
+    )
     shapes = tuple(
         (token_capacity, layer_num, head_num, dim)
         for dim in (buffer_info.head_dim, buffer_info.v_head_dim)
@@ -372,7 +388,7 @@ class MHATokenToKVPoolHost(HostKVCache):
             or not current_platform.capabilities.hicache_device_kernels
         ):
             return
-        page_capacity = min(self.page_num, _WRITE_BACK_STAGING_PAGE_CHUNK)
+        page_capacity = min(self.page_num, mha_write_back_staging_pages(self.page_size))
         staging = prepare_mha_write_back_staging(
             buffer_info,
             layer_num=self.layer_num,
@@ -626,6 +642,9 @@ class MHATokenToKVPoolHost(HostKVCache):
                         dst_k=self.k_buffer,
                         dst_v=self.v_buffer,
                         page_size=self.page_size,
+                        merge_contiguous_pages=_has_single_cuda_host_registration(
+                            self.kv_buffer
+                        ),
                     )
                 elif self.can_use_jit and not self.device_rows_packed:
                     # The per-layer host views of page_first rows sit

@@ -246,10 +246,21 @@ class Parallel(msgspec.Struct):
         "all-reduce becomes reduce-scatter + all-gather, so LayerNorm runs on "
         "sequence-sharded activations with no extra communication volume. "
         "Prefill only; supports Qwen3 dense and Muse Spark ModelOpt NVFP4 with "
-        "TP4/EP4 or TP8/EP8 with FlashInfer A2A or MegaMoE. "
-        "Muse Spark requires the FlashInfer TRT-LLM MoE runner and "
-        "NVLink/NVSwitch.",
+        "TP4/EP4 or TP8/EP8. Muse Spark requires FlashInfer A2A or MegaMoE with "
+        "the FlashInfer TRT-LLM MoE runner and NVLink/NVSwitch, or Marlin experts "
+        "without an all-to-all (validated on Hopper (sm_90) only).",
     ] = False
+    layernorm_sp_min_tokens: A[
+        Optional[int],
+        "With --enable-layernorm-sp, run a pass sequence-parallel only above this "
+        "token count; smaller passes take the replicated path. 0 runs every extend "
+        "sequence-parallel. The SP collectives cost the same per layer whatever the "
+        "pass size, so small extends -- short follow-up turns, small chunks, "
+        "prefix-cache hits -- can be slower sequence-parallel than replicated while "
+        "large chunks are faster. Must be a captured prefill CUDA graph bucket, or "
+        "at or above the largest one. Unset: 2048 for Muse Spark with Marlin experts "
+        "and no all-to-all, otherwise 0.",
+    ] = None
     enable_megamoe_for_layernorm_sp: A[
         bool,
         "Use fused MegaMoE for Muse Spark NVFP4 TP4/EP4 or TP8/EP8 LayerNorm-SP prefill, "

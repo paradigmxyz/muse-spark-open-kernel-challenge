@@ -153,6 +153,9 @@ class FlashAttentionBackend(AttentionBackend):
     # Set from the pool type in __init__; the class default keeps the extend
     # metadata guard readable on instances built with __new__ (test stubs).
     _kv_shard_pool: Optional[PageInterleaveKVPoolMixin] = None
+    # Set from the device capability in __init__; the class default keeps torch's
+    # cast on instances built with __new__ (test stubs).
+    _fused_fp8_store_ok: bool = False
 
     # Chunked-prefix attention reads the stable ForwardBatch cu-seqlens and
     # KV-index buffers directly, so it needs no backend-private replay state.
@@ -278,6 +281,11 @@ class FlashAttentionBackend(AttentionBackend):
         # Select version
         self.fa_impl_ver = fa_impl_ver
         device_capability = get_device_capability()
+        # The fused FP8 writer is a Triton kernel, and Triton has E4M3 (fp8e4nv)
+        # only from SM89 on; below that an FP8 pool keeps the backend's torch cast.
+        self._fused_fp8_store_ok = (
+            device_capability[0] is not None and device_capability >= (8, 9)
+        )
         if self.fa_impl_ver == 3:
             from sgl_kernel.flash_attn import (
                 flash_attn_varlen_func,
@@ -1423,12 +1431,7 @@ class FlashAttentionBackend(AttentionBackend):
         Optional[torch.Tensor],
     ]:
         k_descale = v_descale = None
-        if (
-            self.kv_cache_dtype_str != "auto"
-            and layer.head_dim <= 256
-            and not self.kv_cache_is_mxfp8
-            and (not is_prefill or self.fa_impl_ver != 4)
-        ):
+        if self._casts_paged_mha_query(layer, is_prefill):
             if layer.k_scale is not None:
                 descale_shape = (logical_batch_size, kv_head_num)
                 k_descale = layer.k_scale.expand(descale_shape)
@@ -1438,9 +1441,31 @@ class FlashAttentionBackend(AttentionBackend):
             k_rope = k_rope.to(self.kv_cache_dtype) if k_rope is not None else None
         return q, q_rope, k_rope, k_descale, v_descale
 
-    def get_fused_kv_write_buffers(self, layer, forward_batch):
+    def _casts_paged_mha_query(self, layer: RadixAttention, is_prefill: bool) -> bool:
+        """Whether prepare_paged_mha_query rounds the query to the KV-cache dtype."""
+        return (
+            self.kv_cache_dtype_str != "auto"
+            and layer.head_dim <= 256
+            and not self.kv_cache_is_mxfp8
+            and (not is_prefill or self.fa_impl_ver != 4)
+        )
+
+    def get_fused_kv_write_buffers(self, layer, forward_batch, fp8_query=False):
+        # A writer that also returns the FP8 query may fill an unscaled FP8 pool
+        # on the paths where prepare_paged_mha_query would round the query anyway,
+        # on GPUs where the writer can store E4M3 (_fused_fp8_store_ok).
+        fp8_store = (
+            fp8_query
+            and self._fused_fp8_store_ok
+            and self.kv_cache_dtype == torch.float8_e4m3fn
+            and layer.k_scale is None
+            and layer.v_scale is None
+            and self._casts_paged_mha_query(
+                layer, is_prefill=not forward_batch.forward_mode.is_decode()
+            )
+        )
         if (
-            self.kv_cache_dtype != torch.bfloat16
+            not (self.kv_cache_dtype == torch.bfloat16 or fp8_store)
             or self.use_mla
             or layer.is_cross_attention
             or self.kv_index_translator.is_translating

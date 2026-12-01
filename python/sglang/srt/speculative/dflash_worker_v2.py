@@ -20,6 +20,7 @@ from sglang.kernels.ops.speculative.dspark.dspark_accept import (
 from sglang.srt.configs.hybrid_arch import mambaish_config
 from sglang.srt.environ import envs
 from sglang.srt.layers.dp_attention import get_dp_tp_group
+from sglang.srt.layers.layernorm_sp import projects_dflash_taps_on_token_shard
 from sglang.srt.layers.logits_processor import (
     LogitsProcessor,
     LogitsProcessorOutput,
@@ -542,6 +543,7 @@ class DFlashWorkerV2(BaseSpecWorker):
         )
         self._maybe_merge_trained_mask_embedding()
         self._cache_full_embed_weight()
+        self._project_taps_on_token_shard(target_model)
         if get_parallel().tp_rank == 0:
             logger.info(
                 "Initialized DFLASH draft runner. attention_backend=%s, model=%s, block_size=%s, draft_window_size=%s, compact_cache=%s",
@@ -1387,6 +1389,20 @@ class DFlashWorkerV2(BaseSpecWorker):
         )
         # Reconstruct on the table's own group before DP ranks can go idle.
         self._full_embed_gpu = gather_draft_embedding(embedding)
+
+    def _project_taps_on_token_shard(self, target_model) -> None:
+        """Under Muse prefill SP, have the target apply the draft's context
+        projection to each rank's token shard of its captured taps, so its exit
+        gather moves [T, hidden] instead of [T, taps * hidden]."""
+        if not projects_dflash_taps_on_token_shard():
+            return
+        # A column-sharded `fc` gathers its full weight on the draft's group.
+        with draft_tp_context(self.draft_parallel_layout):
+            enabled = self.draft_model.enable_token_shard_projection()
+        if enabled:
+            target_model.set_dflash_taps_projection(
+                self.draft_model.project_target_hidden_shard
+            )
 
     def _resolve_mask_token_id(
         self, *, mask_token: str, mask_token_id: Optional[int] = None

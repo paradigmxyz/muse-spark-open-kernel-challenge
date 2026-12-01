@@ -236,6 +236,12 @@ def _cuda_host_unregister(buffer: torch.Tensor) -> None:
     setattr(buffer, _CUDA_HOST_REGISTERED_RANGES_ATTR, remaining_ranges)
 
 
+def _has_single_cuda_host_registration(buffer: torch.Tensor) -> bool:
+    # Unpinned buffers carry no ranges; hipHostMalloc'd ones carry an empty list.
+    registered_ranges = getattr(buffer, _CUDA_HOST_REGISTERED_RANGES_ATTR, None)
+    return registered_ranges is not None and len(registered_ranges) == 1
+
+
 @lru_cache(maxsize=1)
 def _hip_runtime() -> ctypes.CDLL:
     from sglang.srt.distributed.device_communicators.cuda_wrapper import (
