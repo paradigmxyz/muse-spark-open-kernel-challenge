@@ -575,6 +575,11 @@ class UnquantizedLinearMethod(LinearMethodBase):
         x: torch.Tensor,
         bias: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
+        projection = layer.__dict__.get("projection_kernel")
+        if projection is not None:
+            output = projection(x, layer.weight, bias)
+            if output is not None:
+                return output
         if use_intel_amx_backend(layer):
             x_shapes = x.shape
             if len(x_shapes) == 3:

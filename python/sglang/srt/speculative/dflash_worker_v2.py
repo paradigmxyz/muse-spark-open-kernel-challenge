@@ -59,6 +59,7 @@ from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
 from sglang.srt.speculative.dflash_dp import gather_draft_embedding
 from sglang.srt.speculative.dflash_info import DFlashVerifyInput
 from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
+from sglang.srt.speculative.dflash_ngram_draft import build_prompt_lookup
 from sglang.srt.speculative.dflash_utils import (
     _get_or_create_chain_verify_buffers,
     apply_dflash_simulated_acceptance,
@@ -681,6 +682,12 @@ class DFlashWorkerV2(BaseSpecWorker):
                 ),
                 token_to_kv_pool_allocator=token_to_kv_pool_allocator,
             )
+        # Drafts from the requests' own tokens; slot 0 of the pool is padding.
+        self._ngram_drafts = build_prompt_lookup(
+            block_size=int(self.block_size),
+            num_slots=getattr(req_to_token_pool, "size", -1) + 1,
+            device=self.device,
+        )
 
     def init_attention_backends(self):
         with (
@@ -2414,6 +2421,8 @@ class DFlashWorkerV2(BaseSpecWorker):
 
             # Avoid copying large hidden-state buffers to CPU in overlap scheduling.
             logits_output.hidden_states = None
+            if self._ngram_drafts is not None:
+                self._ngram_drafts.note_prefill(batch.reqs, next_token_ids)
 
             batch_output.next_draft_input = self._make_next_draft_input_prefill(
                 bonus_tokens=next_token_ids,
@@ -2810,6 +2819,12 @@ class DFlashWorkerV2(BaseSpecWorker):
         draft_tokens = self._draft_block_tokens_buf[:bs]
         draft_tokens[:, 0].copy_(block_ids[:, 0])
         draft_tokens[:, 1:].copy_(draft_next)
+        if self._ngram_drafts is not None:
+            # Sampled or grammar-constrained steps keep the draft model's tokens.
+            greedy = _is_all_greedy(batch.sampling_info) and not batch.has_grammar
+            self._ngram_drafts.propose(
+                batch.req_pool_indices, prefix_lens, draft_tokens, replace=greedy
+            )
 
         # Must stay ahead of the target verify launch below.
         grammar_tree = (
@@ -2934,6 +2949,8 @@ class DFlashWorkerV2(BaseSpecWorker):
             bs=bs,
             target_predict=target_predict,
         )
+        if self._ngram_drafts is not None:
+            self._ngram_drafts.note_commit(out_tokens, commit_lens)
 
         sampling_mask_capture = SpeculativeSamplingMaskCapture.from_logits(
             sampling_info,

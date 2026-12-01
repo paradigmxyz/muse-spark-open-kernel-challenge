@@ -25,7 +25,7 @@ the kernel captured in the graph dereferences its row at replay time.
 """
 
 import logging
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from typing import List, NamedTuple, Optional, Tuple
 
 import torch
@@ -222,6 +222,35 @@ class CustomAllReduceV2:
         self._graph_mode_allowed = False
         self._capture_started = False
         self.disabled = False
+        self._large_multicast = None
+
+    def enable_large_multicast(self, output_capacity: int) -> None:
+        from .muse_exchange_config import exchange_options
+
+        enabled, changed_sums = exchange_options()
+        if (
+            not enabled
+            or self.disabled
+            or not self.has_multicast
+            or not self.pull_enabled
+            or self.world_size != 8
+            or torch.cuda.get_device_capability(self.device)[0] != 9
+        ):
+            return
+        if self._large_multicast is not None:
+            return
+        # A fixed resource budget, not a model-shape constant: leaves room for the pointer table and semaphores.
+        output_capacity = min(output_capacity, 368 * MB)
+        if output_capacity <= self.max_size:
+            return
+        if self._capture_started:
+            raise RuntimeError("Enable large multicast before CUDA graph capture")
+        if self._large_multicast is None:
+            from .large_multicast import LargeMulticast, StockSumWorkspace
+
+            implementation = LargeMulticast if changed_sums else StockSumWorkspace
+            self._large_multicast = implementation(self)
+        self._large_multicast.reserve_output_capacity(output_capacity)
 
     def supports_push(self, *, nbytes: int, num_blocks: int) -> bool:
         """Whether the push plane can hold a payload and its synchronization blocks.
@@ -402,6 +431,12 @@ class CustomAllReduceV2:
         """Check if the input tensor is suitable for custom all-reduce."""
         if self.disabled:
             return False
+        if (
+            self.override_algo is None
+            and self._large_multicast is not None
+            and self._large_multicast.eligible(inp)
+        ):
+            return True
         inp_size = inp.numel() * inp.element_size()
         # custom allreduce requires input byte size to be multiples of 16
         if inp_size % 16 != 0:
@@ -454,6 +489,12 @@ class CustomAllReduceV2:
         return config is not None and config.algo == AllReduceAlgo.TWO_SHOT_PUSH
 
     def custom_all_reduce(self, input: torch.Tensor) -> torch.Tensor:
+        if (
+            self.override_algo is None
+            and self._large_multicast is not None
+            and self._large_multicast.eligible(input)
+        ):
+            return self._large_multicast.reduce(input)
         nbytes = input.numel() * input.element_size()
         if (
             self.override_algo is None
@@ -501,7 +542,13 @@ class CustomAllReduceV2:
         self._capture_started = True
         try:
             self._graph_mode_allowed = self._is_graph_mode_supported
-            yield
+            context = (
+                self._large_multicast.capture()
+                if self._large_multicast is not None
+                else nullcontext()
+            )
+            with context:
+                yield
         finally:
             self._graph_mode_allowed = False
         assert not torch.cuda.is_current_stream_capturing(), (
@@ -563,6 +610,11 @@ class CustomAllReduceV2:
 
     def close(self):
         if not self.disabled and hasattr(self, "obj"):
+            if self._large_multicast is not None:
+                torch.cuda.synchronize(self.device)
+                dist.barrier(group=self.group)
+                self._large_multicast.close()
+                self._large_multicast = None
             self._ipc_manager.destroy()
             dist.barrier(group=self.group)
             del self.obj  # drop the pointer holder before the workspace tensors

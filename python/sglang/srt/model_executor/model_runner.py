@@ -1189,6 +1189,11 @@ class ModelRunner:
         )
         if is_scale_joiner:
             self._validate_elastic_cuda_graph_recapture()
+        from sglang.srt.layers.muse_spark.muse_spark_fp4_marlin_prefill import (
+            prepare_expert_share,
+        )
+
+        expert_share = prepare_expert_share(self)
         capture = capture_cuda_graphs(
             model_runner=self,
             capture_decode_cuda_graph=(
@@ -1197,6 +1202,8 @@ class ModelRunner:
             finalize=not defer_decode_capture,
             defer_distributed_setup=defer_decode_capture,
         )
+        if expert_share is not None:
+            expert_share.activate()
         self.eager_runner = capture.eager_runner
         self.prefill_cuda_graph_runner = capture.prefill.runner
         self.decode_cuda_graph_runner = capture.decode.runner
@@ -1218,6 +1225,16 @@ class ModelRunner:
             self._finalize_elastic_ep_joiner(target_size)
 
         prebuild_deepep_v2_buffer(model=self.model)
+        from sglang.srt.distributed import model_parallel_is_initialized
+
+        if model_parallel_is_initialized() and getattr(
+            get_parallel().tp_group, "_projection_slice_decisions", None
+        ):
+            from sglang.srt.layers.communication.muse_spark_sliced_projection import (
+                log_projection_qualification,
+            )
+
+            log_projection_qualification()
 
     def init_routed_experts_capturer(self):
         if self.is_draft_worker:

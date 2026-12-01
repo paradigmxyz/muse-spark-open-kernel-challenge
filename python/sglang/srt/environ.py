@@ -2023,9 +2023,24 @@ class Envs:
     # ===================================================================
     # Muse Spark
     # ===================================================================
+
+    SGLANG_ENABLE_MUSE_SPARK_VERIFY_ATTENTION = EnvBool(True)
+    SGLANG_ENABLE_MUSE_SPARK_NARROW_ATTN = EnvBool(True)
+    SGLANG_ENABLE_MUSE_SPARK_EXCHANGE = EnvBool(True)
+
+    SGLANG_ENABLE_MUSE_SPARK_LARGE_FP32_SUMS = EnvBool(True)
     SGLANG_ENABLE_MUSE_SPARK_FINALIZE_AR = EnvBool(True)
     # Fuse the unpooler all-gather into the FFN-boundary norm-residual kernel.
     SGLANG_ENABLE_MUSE_SPARK_AG_NORM_FUSION = EnvBool(True)
+
+    SGLANG_ENABLE_MUSE_SPARK_MARLIN_DECODE_KERNEL = EnvBool(True)
+    SGLANG_ENABLE_MARLIN_MOE_WEIGHT_OVERLAP = EnvBool(True)
+    SGLANG_ENABLE_MARLIN_STRIPE_SCHEDULE = EnvBool(True)
+    SGLANG_ENABLE_MUSE_SPARK_MARLIN_PREFILL_KERNEL = EnvBool(True)
+    SGLANG_ENABLE_MUSE_SPARK_EXPERT_SHARE = EnvBool(True)
+
+    SGLANG_ENABLE_MUSE_SPARK_DECODE_PROJECTION_KERNEL = EnvBool(True)
+    SGLANG_ENABLE_MUSE_SPARK_ROW_POOLER = EnvBool(True)
     SGLANG_USE_CUSTOM_ROUTER_SUM = EnvBoolWithAlias(
         False, deprecated_name="SGLANG_USE_TRITON_ROUTER_SUM"
     )
