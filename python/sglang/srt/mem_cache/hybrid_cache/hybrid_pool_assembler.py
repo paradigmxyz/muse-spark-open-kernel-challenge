@@ -237,8 +237,16 @@ def build_kv_host_pool(
 
 
 def _split_hicache_size(
-    hicache_size: int, kv_pools: tuple[Any, ...]
+    hicache_size: int,
+    kv_pools: tuple[Any, ...],
+    sidecar_bytes: Optional[tuple[float, ...]] = None,
 ) -> tuple[float, ...]:
+    """Split --hicache-size across host pools in proportion to device bytes.
+
+    sidecar_bytes[i] is the device size of host sidecars whose token capacity
+    follows kv_pools[i] (e.g. a DFlash draft KV). They are charged to that
+    pool's share, so the sidecars fit inside --hicache-size instead of on top.
+    """
     device_pool_sizes = []
     for kv_pool in kv_pools:
         size_bytes = getattr(kv_pool, "host_capacity_bytes", None)
@@ -247,11 +255,27 @@ def _split_hicache_size(
         device_pool_sizes.append(
             sum(size_bytes) if isinstance(size_bytes, tuple) else size_bytes
         )
-    total_device_pool_size = sum(device_pool_sizes)
+    if sidecar_bytes is None:
+        sidecar_bytes = (0,) * len(device_pool_sizes)
+    total_device_pool_size = sum(device_pool_sizes) + sum(sidecar_bytes)
     return tuple(
         hicache_size * size_bytes / total_device_pool_size
         for size_bytes in device_pool_sizes
     )
+
+
+def _sidecar_draft_bytes(params: Any, full_kv_pool: Any) -> float:
+    """Device bytes of draft sidecars indexed by the target full KV, scaled to
+    the full pool's token count (their host pools mirror its host capacity)."""
+    total = 0.0
+    for draft_pool in getattr(params, "sidecar_draft_device_pools", ()):
+        pool = getattr(draft_pool, "full_kv_pool", draft_pool)
+        if getattr(pool, "layer_num", 0) == 0 or not pool.size:
+            continue
+        size_bytes = pool.get_kv_size_bytes()
+        size_bytes = sum(size_bytes) if isinstance(size_bytes, tuple) else size_bytes
+        total += size_bytes / (pool.size + pool.page_size) * full_kv_pool.size
+    return total
 
 
 def build_pool_entry(
@@ -601,7 +625,9 @@ def build_hybrid_swa_stack(
         full_kv_pool, swa_kv_pool, use_mla, params.mtp_draft_device_pools
     ):
         kv_host_size, swa_host_size = _split_hicache_size(
-            memory.hicache_size, (full_kv_pool, swa_kv_pool)
+            memory.hicache_size,
+            (full_kv_pool, swa_kv_pool),
+            sidecar_bytes=(_sidecar_draft_bytes(params, full_kv_pool), 0),
         )
 
     host_pool_group = build_hybrid_swa_group(

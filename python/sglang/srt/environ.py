@@ -1567,6 +1567,11 @@ class Envs:
     SGLANG_OPT_FUSED_KDA_VERIFY = EnvBool(False)
     # A/B: keep the DFLASH draft greedy head eager (not folded in-graph).
     SGLANG_DFLASH_EAGER_DRAFT_SAMPLER = EnvBool(False)
+    # DFLASH prompt lookup: a row's draft is replaced by the tokens that followed the latest
+    # earlier occurrence of its context suffix (>= MIN_MATCH tokens) in the same request.
+    SGLANG_DFLASH_PROMPT_LOOKUP = EnvBool(True)
+    SGLANG_DFLASH_PROMPT_LOOKUP_MIN_MATCH = EnvInt(8)
+    SGLANG_DFLASH_PROMPT_LOOKUP_MAX_MATCH = EnvInt(64)
     SGLANG_ENABLE_LILICORR_SAMPLING = EnvBool(False)
     SGLANG_LILICORR_REQUIRE_SAMPLING = EnvBool(False)
     SGLANG_RAGGED_VERIFY_MODE = EnvStr("static")
@@ -2029,6 +2034,20 @@ class Envs:
     SGLANG_USE_CUSTOM_ROUTER_SUM = EnvBoolWithAlias(
         False, deprecated_name="SGLANG_USE_TRITON_ROUTER_SUM"
     )
+    # Hopper Marlin path: grouped NVFP4 expert kernels (one resident expert copy; Marlin's layout is not built).
+    SGLANG_MUSE_GROUPED_MOE = EnvBool(True)
+    # Prefill post-expert reduce-scatter (grouped MoE, TP8 = EP8, 256 experts): do not read a peer's row for a token
+    # that has no route to that peer's experts (the row is exactly +0.0), and let the experts write straight into the
+    # pull buffer in place of a staging copy. Results are bit-identical with either switch off.
+    SGLANG_MUSE_RS_ROUTE_MASK = EnvBool(True)
+    SGLANG_MUSE_RS_ZERO_COPY = EnvBool(True)
+    SGLANG_MUSE_FA_FUSED_KV_STORE = EnvBool(True)
+    # Online expert placement for the grouped path (EP > 1): count prefill tokens per expert, then once, after this
+    # many prefill tokens, swap up to SWAPS expert pairs per layer between EP ranks to even out per-rank load.
+    # 0 tokens disables it.
+    SGLANG_MUSE_EXPERT_REBALANCE_TOKENS = EnvInt(65536)
+    SGLANG_MUSE_EXPERT_REBALANCE_SWAPS = EnvInt(8)
+    SGLANG_MUSE_ROUTER_GEMM_SM90 = EnvBool(False)
 
     # ===================================================================
     # MiniMax M3

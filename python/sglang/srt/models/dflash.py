@@ -683,6 +683,8 @@ class DFlashDraftModel(nn.Module):
     supports_fused_context_kv = True
     # Layer prefixes and a quant_config-aware `fc`, for quantized checkpoints.
     supports_quantization = False
+    # Whether `fc` holds only this rank's output columns (see __init__).
+    _fc_column_parallel = False
 
     def __init__(self, config, quant_config=None, prefix: str = "") -> None:
         super().__init__()
@@ -759,8 +761,9 @@ class DFlashDraftModel(nn.Module):
         num_context_features = len(target_layer_ids)
 
         self.num_context_features = int(num_context_features)
+        fc_prefix = f"{prefix}.fc" if prefix else "fc"
+        tp_size = int(get_parallel().tp_size)
         if self.quantizable:
-            fc_prefix = f"{prefix}.fc" if prefix else "fc"
             self.fc = ReplicatedLinear(
                 self.num_context_features * hidden_size,
                 hidden_size,
@@ -768,9 +771,25 @@ class DFlashDraftModel(nn.Module):
                 quant_config=quant_config,
                 prefix=fc_prefix,
             )
+        elif tp_size > 1 and hidden_size % tp_size == 0:
+            # Every target token passes through this [K * hidden, hidden] matrix,
+            # the draft's largest. Each rank of the draft's TP group projects its
+            # 1/tp of the output columns and the rows are gathered back, instead
+            # of every rank reading the whole matrix for every token.
+            self.fc = ColumnParallelLinear(
+                self.num_context_features * hidden_size,
+                hidden_size,
+                bias=False,
+                gather_output=False,
+                prefix=fc_prefix,
+            )
+            self._fc_column_parallel = True
         else:
-            self.fc = nn.Linear(
-                self.num_context_features * hidden_size, hidden_size, bias=False
+            self.fc = ReplicatedLinear(
+                self.num_context_features * hidden_size,
+                hidden_size,
+                bias=False,
+                prefix=fc_prefix,
             )
         self.hidden_norm = norm_cls(hidden_size, eps=rms_norm_eps)
 
@@ -827,9 +846,17 @@ class DFlashDraftModel(nn.Module):
     ) -> torch.Tensor:
         return ctx_hidden
 
+    def _project_context(self, features: torch.Tensor) -> torch.Tensor:
+        """``fc`` over concatenated target features, as full ``[N, hidden]`` rows."""
+        projected = self.fc(features)[0]
+        if self._fc_column_parallel:
+            # The group `fc` was sharded over, whatever group is current here.
+            projected = self.fc.tp_group.all_gather(projected, dim=-1)
+        return projected
+
     def project_target_hidden(self, target_hidden: torch.Tensor) -> torch.Tensor:
         """Project concatenated target-layer hidden states into draft hidden_size."""
-        expected = int(self.fc.input_size if self.quantizable else self.fc.in_features)
+        expected = int(self.fc.input_size)
         if target_hidden.ndim != 2 or int(target_hidden.shape[-1]) != expected:
             raise ValueError(
                 "DFLASH target_hidden feature dim mismatch. "
@@ -839,10 +866,7 @@ class DFlashDraftModel(nn.Module):
                 "This usually means the target model is capturing a different number of layer features than "
                 "the draft checkpoint/config expects."
             )
-        projected = self.fc(target_hidden)
-        if self.quantizable:
-            projected = projected[0]
-        return self.hidden_norm(projected)
+        return self.hidden_norm(self._project_context(target_hidden))
 
     @torch.no_grad()
     def forward(
@@ -962,6 +986,13 @@ class DFlashDraftModel(nn.Module):
                         )
                     else:
                         expected_shape = tuple(param.shape)
+                        if self._fc_column_parallel and param is self.fc.weight:
+                            # The checkpoint holds the whole matrix; the
+                            # loader keeps this rank's output rows.
+                            expected_shape = (
+                                int(self.fc.output_size),
+                                int(self.fc.input_size),
+                            )
                         loaded_shape = tuple(loaded_weight.shape)
                         shape_matches = loaded_shape == expected_shape
                     if not shape_matches:
@@ -1077,9 +1108,7 @@ class DFlashLagunaForCausalLM(DFlashDraftModel):
         return layer.input_layernorm(ctx_hidden)
 
     def project_target_hidden(self, target_hidden: torch.Tensor) -> torch.Tensor:
-        expected = int(
-            self.fc.input_size if self.is_nemotron_35_draft else self.fc.in_features
-        )
+        expected = int(self.fc.input_size)
         if target_hidden.ndim != 2 or int(target_hidden.shape[-1]) != expected:
             raise ValueError(
                 "Laguna DFLASH target_hidden feature dim mismatch. "
@@ -1098,10 +1127,7 @@ class DFlashLagunaForCausalLM(DFlashDraftModel):
         for i, norm in enumerate(self.aux_hidden_norms):
             normed[:, i, :] = norm(slices[:, i, :])
         fused = normed.reshape(target_hidden.shape[0], -1)
-        projected = self.fc(fused)
-        if self.is_nemotron_35_draft:
-            projected = projected[0]
-        return self.hidden_norm(projected)
+        return self.hidden_norm(self._project_context(fused))
 
 
 @torch.compile(dynamic=True, backend=get_compiler_backend(), disable=_is_npu)

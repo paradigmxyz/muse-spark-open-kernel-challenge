@@ -49,6 +49,27 @@ if TYPE_CHECKING:
 # 1 / (fp8_e4m3_max * 6)
 _NVFP4_PER_TOKEN_SCALE_INV = 1.0 / (448.0 * 6.0)
 
+
+def _grouped_moe_enabled(
+    num_experts: int,
+    num_local_experts: int,
+    local_expert_offset: int,
+    top_k: int,
+    hidden_size: int,
+    intermediate_size: int,
+) -> bool:
+    from sglang.kernels.ops.moe.muse_spark_grouped_moe import grouped_moe_supported
+    from sglang.srt.environ import envs
+
+    return envs.SGLANG_MUSE_GROUPED_MOE.get() and grouped_moe_supported(
+        num_experts,
+        num_local_experts,
+        local_expert_offset,
+        top_k,
+        hidden_size,
+        intermediate_size,
+    )
+
 _MARLIN_SHAPE_ALIGNMENT = 64
 _MARLIN_BLOCK_SIZE_M_CANDIDATES = (8, 16, 32, 48, 64)
 
@@ -132,6 +153,17 @@ class MuseSpark1xFp4Experts(nn.Module):
         capability = get_device_capability() if is_cuda() else None
         self.use_marlin = self.moe_runner_backend.is_marlin()
         self._sm_major = capability[0] if capability is not None else 0
+        # Hopper + Marlin backend: the grouped NVFP4 expert kernels replace Marlin for every token count. The quant
+        # method then repacks the experts into the grouped layout instead of Marlin's (one copy per rank).
+        self.use_grouped_moe = self.use_marlin and _grouped_moe_enabled(
+            num_experts,
+            num_local_experts,
+            local_expert_offset,
+            top_k,
+            hidden_size,
+            intermediate_size,
+        )
+        self._grouped_norm_weights = None
         if not self.use_marlin and capability is not None and capability < (10, 0):
             raise ValueError(
                 f"--moe-runner-backend {self.moe_runner_backend.value} needs a "
@@ -229,7 +261,9 @@ class MuseSpark1xFp4Experts(nn.Module):
             weight = torch.ones(
                 self.hidden_size,
                 dtype=torch.bfloat16,
-                device=self.gate_up_proj.device,
+                device=(
+                    self.grouped_w13r if self.use_grouped_moe else self.gate_up_proj
+                ).device,
             )
         object.__setattr__(self, "_post_expert_norm", post_expert_norm)
         self._post_expert_norm_weight = weight.detach().to(torch.bfloat16)
@@ -517,6 +551,64 @@ class MuseSpark1xFp4Experts(nn.Module):
             has_inactive_prefix_count=expert_map is None,
         ).view(num_tokens, topk, size_k), local_topk_ids
 
+    def _forward_grouped(
+        self,
+        hidden_states: torch.Tensor,
+        topk_scores: torch.Tensor,
+        topk_ids: torch.Tensor,
+        post_expert_norm: nn.Module,
+        pre_expert_norm: Optional[nn.Module],
+        grouped_out: Optional[torch.Tensor] = None,
+        route_owners: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        """The Marlin path's function (pre-expert norm, experts, post-expert norm, weighted sum) in the grouped
+        kernels. Both norms run inside them, so the pre-expert norm must not have been applied already.
+        grouped_out / route_owners: see grouped_moe_forward (destination and per-token owner-rank mask)."""
+        from sglang.kernels.ops.moe.muse_spark_grouped_moe import (
+            grouped_moe_forward,
+            norm_weight_for_kernel,
+        )
+        from sglang.srt.layers.muse_spark.muse_spark_layers import (
+            MuseSpark1xRMSNormWithInputScale,
+        )
+
+        if pre_expert_norm is None:
+            raise ValueError(
+                "The grouped Muse MoE applies the pre-expert norm itself; pass pre_expert_norm "
+                "(or set SGLANG_MUSE_GROUPED_MOE=0)."
+            )
+        if self._grouped_norm_weights is None:
+            if not isinstance(post_expert_norm, MuseSpark1xRMSNormWithInputScale):
+                raise ValueError(
+                    "The grouped Muse MoE implements the weight-first post-expert norm only "
+                    "(use_ffn_learnable_scales=True); set SGLANG_MUSE_GROUPED_MOE=0."
+                )
+            self._grouped_norm_weights = (
+                norm_weight_for_kernel(pre_expert_norm._get_effective_weight()),
+                norm_weight_for_kernel(post_expert_norm._get_effective_weight()),
+            )
+        pre_w, post_w = self._grouped_norm_weights
+        start = (
+            self.local_expert_offset
+            if self.num_local_experts != self.global_num_experts
+            else 0
+        )
+        return grouped_moe_forward(
+            hidden_states,
+            topk_ids,
+            topk_scores,
+            self.grouped_w13r,
+            self.grouped_w2r,
+            self.grouped_gs13,
+            self.grouped_gs2,
+            pre_w,
+            post_w,
+            start,
+            fast_scales=self.grouped_fast_scales,
+            out=grouped_out,
+            route_owners=route_owners,
+        )
+
     def _forward_marlin(
         self,
         hidden_states: torch.Tensor,
@@ -524,6 +616,8 @@ class MuseSpark1xFp4Experts(nn.Module):
         topk_ids: torch.Tensor,
         post_expert_norm: Optional[nn.Module],
         pre_expert_norm: Optional[nn.Module] = None,
+        grouped_out: Optional[torch.Tensor] = None,
+        route_owners: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         if post_expert_norm is None:
             raise ValueError(
@@ -536,6 +630,18 @@ class MuseSpark1xFp4Experts(nn.Module):
                 "outputs are mis-scaled per expert. Run this checkpoint on "
                 "SM100+ with --moe-runner-backend flashinfer_trtllm instead."
             )
+        if self.use_grouped_moe:
+            return self._forward_grouped(
+                hidden_states,
+                topk_scores,
+                topk_ids,
+                post_expert_norm,
+                pre_expert_norm,
+                grouped_out=grouped_out,
+                route_owners=route_owners,
+            )
+        if grouped_out is not None or route_owners is not None:
+            raise ValueError("grouped_out / route_owners need the grouped Muse MoE")
         if pre_expert_norm is not None:
             hidden_states = pre_expert_norm(hidden_states)
         expert_outputs, local_topk_ids = self._marlin_expert_outputs(
@@ -644,6 +750,8 @@ class MuseSpark1xFp4Experts(nn.Module):
         ] = None,
         *,
         ar_workspace: FinalizePushWorkspace | None = None,
+        grouped_out: Optional[torch.Tensor] = None,
+        route_owners: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         if self.use_marlin:
             return self._forward_marlin(
@@ -652,7 +760,11 @@ class MuseSpark1xFp4Experts(nn.Module):
                 topk_ids,
                 post_expert_norm,
                 pre_expert_norm=pre_expert_norm,
+                grouped_out=grouped_out,
+                route_owners=route_owners,
             )
+        if grouped_out is not None or route_owners is not None:
+            raise ValueError("grouped_out / route_owners need the grouped Muse MoE")
 
         from flashinfer.fused_moe import trtllm_fp4_block_scale_routed_moe
 

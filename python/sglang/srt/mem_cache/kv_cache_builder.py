@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import logging
 
+import torch.distributed as dist
+
 from sglang.srt.layers.dp_attention import get_dp_tp_group
 from sglang.srt.runtime_context import get_exec
 
@@ -44,7 +46,14 @@ from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
 from sglang.srt.mem_cache.events import KvEventLoraNames
 from sglang.srt.mem_cache.hicache_auto_size import auto_size_hicache
 from sglang.srt.mem_cache.memory_pool import HybridLinearKVPool, MHATokenToKVPool
-from sglang.srt.mem_cache.pool_host.base import _WRITE_BACK_STAGING_PAGE_CHUNK
+from sglang.srt.mem_cache.pool_host.base import (
+    _WRITE_BACK_STAGING_PAGE_CHUNK,
+    HICACHE_HOST_MEMORY_RESERVE_BYTES,
+    _host_memory_budget,
+    host_memory_budget_bytes,
+    host_memory_budget_scope,
+    ranks_per_host,
+)
 from sglang.srt.mem_cache.pool_host.mha import prepare_mha_write_back_staging
 from sglang.srt.mem_cache.registry import TreeCacheBuildContext, create_tree_cache
 from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
@@ -305,7 +314,50 @@ def validate_decode_radix_cache(
         )
 
 
+def _host_rank_barrier() -> None:
+    if not (dist.is_available() and dist.is_initialized()):
+        return
+    dist.barrier(group=get_parallel().world_group.cpu_group)
+
+
 def build_kv_cache(
+    *, enable_hierarchical_cache: bool, **kwargs
+) -> KVCacheBuildResult:
+    """Build the KV cache; HiCache host pools book against one free-memory snapshot,
+    which every rank takes between two world-group barriers, before any pins.
+
+    Without it each host pool samples free RAM when it is built, so a rank that
+    samples after a peer has pinned its pools sees less and can fail with
+    "Not enough host memory" (sgl-project/sglang#48950).
+    """
+    # Auto-sizing (--hicache-host-memory-fraction) books against its own sample.
+    if (
+        not enable_hierarchical_cache
+        or get_memory().hicache_host_memory_fraction is not None
+    ):
+        return _build_kv_cache(
+            enable_hierarchical_cache=enable_hierarchical_cache, **kwargs
+        )
+    _host_rank_barrier()  # no rank has pinned yet
+    budget = host_memory_budget_bytes()  # outside a scope: a fresh sample
+    _host_rank_barrier()  # every rank now holds its snapshot
+    with host_memory_budget_scope(budget):
+        result = _build_kv_cache(
+            enable_hierarchical_cache=enable_hierarchical_cache, **kwargs
+        )
+        left = _host_memory_budget.get()
+    logger.info(
+        "HiCache host budget per rank: %.2f GB (after the %.0f GiB reserve, "
+        "%d local ranks); claimed %.2f GB",
+        budget / 1e9,
+        HICACHE_HOST_MEMORY_RESERVE_BYTES / 2**30,
+        ranks_per_host(),
+        (budget - (left if left is not None else budget)) / 1e9,
+    )
+    return result
+
+
+def _build_kv_cache(
     *,
     server_args: ServerArgs,
     model_config: ModelConfig,

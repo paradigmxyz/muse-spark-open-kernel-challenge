@@ -968,28 +968,65 @@ def compute_swa_request_cap(
         )
 
 
+# Fallback of --swa-full-tokens-ratio (fields/schedule.py) when neither the operator
+# nor a model override sets it.
+_FALLBACK_SWA_FULL_TOKENS_RATIO = 0.8
+
+
+def resolve_swa_prefix_tails(attn_dp_size: int) -> int:
+    """Radix-cached prefix tails a request-capped SWA pool keeps room for. A cached
+    prefix is reusable from device SWA only while its last window holds SWA slots;
+    beyond that it is restored from the HiCache host pool or recomputed."""
+    prefix_tails = get_schedule().swa_prefix_tails
+    if prefix_tails is not None:
+        return prefix_tails
+    if get_memory().disable_radix_cache:
+        # Nothing is kept for reuse, so the request cap alone bounds the pool.
+        return 0
+    max_running_requests = get_schedule().max_running_requests
+    if max_running_requests is None:
+        return 0
+    return 4 * max(1, max_running_requests // attn_dp_size)
+
+
 class SWARequestCapPoolConfigurator(HybridSWAPoolConfigurator):
     """Hybrid SWA with the SWA pool sized from the explicit max_running_requests
-    worst case instead of swa_full_tokens_ratio; the rest goes to the full pool."""
+    worst case instead of swa_full_tokens_ratio; the rest goes to the full pool.
+
+    With the radix cache on, the pool also keeps room for swa_prefix_tails cached
+    windows, and it is used only when it is smaller than ratio sizing would be,
+    so it never takes memory from the full pool."""
 
     def __init__(self, kvc: KVCacheConfigurator):
         self.kv_cache_dtype_str = kvc.kv_cache_dtype_str
         super().__init__(kvc)
         assert self._full_layers_num > 0
 
-        self._swa_cap = compute_swa_request_cap(
+        self._request_cap = compute_swa_request_cap(
             page_size=kvc.page_size,
             window=kvc.sliding_window_size,
             attn_dp_size=kvc.attn_dp_size,
         )
+        self._prefix_tails = resolve_swa_prefix_tails(kvc.attn_dp_size)
+        self._swa_cap = self._request_cap + self._prefix_tails * (
+            kvc.sliding_window_size + kvc.page_size
+        )
+        # With the radix cache the cap replaces a default ratio, so it may only
+        # shrink the SWA pool; without it the cap is the stock behavior.
+        self._shrink_only = not get_memory().disable_radix_cache
+        self._use_ratio = False
 
     @staticmethod
     def is_applicable(kvc: KVCacheConfigurator) -> bool:
-        """True when a radix-disabled hybrid SWA cache can be sized from
-        explicit max requests."""
+        """True when the SWA pool can be sized from explicit max requests: always
+        without the radix cache, and with it only when no ratio was chosen by the
+        operator or a model override."""
         if get_schedule().max_running_requests is None:
             return False
-        if not get_memory().disable_radix_cache:
+        if not get_memory().disable_radix_cache and (
+            _operator_swa_full_tokens_ratio() is not None
+            or get_schedule().swa_full_tokens_ratio != _FALLBACK_SWA_FULL_TOKENS_RATIO
+        ):
             return False
         # The cap holds at most one prefill chunk per batch in flight; an
         # unchunked prefill writes the whole prompt into the SWA pool.
@@ -1002,11 +1039,21 @@ class SWARequestCapPoolConfigurator(HybridSWAPoolConfigurator):
             return False
         return len(kvc.layer_info.full_attention_layer_ids) > 0
 
+    def _ratio_swa_tokens(self, available_bytes: int, page_size: int) -> int:
+        """SWA tokens that swa_full_tokens_ratio sizing would give this budget."""
+        ratio_config = super().calculate_pool_sizes(available_bytes, page_size)
+        return ratio_config.swa_max_total_num_tokens
+
     def calculate_pool_sizes(
         self, available_bytes: int, page_size: int
     ) -> MemoryPoolConfig:
         # SWA pool sized tightly from the cap; the rest of the budget goes to full.
         swa_tokens = ceil_align(self._swa_cap, page_size)
+        self._use_ratio = self._shrink_only and swa_tokens >= self._ratio_swa_tokens(
+            available_bytes, page_size
+        )
+        if self._use_ratio:
+            return super().calculate_pool_sizes(available_bytes, page_size)
         fixed_swa_bytes = swa_tokens * self._swa_cell_bytes()
         if self._enable_unified_memory and self._draft_pool_bytes_per_token() > 0:
             full_tokens = self._max_unified_full_tokens(
@@ -1029,11 +1076,21 @@ class SWARequestCapPoolConfigurator(HybridSWAPoolConfigurator):
                 f"Reduce --max-running-requests, lower SGLANG_SWA_EVICTION_INTERVAL, "
                 f"or increase --mem-fraction-static."
             )
+        if self._prefix_tails:
+            logger.info(
+                f"Use sliding window memory pool sized from the request cap. "
+                f"full_layer_tokens={full_tokens}, swa_layer_tokens={swa_tokens}, "
+                f"request_cap={self._request_cap}, prefix_tails={self._prefix_tails}"
+            )
         return self._make_pool_config(full_tokens, swa_tokens)
 
     def calculate_pool_sizes_from_max_tokens(
         self, max_total_num_tokens: int, page_size: int
     ) -> MemoryPoolConfig:
+        if self._use_ratio:
+            return super().calculate_pool_sizes_from_max_tokens(
+                max_total_num_tokens, page_size
+            )
         # Constrained max_total goes to the full pool; SWA stays at its cap.
         swa_tokens = ceil_align(self._swa_cap, page_size)
         full_tokens = (max_total_num_tokens // page_size) * page_size
