@@ -136,6 +136,14 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
                 del layer._parameters[native]
             elif hasattr(layer, native):
                 delattr(layer, native)
+        if hasattr(layer, "_marlin_workspace") and layer.w13_weight.is_cuda:
+            from sglang.srt.layers.quantization.marlin_utils import (
+                marlin_make_workspace,
+            )
+
+            layer._marlin_workspace = marlin_make_workspace(
+                layer.w13_weight.device, max_blocks_per_sm=4
+            )
         return result
 
     def process_weights_after_loading(self, layer):
