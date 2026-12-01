@@ -108,6 +108,7 @@ class FlashAttentionMetadata:
     swa_out_cache_loc: torch.Tensor = None
     # Precomputed FA3 scheduler metadata (avoids per-layer prepare_varlen_num_blocks)
     scheduler_metadata: torch.Tensor = None
+    verify_scheduler_metadata: Optional[dict] = None
     # Per-forward-pass cache for the FA4 sheared-bias block schedule.
     # Created lazily by the first rel_bias layer; lives as long as this metadata
     # object, which for CUDA-graph captures keeps the buffers owned by the graph.
@@ -435,6 +436,51 @@ class FlashAttentionBackend(AttentionBackend):
             num_splits=self.num_splits,
         )
 
+    def _verify_scheduler_metadata(
+        self, metadata, layer, q_dtype, k_cache, v_cache, page_table, cache_seqlens,
+        cu_seqlens_q, max_seqlen_q, causal, window_size,
+    ):
+        """FA3 scheduler metadata for a target-verify call, planned once a forward for each set of arguments.
+
+        The plan takes the arguments the call passes FA3, with the key length FA3 takes for a paged cache (the page
+        table's width), so it is the metadata FA3 would plan again in every layer: the same splits and tile order, the
+        same bits.
+        """
+        if (
+            self._get_scheduler_metadata is None
+            or self.use_mla
+            or self.topk > 1
+            or self._disable_scheduler_metadata_precompute
+        ):
+            return None
+        page_size = k_cache.shape[1]
+        args = dict(
+            batch_size=cu_seqlens_q.shape[0] - 1,
+            max_seqlen_q=max_seqlen_q,
+            max_seqlen_k=page_table.shape[1] * page_size,
+            num_heads=layer.tp_q_head_num,
+            num_heads_k=k_cache.shape[-2],
+            headdim=layer.head_dim,
+            cache_seqlens=cache_seqlens,
+            qkv_dtype=q_dtype,
+            headdim_v=v_cache.shape[-1],
+            cu_seqlens_q=cu_seqlens_q,
+            page_size=page_size,
+            causal=causal,
+            window_size=window_size,
+            has_softcap=layer.logit_cap > 0,
+            num_splits=self.num_splits,
+        )
+        key = (torch.cuda.is_current_stream_capturing(),) + tuple(
+            v.data_ptr() if torch.is_tensor(v) else v for v in args.values()
+        )
+        if metadata.verify_scheduler_metadata is None:
+            metadata.verify_scheduler_metadata = {}
+        plans = metadata.verify_scheduler_metadata
+        if key not in plans:
+            plans[key] = self._get_scheduler_metadata(**args)
+        return plans[key]
+
     def validate_elastic_cuda_graph_recapture(self) -> None:
         if self.use_mla and self.fa_impl_ver != 3:
             raise ValueError(
@@ -476,6 +522,8 @@ class FlashAttentionBackend(AttentionBackend):
         )
 
     def init_forward_metadata_in_graph(self, forward_batch: ForwardBatch) -> None:
+        if self.forward_metadata is not None:
+            self.forward_metadata.verify_scheduler_metadata = None
         if self._capture_unified_verify_metadata(forward_batch):
             metadata = self.target_verify_metadata[forward_batch.batch_size]
             translator = self.kv_index_translator
@@ -1423,12 +1471,7 @@ class FlashAttentionBackend(AttentionBackend):
         Optional[torch.Tensor],
     ]:
         k_descale = v_descale = None
-        if (
-            self.kv_cache_dtype_str != "auto"
-            and layer.head_dim <= 256
-            and not self.kv_cache_is_mxfp8
-            and (not is_prefill or self.fa_impl_ver != 4)
-        ):
+        if self._casts_query_to_cache_dtype(layer, is_prefill=is_prefill):
             if layer.k_scale is not None:
                 descale_shape = (logical_batch_size, kv_head_num)
                 k_descale = layer.k_scale.expand(descale_shape)
@@ -1438,9 +1481,26 @@ class FlashAttentionBackend(AttentionBackend):
             k_rope = k_rope.to(self.kv_cache_dtype) if k_rope is not None else None
         return q, q_rope, k_rope, k_descale, v_descale
 
-    def get_fused_kv_write_buffers(self, layer, forward_batch):
+    def _casts_query_to_cache_dtype(self, layer, *, is_prefill: bool) -> bool:
+        return (
+            self.kv_cache_dtype_str != "auto"
+            and layer.head_dim <= 256
+            and not self.kv_cache_is_mxfp8
+            and (not is_prefill or self.fa_impl_ver != 4)
+        )
+
+    def get_fused_kv_write_buffers(
+        self, layer, forward_batch, *, allow_fp8_e4m3: bool = False
+    ):
+        fp8_e4m3 = (
+            allow_fp8_e4m3
+            and self.kv_cache_dtype == torch.float8_e4m3fn
+            and layer.k_scale is None
+            and layer.v_scale is None
+            and self._casts_query_to_cache_dtype(layer, is_prefill=True)
+        )
         if (
-            self.kv_cache_dtype != torch.bfloat16
+            not (self.kv_cache_dtype == torch.bfloat16 or fp8_e4m3)
             or self.use_mla
             or layer.is_cross_attention
             or self.kv_index_translator.is_translating
@@ -1786,6 +1846,16 @@ class FlashAttentionBackend(AttentionBackend):
                     **kwargs,
                 )
             else:
+                if (
+                    forward_batch.forward_mode.is_target_verify()
+                    and not (use_cascade_attn or use_local_attn)
+                    and not layer.is_cross_attention
+                    and kwargs.keys() <= {"k_descale", "v_descale"}
+                ):
+                    kwargs["scheduler_metadata"] = self._verify_scheduler_metadata(
+                        metadata, layer, q.dtype, key_cache, value_cache, page_table,
+                        cache_seqlens, cu_seqlens_q, max_seqlen_q, causal, window_size,
+                    )
                 result = flash_attn_with_kvcache(
                     q=q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim),
                     k_cache=key_cache,

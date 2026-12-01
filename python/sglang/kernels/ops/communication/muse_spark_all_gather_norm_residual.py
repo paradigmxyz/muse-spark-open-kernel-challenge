@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from typing import TYPE_CHECKING, Optional, Tuple
 
 import torch
@@ -13,6 +14,7 @@ from sglang.kernels.jit.utils import (
     make_cpp_args,
 )
 from sglang.kernels.ops.layernorm.muse_spark_norm_residual_jit import (
+    _launch_config,
     norm_residual_launch_config,
 )
 
@@ -23,12 +25,27 @@ if TYPE_CHECKING:
         CustomAllReduceV2,
     )
 
+logger = logging.getLogger(__name__)
+
 _VEC = 8
+_fusion_logged = False
 
 
 @cache_once
-def _supports_clusters() -> bool:
-    return torch.cuda.get_device_capability()[0] >= 10
+def _device_major() -> int:
+    return torch.cuda.get_device_capability()[0]
+
+
+def _fused_launch_config(hidden_size: int, num_tokens: int) -> tuple[int, int, bool]:
+    if _device_major() >= 10:
+        return norm_residual_launch_config(
+            hidden_size=hidden_size, num_tokens=num_tokens
+        )
+    # The row kernel repeats that kernel's arithmetic, so the same threads per block
+    # keep every sum in the same order and fusing the gather leaves the result
+    # unchanged.
+    threads, prefetch = _launch_config(hidden_size, num_tokens)
+    return 1, threads, prefetch
 
 
 @cache_once
@@ -78,13 +95,13 @@ def all_gather_norm_residual_supported(
         or num_tokens * hidden_size * 2 > comm.max_push_size
     ):
         return False
-    if not _supports_clusters():
+    if _device_major() < 9:
         return False
     try:
-        cluster_size, _, _ = norm_residual_launch_config(
-            hidden_size=hidden_size, num_tokens=num_tokens
-        )
+        cluster_size, _, _ = _fused_launch_config(hidden_size, num_tokens)
     except RuntimeError:
+        return False
+    if _device_major() < 10 and num_tokens > comm.config.num_push_blocks:
         return False
     return comm.config.num_push_blocks >= 2 and (
         cluster_size == 1 or num_tokens * cluster_size <= comm.config.num_push_blocks
@@ -106,7 +123,7 @@ def all_gather_norm_residual(
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Return BF16 normalized output and FP32 residual for the gathered branch."""
     num_tokens, hidden_size = stream.shape
-    config = norm_residual_launch_config(hidden_size=hidden_size, num_tokens=num_tokens)
+    config = _fused_launch_config(hidden_size, num_tokens)
     output = torch.empty(
         num_tokens, hidden_size, dtype=torch.bfloat16, device=stream.device
     )
@@ -133,4 +150,19 @@ def all_gather_norm_residual(
         post_eps,
         pre_eps,
     )
+    global _fusion_logged
+    if not _fusion_logged:
+        _fusion_logged = True
+        major, minor = torch.cuda.get_device_capability()
+        logger.info(
+            "Using fused all-gather + norm-residual FFN boundary on sm_%d%d: "
+            "rank=%d, tokens=%d, hidden_size=%d, cluster_size=%d, threads=%d",
+            major,
+            minor,
+            comm.rank,
+            num_tokens,
+            hidden_size,
+            config[0],
+            config[1],
+        )
     return output, new_stream

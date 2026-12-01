@@ -73,15 +73,24 @@ def fused_post_expert_norm_weighted_sum(
     apply_norm: bool = True,
     slot_expert_ids: Optional[torch.Tensor] = None,
     round_product: bool = False,
+    out: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """Normalize and combine experts without reading inactive slots.
 
     round_product preserves input-dtype multiplication before FP32 accumulation
-    when combining an already normalized low-precision tensor.
+    when combining an already normalized low-precision tensor. ``out``, a
+    contiguous [tokens, hidden] tensor of the input's dtype, receives the
+    fused kernel's result; the returned tensor is the result either way.
     """
     x = expert_output.contiguous()
     tokens, topk, hidden = x.shape
-    out = torch.empty((tokens, hidden), dtype=x.dtype, device=x.device)
+    if (
+        out is None
+        or out.shape != (tokens, hidden)
+        or out.dtype != x.dtype
+        or not out.is_contiguous()
+    ):
+        out = torch.empty((tokens, hidden), dtype=x.dtype, device=x.device)
     if tokens == 0:
         return out
     if tokens < _MIN_TOKENS_FOR_FUSED and slot_expert_ids is None and not round_product:

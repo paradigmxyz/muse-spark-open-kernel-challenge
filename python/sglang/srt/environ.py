@@ -2026,9 +2026,25 @@ class Envs:
     SGLANG_ENABLE_MUSE_SPARK_FINALIZE_AR = EnvBool(True)
     # Fuse the unpooler all-gather into the FFN-boundary norm-residual kernel.
     SGLANG_ENABLE_MUSE_SPARK_AG_NORM_FUSION = EnvBool(True)
+    # Sequence-parallel prefill on the Marlin runner: the gather before the QKV
+    # projection and the reduce-scatter after the output projection on the copy
+    # engines, overlapped with their GEMMs where that is bitwise equal
+    # (layers/communication/sp_overlap_gather.py); 0 keeps NCCL.
+    SGLANG_ENABLE_MUSE_SPARK_SP_OVERLAP_GATHER = EnvBool(True)
+    SGLANG_MUSE_SPARK_SM90_ROUTE_PREP = EnvInt(13)
     SGLANG_USE_CUSTOM_ROUTER_SUM = EnvBoolWithAlias(
         False, deprecated_name="SGLANG_USE_TRITON_ROUTER_SUM"
     )
+    SGLANG_ENABLE_MUSE_SPARK_SLIDING_ATTN = EnvBool(True)
+    SGLANG_MUSE_EXPERT_PLACEMENT = EnvStr("")
+    SGLANG_MUSE_EXPERT_REBALANCE = EnvBool(True)
+    SGLANG_MUSE_EXPERT_REBALANCE_TOKENS = EnvStr("65536,262144,1048576")
+    SGLANG_MUSE_EXPERT_REBALANCE_GUARDS = EnvStr("ratio>=1.25,ratio>=1.12,gain>=0.01")
+    SGLANG_MUSE_EXPERT_REBALANCE_SAMPLE_TOKENS = EnvInt(16384)
+    SGLANG_MUSE_EXPERT_REBALANCE_STAGING_MIB = EnvInt(128)
+    SGLANG_MUSE_EXPERT_REBALANCE_REPLICAS = EnvBool(True)
+    SGLANG_MUSE_EXPERT_DECODE_REPLICAS = EnvBool(True)
+    SGLANG_MUSE_EXPERT_REBALANCE_NCCL_CTAS = EnvInt(4)
 
     # ===================================================================
     # MiniMax M3

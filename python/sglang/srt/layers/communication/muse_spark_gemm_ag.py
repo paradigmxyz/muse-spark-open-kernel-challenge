@@ -10,6 +10,7 @@ full rows together. Any TP world size; needs the plane's multicast mapping.
 
 from __future__ import annotations
 
+import logging
 from typing import TYPE_CHECKING, Optional
 
 import torch
@@ -23,6 +24,9 @@ if TYPE_CHECKING:
     from sglang.srt.distributed.device_communicators.custom_all_reduce_v2 import (
         CustomAllReduceV2,
     )
+
+logger = logging.getLogger(__name__)
+_active_logged = False
 
 
 def reserve_projection_workspace(comm: Optional[CustomAllReduceV2], n: int) -> None:
@@ -51,6 +55,19 @@ def gemm_local(
     """This rank's ``[M, N / world]`` column slice of ``x @ weight.T``."""
     from sglang.srt.layers.quantization.unquant import bf16_gemm_dispatch
 
+    global _active_logged
+    if not _active_logged:
+        _active_logged = True
+        logger.info(
+            "Shared projection path active on SM%d%d: TP%d rank %d, %d KB push "
+            "slot, first batch %d tokens x %d columns",
+            *torch.cuda.get_device_capability(x.device),
+            comm.world_size,
+            comm.rank,
+            comm.max_push_size // 1024,
+            x.shape[0],
+            weight.shape[0],
+        )
     n_local = weight.shape[0] // comm.world_size
     w_slice = weight[comm.rank * n_local : (comm.rank + 1) * n_local]
     return bf16_gemm_dispatch(x.contiguous(), w_slice, None)

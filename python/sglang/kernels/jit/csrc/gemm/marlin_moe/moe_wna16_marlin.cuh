@@ -314,6 +314,7 @@ bool is_valid_config(
         pipe_stages,                                                                                                   \
         GROUP_BLOCKS,                                                                                                  \
         IS_ZP_FLOAT,                                                                                                   \
+        kUsePDL,                                                                                                       \
         kIsEP,                                                                                                         \
         kHasBias,                                                                                                      \
         kExpertIdsAreSorted,                                                                                           \
@@ -445,6 +446,7 @@ bool is_valid_config(
 
 template <
     typename scalar_t,
+    bool kUsePDL,
     bool kIsEP,
     bool kHasBias,
     bool kExpertIdsAreSorted,
@@ -487,6 +489,7 @@ MarlinFuncPtr get_marlin_kernel(
 
 template <
     typename scalar_t,
+    bool kUsePDL,
     bool kIsEP,
     bool kHasBias,
     bool kExpertIdsAreSorted,
@@ -565,7 +568,7 @@ exec_config_t determine_exec_config(
     }
 
     auto kernel =
-        get_marlin_kernel<scalar_t, kIsEP, kHasBias, kExpertIdsAreSorted, kZeroInactiveOutput, kHasInactivePrefixCount>(
+        get_marlin_kernel<scalar_t, kUsePDL, kIsEP, kHasBias, kExpertIdsAreSorted, kZeroInactiveOutput, kHasInactivePrefixCount>(
             q_type,
             thread_m_blocks,
             th_config.thread_n / 16,
@@ -605,6 +608,7 @@ exec_config_t determine_exec_config(
 
 template <
     typename scalar_t,
+    bool kUsePDL,
     bool kIsEP,
     bool kHasBias,
     bool kExpertIdsAreSorted,
@@ -751,6 +755,7 @@ void marlin_mm(
     // Auto config
     exec_cfg = determine_exec_config<
         scalar_t,
+        kUsePDL,
         kIsEP,
         kHasBias,
         kExpertIdsAreSorted,
@@ -828,7 +833,7 @@ void marlin_mm(
       max_shared_mem);
 
   auto kernel =
-      get_marlin_kernel<scalar_t, kIsEP, kHasBias, kExpertIdsAreSorted, kZeroInactiveOutput, kHasInactivePrefixCount>(
+      get_marlin_kernel<scalar_t, kUsePDL, kIsEP, kHasBias, kExpertIdsAreSorted, kZeroInactiveOutput, kHasInactivePrefixCount>(
           q_type,
           thread_m_blocks,
           thread_n_blocks,
@@ -867,7 +872,7 @@ void marlin_mm(
 
   host::RuntimeDeviceCheck(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, max_shared_mem));
   // clang-format off
-  kernel<<<blocks, num_threads, max_shared_mem, stream>>>(
+  host::LaunchKernel(blocks, num_threads, stream, max_shared_mem).enable_pdl(kUsePDL)(kernel,
       A_ptr, B_ptr, C_ptr, C_tmp_ptr, bias_ptr, s_ptr, s2_ptr, zp_ptr, g_idx_ptr,
       sorted_token_ids_ptr, expert_ids_ptr, num_tokens_past_padded_ptr,
       topk_weights_ptr, top_k, mul_topk_weights, is_ep, num_groups, prob_m,
@@ -881,6 +886,7 @@ void marlin_mm(
 
 template <
     typename scalar_t,
+    bool kUsePDL,
     bool kIsEP,
     bool kHasBias,
     bool kExpertIdsAreSorted,
@@ -1128,7 +1134,7 @@ void moe_wna16_marlin_gemm(
   if (size_m == 0) return;
 
   device::marlin_moe::
-      marlin_mm<scalar_t, kIsEP, kHasBias, kExpertIdsAreSorted, kZeroInactiveOutput, kHasInactivePrefixCount>(
+      marlin_mm<scalar_t, kUsePDL, kIsEP, kHasBias, kExpertIdsAreSorted, kZeroInactiveOutput, kHasInactivePrefixCount>(
           a.data_ptr(),
           b_q_weight.data_ptr(),
           c.data_ptr(),

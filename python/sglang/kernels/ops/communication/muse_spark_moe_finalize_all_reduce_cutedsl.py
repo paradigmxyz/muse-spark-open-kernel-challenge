@@ -477,6 +477,11 @@ if HAS_CUTEDSL:
         ``eps`` so the kernel reproduces the same math as the Python
         ``MuseSpark1xRMSNorm`` modules.
 
+        With ``identity_rows`` the expert rows are not permuted: slot ``k`` of
+        token ``t`` reads row ``t * topk + k``, and the index map only marks
+        the live slots (``>= 0``). This is the layout of a runner that writes
+        one row per route, such as Marlin.
+
         Uses tiled copies vectorized up to 128 bits for global memory access
         and FP32 register-level computation.
         """
@@ -496,10 +501,12 @@ if HAS_CUTEDSL:
             ar_world_size: int = 0,
             ar_controller_count: int = 0,
             ar_multicast: bool = False,
+            identity_rows: bool = False,
         ):
             self.cfg = MOEFinalizeRMSNormConfig(
                 dtype, hidden_dim, hidden_dim_padded, threads_per_row, cluster_size
             )
+            self.identity_rows = bool(identity_rows)
             self.ar_controller_count = ar_controller_count
             self.cluster_size = cluster_size
             self.topk = topk
@@ -721,6 +728,9 @@ if HAS_CUTEDSL:
                             expert_weight = cute.arch.shuffle_sync(lane_weight, source)
                             if remaining != 0:
                                 row = permuted_idx
+                                if cutlass.const_expr(self.identity_rows):
+                                    # Lane k loaded slot k; its row is its own index.
+                                    row = token_idx * topk + source
                                 route = expert_weight
                             remaining = remaining & (remaining - cutlass.Uint32(1))
                         else:
@@ -729,6 +739,8 @@ if HAS_CUTEDSL:
                                 candidate = mIdx[token_idx * topk + next_expert]
                                 if candidate >= 0:
                                     row = candidate
+                                    if cutlass.const_expr(self.identity_rows):
+                                        row = token_idx * topk + next_expert
                                     route = Float32(
                                         mExpW[token_idx * topk + next_expert]
                                     )
@@ -913,6 +925,7 @@ if HAS_CUTEDSL:
         ar_world_size: int = 0,
         ar_controller_count: int = 0,
         ar_multicast: bool = False,
+        identity_rows: bool = False,
     ):
         if num_tokens <= 0:
             raise ValueError("Finalize requires a positive token count")
@@ -934,6 +947,7 @@ if HAS_CUTEDSL:
             ar_controller_count,
             num_tokens,
             ar_multicast,
+            identity_rows,
         )
         if key not in _compile_cache:
             if ar_controller_count < 0 or (ar_controller_count and not ar_world_size):
@@ -954,6 +968,7 @@ if HAS_CUTEDSL:
                 ar_world_size=ar_world_size,
                 ar_controller_count=ar_controller_count,
                 ar_multicast=ar_multicast,
+                identity_rows=identity_rows,
             )
             compiled = cute.compile(
                 kernel_obj,

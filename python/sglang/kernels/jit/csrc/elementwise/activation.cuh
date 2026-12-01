@@ -124,6 +124,64 @@ __global__ void act_and_mul_kernel(const __grid_constant__ ActivationParams para
   PDLTriggerSecondary<kUsePDL>();
 }
 
+// The sorted, block-padded MoE layout of moe_align_block_size: the input has a row for every slot the
+// alignment may use, but only the rows before *num_tokens_post_padded can hold routes.
+// Every written element is computed by the same expression as in act_and_mul_kernel, so the output,
+// including the rows left unwritten, is bitwise the same.
+template <typename T, ActivationKind kAct, bool kUsePDL>
+__global__ void act_and_mul_sorted_kernel(const __grid_constant__ ActivationParams params) {
+  using namespace device;
+  constexpr auto kVecSize = kMaxVecBytes / sizeof(T);
+  constexpr uint32_t kUnroll = 2;
+  using vec_t = AlignedVector<T, kMaxVecBytes / sizeof(T)>;
+  const uint32_t num_vecs = params.hidden_dim / kVecSize;
+
+  PDLWaitPrimary<kUsePDL>();
+  const auto num_post = static_cast<uint32_t>(*params.num_tokens_post_padded);
+  const uint32_t num_rows = num_post < params.num_tokens ? num_post : params.num_tokens;
+  const auto is_live = [&](uint32_t row) {
+    const auto sorted_id = static_cast<uint32_t>(params.sorted_token_ids[row]);
+    const auto expert_id = params.expert_ids[row / params.expert_step];
+    return sorted_id < params.num_valid_tokens && expert_id != -1;
+  };
+  bool live = blockIdx.x < num_rows && is_live(blockIdx.x);
+  for (uint32_t row = blockIdx.x; row < num_rows; row += gridDim.x) {
+    const auto next = row + gridDim.x;
+    const bool next_live = next < num_rows && is_live(next);
+    const bool this_live = live;
+    live = next_live;
+    if (!this_live) continue;
+    const auto input_base = static_cast<int64_t>(row) * (num_vecs * 2);
+    const auto output_base = static_cast<int64_t>(row) * num_vecs;
+    for (uint32_t first = threadIdx.x; first < num_vecs; first += kUnroll * blockDim.x) {
+      vec_t gate[kUnroll], up[kUnroll];
+#pragma unroll
+      for (uint32_t u = 0; u < kUnroll; ++u) {
+        const auto offset = first + u * blockDim.x;
+        if (offset < num_vecs) {
+          gate[u] = device::load_as<vec_t>(params.input, input_base + offset);
+          up[u] = device::load_as<vec_t>(params.input, input_base + offset + num_vecs);
+        }
+      }
+#pragma unroll
+      for (uint32_t u = 0; u < kUnroll; ++u) {
+        const auto offset = first + u * blockDim.x;
+        if (offset < num_vecs) {
+          vec_t out;
+#pragma unroll
+          for (int i = 0; i < kVecSize; ++i) {
+            float gate_f32 = device::cast<fp32_t>(gate[u][i]);
+            float up_f32 = device::cast<fp32_t>(up[u][i]);
+            out[i] = device::cast<T>(apply_activation_f32<kAct>(gate_f32) * up_f32);
+          }
+          device::store_as<vec_t>(params.out, out, output_base + offset);
+        }
+      }
+    }
+  }
+  PDLTriggerSecondary<kUsePDL>();
+}
+
 struct UnaryActivationParams {
   const void* __restrict__ input;
   void* __restrict__ out;
@@ -180,6 +238,21 @@ struct ActivationKernel {
       Panic("unsupported activation type: ", type);
     }
     return nullptr;
+  }
+
+  // One CTA per resident slot of the device, at most one per row: the rows that can hold routes are known
+  // only on the device, so the grid cannot follow them, and a fixed grid is also what a CUDA graph replays.
+  template <ActivationKind kAct>
+  static void launch_sorted(const ActivationParams& params, uint32_t num_tokens, DLDevice device) {
+    using namespace host;
+    const auto kernel = act_and_mul_sorted_kernel<T, kAct, kUsePDL>;
+    static const uint32_t blocks_per_sm = [kernel] {
+      const auto value = runtime::get_blocks_per_sm(kernel, kBlockSize);
+      return value > 0 ? value : 1u;
+    }();
+    const auto max_blocks = runtime::get_sm_count(device.device_id) * blocks_per_sm;
+    const auto num_blocks = num_tokens < max_blocks ? num_tokens : max_blocks;
+    LaunchKernel(num_blocks, kBlockSize, device).enable_pdl(kUsePDL)(kernel, params);
   }
 
   template <bool kRoundActivation = false, bool kReuseInput = false, bool kClamp = false>
@@ -246,9 +319,14 @@ struct ActivationKernel {
       // layout; the sorted layout always comes with block-level expert_ids.
       if constexpr (kRoundActivation || kReuseInput) {
         Panic("sorted filtering is not supported for this activation variant");
+      } else if (type == "silu") {
+        launch_sorted<ActivationKind::kSiLU>(params, num_tokens, device);
+      } else if (type == "gelu") {
+        launch_sorted<ActivationKind::kGELU>(params, num_tokens, device);
+      } else if (type == "gelu_tanh") {
+        launch_sorted<ActivationKind::kGELUTanh>(params, num_tokens, device);
       } else {
-        const auto kernel = select_kernel<true, false, false, true>(type);
-        LaunchKernel(num_blocks, kBlockSize, device).enable_pdl(kUsePDL)(kernel, params);
+        Panic("unsupported activation type: ", type);
       }
     } else if (expert_ids != nullptr) {
       RuntimeCheck(expert_step > 0, "expert_step must be positive");

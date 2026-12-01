@@ -23,9 +23,11 @@ def _jit_moe_wna16_marlin_module(
     expert_ids_are_sorted: bool = False,
     zero_inactive_output: bool = False,
     has_inactive_prefix_count: bool = False,
+    use_pdl: bool = False,
 ) -> Module:
     args = make_cpp_args(
         dtype,
+        use_pdl,
         is_ep,
         has_bias,
         expert_ids_are_sorted,
@@ -82,6 +84,7 @@ def moe_wna16_marlin_gemm(
     expert_ids_are_sorted: bool = False,
     zero_inactive_output: bool = False,
     has_inactive_prefix_count: bool = False,
+    use_pdl: bool = False,
 ) -> torch.Tensor:
     """Project routes, preserving inactive rows in a caller-provided output.
 
@@ -95,6 +98,10 @@ def moe_wna16_marlin_gemm(
     ``has_inactive_prefix_count`` additionally certifies that a supporting
     producer wrote an aligned int32 pair ``[padded_tokens, inactive_blocks]``
     for these tables and this block size. It is ignored outside sorted non-EP.
+    ``use_pdl`` launches the GEMM with programmatic dependent launch: it waits
+    for the previous kernel before its first read and lets the next kernel
+    launch once its main loop is done, so every kernel launched after it with
+    PDL has to wait (griddepcontrol.wait) before it reads the output.
     """
     device = a.device
 
@@ -171,6 +178,7 @@ def moe_wna16_marlin_gemm(
         expert_ids_are_sorted and not is_ep,
         zero_inactive_output,
         has_inactive_prefix_count and expert_ids_are_sorted and not is_ep,
+        use_pdl,
     )
     module.moe_wna16_marlin_gemm(
         a,

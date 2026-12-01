@@ -8,7 +8,9 @@ The CUDA side is split into independent pieces:
   guarding them. The buffers exist only because this class hands the
   all-reduce tensors that are not symmetric memory, so it stages them
   through; the K3 fused collectives bring their own symmetric input and
-  borrow the semaphores alone.
+  borrow the semaphores alone. Optional in-place buffers follow the staging
+  buffer (``reserve_inplace_buffers`` / ``inplace_buffer``): a caller that
+  writes its partial there skips both staging copies.
 - ``Communicator``: the two planes above (either may be absent), the handle
   every kernel takes, plus the pull launch widths.
 - the all-reduce kernel: a pure function of ``(Communicator, input, algo,
@@ -180,6 +182,8 @@ class CustomAllReduceV2:
         )
         self.max_push_size = _ceil_align(max(max_push_size, _ALIGN_BYTES), _ALIGN_BYTES)
         self.max_size = max(self.max_pull_size, self.max_push_size)
+        self._inplace_count = 0
+        self._inplace_bytes = 0
         num_pull_blocks = base_config.num_pull_blocks
         num_push_blocks = base_config.num_push_blocks
         if max_pull_blocks:
@@ -262,22 +266,49 @@ class CustomAllReduceV2:
         # Deliberately preserve self.config: capacity is not an AR crossover.
         self._init_workspace()
 
+    def reserve_inplace_buffers(self, nbytes: int, count: int = 2) -> bool:
+        """Reserve ``count`` buffers of ``nbytes`` for :meth:`inplace_buffer`.
+
+        Same contract as ``reserve_push_capacity``: all ranks call in the same order during model
+        construction, before consumers retain workspace views or capture any kernels.
+        """
+        if self.disabled or self.config.num_mc_blocks is None:
+            return False
+        nbytes = _ceil_align(max(nbytes, _ALIGN_BYTES), _ALIGN_BYTES)
+        if count <= self._inplace_count and nbytes <= self._inplace_bytes:
+            return True
+        if (
+            self._capture_started
+            or self._graph_mode_allowed
+            or self._graph_counter
+            or self._graph_inputs
+            or torch.cuda.is_current_stream_capturing()
+        ):
+            raise RuntimeError("Reserve in-place buffers before CUDA graph capture")
+        torch.cuda.synchronize(self.device)
+        dist.barrier(group=self.group)
+        self._inplace_count = max(count, self._inplace_count)
+        self._inplace_bytes = max(nbytes, self._inplace_bytes)
+        self._init_workspace()
+        return True
+
     def _init_workspace(self) -> None:
         """Slice one symmetric-memory allocation into every shared buffer.
 
-        Layout per rank: ``[2 * world_size push slots | pull buffer | pull
-        semaphores]``. One allocation rather than three keeps it to a single
-        rendezvous and a single multicast base to offset from. The push
-        counter is rank-local, so it lives in a plain CUDA tensor.
+        Layout per rank: ``[2 * world_size push slots | pull buffer | in-place
+        buffers | pull semaphores]``. One allocation rather than three keeps it
+        to a single rendezvous and a single multicast base to offset from. The
+        push counter is rank-local, so it lives in a plain CUDA tensor.
         """
         cfg = self.config
         push_num_slots = 2 * self.world_size  # 2 phases x world_size peers
         push_bytes = push_num_slots * self.max_push_size
         pull_bytes = self.max_pull_size  # 0 when the pull half is disabled
+        inplace_bytes = self._inplace_count * self._inplace_bytes
         sem_bytes = _SEMAPHORE_BYTES * cfg.num_pull_blocks if self.pull_enabled else 0
-        total_bytes = push_bytes + pull_bytes + sem_bytes
+        total_bytes = push_bytes + pull_bytes + inplace_bytes + sem_bytes
         pull_offset = push_bytes
-        sem_offset = push_bytes + pull_bytes
+        sem_offset = push_bytes + pull_bytes + inplace_bytes
 
         self._symm_tensor, symm_mem = _allocate_symmetric_memory(
             total_bytes, device=self.device, group=self.group
@@ -320,11 +351,18 @@ class CustomAllReduceV2:
             mc_workspace=mc_at(0),
         )
         pull_plane = None
+        inplace_offset = pull_offset + pull_bytes
+        self._inplace_storage = slabs[self.rank][
+            inplace_offset : inplace_offset + inplace_bytes
+        ]
+        self._inplace_begin = self._inplace_storage.data_ptr() if inplace_bytes else 0
+        self._inplace_end = self._inplace_begin + inplace_bytes
+        self._inplace_next = 0
         if self.pull_enabled:
             pull_plane = PullPlane(
                 self.rank,
                 self.world_size,
-                workspaces=slice_all([pull_bytes], pull_offset),
+                workspaces=slice_all([pull_bytes + inplace_bytes], pull_offset),
                 semaphores=slice_all(
                     [cfg.num_pull_blocks, _SEMAPHORE_BYTES], sem_offset
                 ),
@@ -408,6 +446,8 @@ class CustomAllReduceV2:
             return False
         if not is_weak_contiguous(inp):
             return False
+        if self._is_inplace_buffer(inp):
+            return True
         if self.override_algo is not None:
             return inp_size <= self.max_size
         if not self._graph_mode_allowed:
@@ -453,8 +493,33 @@ class CustomAllReduceV2:
         config = self._pick_config(nbytes, self._can_use_graph())
         return config is not None and config.algo == AllReduceAlgo.TWO_SHOT_PUSH
 
+    def inplace_buffer(
+        self, shape: Tuple[int, ...], dtype: torch.dtype
+    ) -> Optional[torch.Tensor]:
+        """A tensor that ``custom_all_reduce`` sums where it lies."""
+        if self.disabled or not self._inplace_count or self.override_algo is not None:
+            return None
+        nbytes = dtype.itemsize
+        for dim in shape:
+            nbytes *= dim
+        if not 0 < nbytes <= self._inplace_bytes or nbytes % 16:
+            return None
+        config = self._pick_config(nbytes, self._can_use_graph())
+        if config is None or not config.use_multicast:
+            return None
+        start = self._inplace_next * self._inplace_bytes
+        self._inplace_next = (self._inplace_next + 1) % self._inplace_count
+        return self._inplace_storage[start : start + nbytes].view(dtype).view(shape)
+
+    def _is_inplace_buffer(self, inp: torch.Tensor) -> bool:
+        return self._inplace_begin <= inp.data_ptr() < self._inplace_end
+
     def custom_all_reduce(self, input: torch.Tensor) -> torch.Tensor:
         nbytes = input.numel() * input.element_size()
+        if self._is_inplace_buffer(input):
+            module = get_all_reduce_module(input.dtype, self.world_size)
+            out = module.all_reduce(self.obj, input, "2shot_pull", None, True)
+            return out if isinstance(out, torch.Tensor) else torch.from_dlpack(out)
         if (
             self.override_algo is None
             and not self._graph_mode_allowed

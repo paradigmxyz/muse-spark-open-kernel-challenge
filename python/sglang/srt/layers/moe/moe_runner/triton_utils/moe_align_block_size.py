@@ -29,6 +29,15 @@ if _is_cuda:
 _CUDA_SMALL_BATCH_MAX_BUCKETS = 64
 
 
+def can_use_small_moe_align(numel: int, num_experts: int) -> bool:
+    """Whether the single-launch tiny-batch align covers this shape."""
+    return (
+        _is_cuda
+        and numel <= SMALL_NUMEL_LIMIT
+        and num_experts + 1 > _CUDA_SMALL_BATCH_MAX_BUCKETS
+    )
+
+
 def moe_align_block_size(
     topk_ids: torch.Tensor,
     block_size: int,
@@ -144,9 +153,7 @@ def moe_align_block_size(
     # O(numel ** 2) pairwise, so leave that side to it. ignore_invalid_expert is
     # a different contract from the "+1 offset" convention this kernel implements.
     if (
-        _is_cuda
-        and topk_ids.numel() <= SMALL_NUMEL_LIMIT
-        and num_experts + 1 > _CUDA_SMALL_BATCH_MAX_BUCKETS
+        can_use_small_moe_align(topk_ids.numel(), num_experts)
         and not ignore_invalid_expert
         and not pad_expert_ids
     ):
