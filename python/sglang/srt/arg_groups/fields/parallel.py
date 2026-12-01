@@ -259,6 +259,23 @@ class Parallel(msgspec.Struct):
         "and NVLink/NVSwitch. "
         "No FlashInfer A2A backend is required when enabled.",
     ] = False
+    enable_muse_spark_prefill_sp: A[
+        bool,
+        "Sequence-parallel prefill for Muse Spark under TP/EP on extend batches of >= "
+        "SGLANG_MUSE_SPARK_PREFILL_SP_MIN_TOKENS tokens: norms, router and pooler run on 1/tp of "
+        "the tokens. Mutually exclusive with --enable-layernorm-sp.",
+    ] = False
+    enable_muse_spark_prefill_overlap: A[
+        bool,
+        "With --enable-muse-spark-prefill-sp, split large extend batches "
+        "(SGLANG_MUSE_SPARK_PREFILL_OVERLAP_*) into parts whose communication runs on copy "
+        "engines under other parts' GEMMs (32 KiB per --chunked-prefill-size token per GPU).",
+    ] = False
+    enable_muse_spark_prefill_overlap_interleave: A[
+        bool,
+        "With --enable-muse-spark-prefill-overlap and the experts in two halves, interleave the "
+        "halves' communication so more of it runs under the grouped GEMM. Same results.",
+    ] = False
     disable_attn_tp_gather: A[
         bool,
         "Disable scheduler-side attn_tp_gather (the upstream SP path "

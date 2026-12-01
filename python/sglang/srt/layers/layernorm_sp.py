@@ -193,6 +193,7 @@ def sp_fused_matmul_eligible(linear) -> bool:
     """
     if (
         not (_HAS_TORCH_SYMM_MEM_FUSED or getattr(linear, "_sp_use_cutlass", False))
+        or getattr(linear, "_sp_use_nccl", False)  # Muse Spark prefill SP: NCCL
         or linear.bias is not None
     ):
         return False

@@ -291,6 +291,11 @@ class SchedulerBatchResultProcessor:
 
             # Move next_token_ids and logprobs to cpu
             next_token_ids = next_token_ids.tolist()
+            if result.accept_lens is not None and batch.decoding_reqs:
+                runs, ids = result.accept_lens.tolist(), next_token_ids  # mixed riders
+                h = len(batch.reqs) - len(runs)
+                w = (len(ids) - h) // len(runs)
+                next_token_ids = ids[:h] + [ids[h + i * w :][:a] for i, a in enumerate(runs)]
             self.move_logprobs_to_cpu(batch=batch, logits_output=logits_output)
             self.materialize_sampling_mask_output(batch.reqs, logits_output)
 
@@ -360,6 +365,12 @@ class SchedulerBatchResultProcessor:
                         self.beam_coordinator.commit_prefill(
                             req, up_to_tick=batch.forward_iter
                         )
+                    elif isinstance(next_token_id, list):  # mixed rider's run
+                        req.output_ids.extend(next_token_id)
+                        self._maybe_update_reasoning_tokens(req, next_token_id)
+                        req.update_finish_state(len(next_token_id))
+                        # Commit the whole run (the tail commit below adds 1 if unfinished).
+                        req.kv.kv_committed_len += len(next_token_id) - (not req.finished())
                     else:
                         # req output_ids are set here
                         req.output_ids.append(next_token_id)

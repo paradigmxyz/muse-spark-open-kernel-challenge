@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <optional>
+#include <type_traits>
 
 namespace sglang {
 
@@ -24,7 +25,10 @@ namespace muse_all_gather {
 
 using device::distributed::Counter;
 
-constexpr uint32_t kBlock = 128;
+// The poll loop keeps one 16-B load in flight per thread, so large gathers are latency-bound
+// at 128 threads per (counter-bound) block; they take 1024. Small ones stay at 128.
+constexpr uint32_t kNarrowBlock = 128, kWideBlock = 1024;
+constexpr uint32_t kWideMinVecs = 16384;
 constexpr uint32_t kVec = 16 / sizeof(bf16_t);  // 8 bf16 (16B) per thread
 
 template <uint32_t kWorld>
@@ -43,7 +47,7 @@ struct Params {
 };
 
 // Slot layout inside a phase half: dense [world][M][N / world] bf16.
-template <uint32_t N, uint32_t kWorld, bool kHasB, bool kHasC, bool kUsePDL>
+template <uint32_t N, uint32_t kWorld, bool kHasB, bool kHasC, bool kUsePDL, uint32_t kBlock>
 __global__ __launch_bounds__(kBlock) void all_gather_kernel(const __grid_constant__ Params<kWorld> params) {
   using namespace device;
   using vec_t = AlignedVector<bf16x2_t, kVec / 2>;
@@ -124,8 +128,8 @@ struct MuseSparkAllGather {
   using TensorView = tvm::ffi::TensorView;
   static constexpr uint32_t kNLocal = N / kWorld;
 
-  template <bool kHasB, bool kHasC>
-  static constexpr auto kernel = muse_all_gather::all_gather_kernel<N, kWorld, kHasB, kHasC, kUsePDL>;
+  template <bool kHasB, bool kHasC, uint32_t kBlock>
+  static constexpr auto kernel = muse_all_gather::all_gather_kernel<N, kWorld, kHasB, kHasC, kUsePDL, kBlock>;
 
   static void
   run(CommunicatorRef ref, TensorView local, std::optional<TensorView> b, std::optional<TensorView> c, TensorView out) {
@@ -161,10 +165,17 @@ struct MuseSparkAllGather {
     };
     const auto num_vecs = num_tokens * N / muse_all_gather::kVec;
     CHECK_HOST(push.num_blocks >= 2) << "gather needs a work block and a counter-update block";
-    const auto num_work_blocks = std::min(host::div_ceil(num_vecs, muse_all_gather::kBlock), push.num_blocks - 1);
-    const auto fn =
-        b.has_value() ? (c.has_value() ? kernel<1, 1> : kernel<1, 0>) : (c.has_value() ? kernel<0, 1> : kernel<0, 0>);
-    host::LaunchKernel(num_work_blocks + 1, muse_all_gather::kBlock, device.unwrap()).enable_pdl(kUsePDL)(fn, params);
+    const bool wide = num_vecs > muse_all_gather::kWideMinVecs;
+    const uint32_t block = wide ? muse_all_gather::kWideBlock : muse_all_gather::kNarrowBlock;
+    const auto num_work_blocks = std::min(host::div_ceil(num_vecs, block), push.num_blocks - 1);
+    const auto pick = [&](auto kb) {
+      constexpr uint32_t B = decltype(kb)::value;
+      return b.has_value() ? (c.has_value() ? kernel<1, 1, B> : kernel<1, 0, B>)
+                           : (c.has_value() ? kernel<0, 1, B> : kernel<0, 0, B>);
+    };
+    const auto fn = wide ? pick(std::integral_constant<uint32_t, muse_all_gather::kWideBlock>{})
+                         : pick(std::integral_constant<uint32_t, muse_all_gather::kNarrowBlock>{});
+    host::LaunchKernel(num_work_blocks + 1, block, device.unwrap()).enable_pdl(kUsePDL)(fn, params);
   }
 };
 

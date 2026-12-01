@@ -2524,6 +2524,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
     # CPU twin of mix_running_indices; lets the overlap tail resolve gather
     # pinned mirrors without a device sync.
     mix_running_indices_cpu: Optional[torch.Tensor] = None
+    mix_rider_len: int = 1  # > 1: DFLASH mixed riders' tokens per decode row
     input_embeds: torch.Tensor = None  # shape: [b, hidden_size], float32
 
     # Token replacement embeddings and absolute positions (optional).
@@ -4133,6 +4134,29 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             f"ScheduleBatch(forward_mode={self.forward_mode.name if self.forward_mode else 'None'}, "
             f"#req={(len(self.reqs))})"
         )
+
+
+@lru_cache(maxsize=None)
+def schedule_batch_field_names(cls: type) -> Tuple[str, ...]:
+    """The dataclass field names of a ScheduleBatch class, computed once."""
+    return tuple(f.name for f in dataclasses.fields(cls))
+
+
+@lru_cache(maxsize=None)
+def _schedule_batch_field_getter(cls: type):
+    from operator import itemgetter
+
+    return itemgetter(*schedule_batch_field_names(cls))
+
+
+def schedule_batch_field_values(batch: ScheduleBatch) -> tuple:
+    """``batch``'s field values in field order, as ``getattr`` reads them, in one C call."""
+    try:
+        return _schedule_batch_field_getter(type(batch))(batch.__dict__)
+    except KeyError:
+        # Fields missing from the instance dict: class default or None, as getattr.
+        names = schedule_batch_field_names(type(batch))
+        return tuple(getattr(batch, name, None) for name in names)
 
 
 class NextBatchPlan(msgspec.Struct):

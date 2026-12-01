@@ -444,10 +444,17 @@ __global__ void __launch_bounds__(kNumThreads)
   const bool channel_wise = kGate && params.gate_channel_wise;
   const bool has_pre_weight = params.has_pre_weight;
 
-  __shared__ ReductionStorage4<kClusterSize, kNumWarps> reduction;
+#if __CUDA_ARCH__ >= 1000
+  constexpr bool kExactPreNorm = false;
+#else
+  constexpr bool kExactPreNorm = true;  // SM90 opt-in: exact pre-norm moment, one more DSM round
+#endif
+  __shared__ ReductionStorage4<kClusterSize, kNumWarps> reduction, reduction2;
   if (threadIdx.x == 0) {
-    ptx::mbar_init(&reduction.barrier, 1);
-    ptx::mbar_arrive_expect_tx(&reduction.barrier, (kClusterSize - 1) * sizeof(float4));
+    for (auto* r : {&reduction, &reduction2}) {
+      ptx::mbar_init(&r->barrier, 1);
+      ptx::mbar_arrive_expect_tx(&r->barrier, (kClusterSize - 1) * sizeof(float4));
+    }
     ptx::publish_cluster_barriers();
   }
   ptx::cluster_arrive_relaxed();
@@ -554,7 +561,30 @@ __global__ void __launch_bounds__(kNumThreads)
   ptx::cluster_wait();
   dsmem_reduce(branch_sum, residual_sum, cross_sum, scaled_branch_sum, reduction, cluster_rank);
   const float post_rstd = math::rsqrt(branch_sum * kInvHidden + params.post_eps);
-  const float pre_sum = fmaf(post_rstd, fmaf(post_rstd, scaled_branch_sum, 2.0f * cross_sum), residual_sum);
+  float pre_sum = fmaf(post_rstd, fmaf(post_rstd, scaled_branch_sum, 2.0f * cross_sum), residual_sum);
+  if constexpr (kExactPreNorm) {  // the new stream exactly as the loop below computes it
+    float sums[4] = {};
+#pragma unroll
+    for (int pack = 0; pack < kPacks; ++pack) {
+#pragma unroll
+      for (int pair = 0; pair < kPairs; ++pair) {
+        auto normed = values[pack][pair];
+        normed.x *= post_rstd;
+        normed.y *= post_rstd;
+        if constexpr (!kPostNormIsInputScale && kPostWeight) {
+          normed.x *= post_w[pack][pair].x;
+          normed.y *= post_w[pack][pair].y;
+        }
+        normed = round_bf16(normed);
+        const float x = fmaf(beta_values[pack][pair].x, normed.x, residual_terms[pack][pair].x);
+        const float y = fmaf(beta_values[pack][pair].y, normed.y, residual_terms[pack][pair].y);
+        sums[0] = fmaf(y, y, fmaf(x, x, sums[0]));
+      }
+    }
+    local_reduce(sums[0], sums[1], sums[2], sums[3], reduction2);
+    dsmem_reduce(sums[0], sums[1], sums[2], sums[3], reduction2, cluster_rank);
+    pre_sum = sums[0];
+  }
   const float pre_rstd = math::rsqrt(fmaxf(pre_sum, 0.0f) * kInvHidden + params.pre_eps);
 
 #pragma unroll

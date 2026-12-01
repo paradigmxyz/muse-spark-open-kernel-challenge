@@ -131,6 +131,15 @@ class MuseSpark1xFp4Experts(nn.Module):
 
         capability = get_device_capability() if is_cuda() else None
         self.use_marlin = self.moe_runner_backend.is_marlin()
+        self.use_fused_w4a16 = _use_fused_w4a16_moe(
+            self.use_marlin,
+            capability,
+            num_local_experts,
+            hidden_size,
+            intermediate_size,
+            top_k,
+        )
+        self.fused_w4a16_weights = None
         self._sm_major = capability[0] if capability is not None else 0
         if not self.use_marlin and capability is not None and capability < (10, 0):
             raise ValueError(
@@ -184,6 +193,7 @@ class MuseSpark1xFp4Experts(nn.Module):
                 "Launch with --moe-runner-backend flashinfer_trtllm."
             )
         self.quant_method._moe_runner_backend = self.moe_runner_backend
+        self.quant_method._use_fused_w4a16 = self.use_fused_w4a16
         self.quant_method.create_weights(
             layer=self,
             num_experts=num_local_experts,
@@ -524,6 +534,7 @@ class MuseSpark1xFp4Experts(nn.Module):
         topk_ids: torch.Tensor,
         post_expert_norm: Optional[nn.Module],
         pre_expert_norm: Optional[nn.Module] = None,
+        out: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         if post_expert_norm is None:
             raise ValueError(
@@ -538,6 +549,10 @@ class MuseSpark1xFp4Experts(nn.Module):
             )
         if pre_expert_norm is not None:
             hidden_states = pre_expert_norm(hidden_states)
+        if self.use_fused_w4a16:
+            return _forward_fused_w4a16(
+                self, hidden_states, topk_scores, topk_ids, post_expert_norm, out
+            )
         expert_outputs, local_topk_ids = self._marlin_expert_outputs(
             hidden_states, topk_scores, topk_ids
         )
@@ -644,6 +659,7 @@ class MuseSpark1xFp4Experts(nn.Module):
         ] = None,
         *,
         ar_workspace: FinalizePushWorkspace | None = None,
+        out: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         if self.use_marlin:
             return self._forward_marlin(
@@ -652,6 +668,7 @@ class MuseSpark1xFp4Experts(nn.Module):
                 topk_ids,
                 post_expert_norm,
                 pre_expert_norm=pre_expert_norm,
+                out=out,
             )
 
         from flashinfer.fused_moe import trtllm_fp4_block_scale_routed_moe
@@ -726,6 +743,200 @@ class MuseSpark1xFp4Experts(nn.Module):
             out_dtype=hidden_states.dtype,
             ar_workspace=ar_workspace,
         )
+
+
+# Fused W4A16: routed rows per local expert from which the grouped GEMM path wins; measured per
+# device by calibrate_fused_w4a16_grouped_threshold(), fallback from H20 (~3072 tokens at EP8).
+_GROUPED_MIN_ROWS_FALLBACK = 96.0
+_GROUPED_MIN_ROWS: dict[int, float] = {}
+
+
+def _use_fused_w4a16_moe(
+    use_marlin: bool,
+    capability,
+    num_local_experts: int,
+    hidden_size: int,
+    intermediate_size: int,
+    top_k: int,
+) -> bool:
+    """Whether the Marlin backend runs these experts with the fused SM90 W4A16 kernel instead."""
+    from sglang.srt.runtime_context import get_exec
+    from sglang.srt.utils.common import print_warning_once
+
+    if not get_exec().moe.enable_muse_spark_fused_w4a16_moe:
+        return False
+    if not use_marlin:
+        print_warning_once("--enable-muse-spark-fused-w4a16-moe needs the Marlin MoE runner")
+        return False
+    from sglang.kernels.ops.moe import muse_spark_w4a16_moe as fused
+
+    supported = (
+        capability == (9, 0)
+        and hidden_size == fused.HIDDEN
+        and intermediate_size == fused.HIDDEN
+        and top_k == fused.TOP_K
+        and num_local_experts <= fused.MAX_LOCAL_EXPERTS
+    )
+    if not supported:
+        print_warning_once(
+            f"--enable-muse-spark-fused-w4a16-moe is ignored: it needs SM90, {fused.HIDDEN}-wide "
+            f"experts, top-{fused.TOP_K}, <= {fused.MAX_LOCAL_EXPERTS} local experts; got "
+            f"SM{capability}, {hidden_size}, "
+            f"{intermediate_size}, top-{top_k}, {num_local_experts}"
+        )
+    return supported
+
+
+def _forward_fused_w4a16(
+    experts: MuseSpark1xFp4Experts,
+    hidden_states: torch.Tensor,
+    topk_scores: torch.Tensor,
+    topk_ids: torch.Tensor,
+    post_expert_norm: nn.Module,
+    out: Optional[torch.Tensor],
+) -> torch.Tensor:
+    from sglang.kernels.ops.moe.muse_spark_w4a16_moe import muse_spark_w4a16_moe
+
+    if experts._post_expert_norm is not post_expert_norm:
+        experts.set_post_expert_norm(post_expert_norm)
+    if not experts._post_expert_norm_weight_first:
+        raise ValueError(
+            "--enable-muse-spark-fused-w4a16-moe needs a weight-first post-expert norm "
+            "(use_ffn_learnable_scales=True)."
+        )
+    hidden_states = hidden_states.contiguous()
+    topk_ids = topk_ids.to(torch.int32).contiguous()
+    topk_scores = topk_scores.to(torch.float32).contiguous()
+    rows_per_expert = (
+        hidden_states.shape[0] * topk_ids.shape[1] / max(experts.global_num_experts, 1)
+    )
+    min_rows = _GROUPED_MIN_ROWS.get(hidden_states.device.index, _GROUPED_MIN_ROWS_FALLBACK)
+    if rows_per_expert >= min_rows:
+        return dequant_grouped_w4a16_moe(
+            experts.fused_w4a16_weights,
+            hidden_states,
+            topk_scores,
+            topk_ids,
+            num_local=experts.num_local_experts,
+            norm_weight=experts._post_expert_norm_weight,
+            eps=experts._post_expert_norm_eps,
+            weight_first=experts._post_expert_norm_weight_first,
+        )
+    return muse_spark_w4a16_moe(
+        hidden_states,
+        topk_ids,
+        topk_scores,
+        experts.fused_w4a16_weights,
+        experts._post_expert_norm_weight,
+        experts._post_expert_norm_eps,
+        out=out,
+    )
+
+
+def dequant_grouped_w4a16_moe(
+    weights,
+    hidden_states: torch.Tensor,
+    topk_scores: torch.Tensor,
+    topk_ids: torch.Tensor,
+    *,
+    num_local: int,
+    norm_weight: Optional[torch.Tensor],
+    eps: float,
+    weight_first: bool,
+) -> torch.Tensor:
+    """Large batches: grouped GEMMs with the Marlin path's rounding points, then the finalize."""
+    from sglang.kernels.ops.moe.muse_spark_w4a16_moe import (
+        muse_spark_w4a16_grouped_experts,
+    )
+
+    rows, slot_rows, local_ids = muse_spark_w4a16_grouped_experts(
+        hidden_states, topk_ids, weights, num_local
+    )
+    return fused_post_expert_norm_weighted_sum(
+        rows,
+        topk_scores,
+        norm_weight=norm_weight,
+        eps=eps,
+        weight_first=weight_first,
+        slot_expert_ids=local_ids,
+        slot_rows=slot_rows,
+    )
+
+
+def calibrate_fused_w4a16_grouped_threshold(
+    weights, *, num_local: int, global_num_experts: int, top_k: int
+) -> float:
+    """Once per device, the routed rows per local expert from which the grouped GEMM path beats
+    the fused kernel, timed on uniform routes. Load time only; ~1 GB transient."""
+    import logging
+    import math
+    import time
+
+    from sglang.kernels.ops.moe.muse_spark_w4a16_moe import HIDDEN, muse_spark_w4a16_moe
+
+    dev = weights.w13.device
+    if dev.index in _GROUPED_MIN_ROWS:
+        return _GROUPED_MIN_ROWS[dev.index]
+    sizes = [256, 512, 1024, 2048, 4096]
+    m_max = sizes[-1]
+    gen = torch.Generator(device=dev).manual_seed(0)
+    hidden = torch.randn((m_max, HIDDEN), generator=gen, device=dev).to(torch.bfloat16)
+    # every token routes top_k distinct experts drawn from the global pool; local ones land here
+    ids = torch.rand((m_max, global_num_experts), generator=gen, device=dev)
+    ids = ids.argsort(dim=1)[:, :top_k].to(torch.int32).contiguous()
+    scores = torch.full((m_max, top_k), 1.0 / top_k, dtype=torch.float32, device=dev)
+    norm_w = torch.ones(HIDDEN, dtype=torch.bfloat16, device=dev)
+
+    def best_of(fn, reps=3):
+        fn()
+        torch.cuda.synchronize(dev)
+        out = float("inf")
+        for _ in range(reps):
+            t0 = time.perf_counter()
+            fn()
+            torch.cuda.synchronize(dev)
+            out = min(out, time.perf_counter() - t0)
+        return out
+
+    gains = []  # fused minus grouped time per batch size
+    with torch.cuda.device(dev):
+        for m in sizes:
+            x, i, w = hidden[:m], ids[:m], scores[:m]
+            t_fused = best_of(lambda: muse_spark_w4a16_moe(x, i, w, weights, norm_w, 1e-8))
+            t_grouped = best_of(
+                lambda: dequant_grouped_w4a16_moe(
+                    weights, x, w, i, num_local=num_local,
+                    norm_weight=norm_w, eps=1e-8, weight_first=True,
+                )
+            )
+            gains.append(t_fused - t_grouped)
+    del hidden, ids, scores, norm_w
+    torch.cuda.empty_cache()
+    # the smallest measured size from which grouped stays ahead, refined linearly to the crossover
+    first = len(sizes)
+    while first > 0 and gains[first - 1] > 0:
+        first -= 1
+    if first == len(sizes):
+        m_star = float("inf")
+    elif first == 0:
+        m_star = float(sizes[0])
+    else:
+        g0, g1 = gains[first - 1], gains[first]
+        m_star = sizes[first - 1] + (sizes[first] - sizes[first - 1]) * -g0 / (g1 - g0)
+    min_rows = m_star * top_k / global_num_experts
+    # coarse steps keep the choice stable across ranks and runs despite timing noise
+    if min_rows != float("inf"):
+        min_rows = max(min_rows, 1.0)
+        step = 2.0 ** max(0, int(math.log2(min_rows)) - 2)
+        min_rows = math.ceil(min_rows / step) * step
+    _GROUPED_MIN_ROWS[dev.index] = min_rows
+    logging.getLogger(__name__).info(
+        "Muse Spark fused W4A16 MoE: fused minus grouped time %s ms at %s tokens; "
+        "grouped path from %.0f routed rows per local expert (~%.0f tokens)",
+        [round(g * 1e3, 2) for g in gains], sizes, min_rows,
+        min_rows * global_num_experts / top_k,
+    )
+    return min_rows
 
 
 def finalize_with_post_expert_norm(

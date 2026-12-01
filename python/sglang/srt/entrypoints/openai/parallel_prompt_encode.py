@@ -41,6 +41,7 @@ import re
 import threading
 import time
 import weakref
+from array import array
 from collections import OrderedDict
 from itertools import chain
 
@@ -54,7 +55,8 @@ _MIN_CHUNK_CHARS = 2048
 _MAX_CHUNKS = 64
 
 # Per tokenizer; a text longer than the entry limit is encoded but not kept.
-_SEGMENT_CACHE_MAX_TOKENS = 1 << 20
+# 32 MiB of ids: a few dozen concurrent long conversations (LRU misses if fewer fit).
+_SEGMENT_CACHE_MAX_TOKENS = 1 << 23
 _SEGMENT_CACHE_MAX_ENTRY_TOKENS = _SEGMENT_CACHE_MAX_TOKENS // 8
 
 # Pre-tokenizers that act on each piece independently of its position in the
@@ -396,8 +398,9 @@ class _SegmentEncoder:
         encodings = self.backend.encode_batch(chunks, add_special_tokens=False)
         encoded, start = {}, 0
         for text, count in zip(texts, counts):
-            encoded[text] = tuple(
-                chain.from_iterable(e.ids for e in encodings[start : start + count])
+            encoded[text] = array(
+                "I",
+                chain.from_iterable(e.ids for e in encodings[start : start + count]),
             )
             start += count
 
@@ -425,6 +428,25 @@ def _segment_encoder_for(tokenizer):
     encoder = None if plan is None else _SegmentEncoder(plan)
     _segment_encoders[tokenizer] = encoder
     return encoder
+
+
+def encode_rendered_prompt(tokenizer, text, encode_kwargs=None):
+    """``parallel_prompt_encode`` via segments cut at added tokens, cached across turns."""
+    plan = None
+    if (
+        isinstance(text, str)
+        and len(text) >= envs.SGLANG_PARALLEL_PROMPT_ENCODE_MIN_CHARS.get()
+    ):
+        plan = _plan_for(tokenizer)
+    if plan is None or plan[2] is None:
+        return parallel_prompt_encode(tokenizer, text, encode_kwargs)
+    segments, pos = [], 0
+    for m in plan[2].finditer(text):
+        segments.append(text[pos : m.start()])
+        segments.append(m.group())
+        pos = m.end()
+    segments.append(text[pos:])
+    return encode_prompt_segments(tokenizer, segments, encode_kwargs)
 
 
 def encode_prompt_segments(tokenizer, segments, encode_kwargs=None):

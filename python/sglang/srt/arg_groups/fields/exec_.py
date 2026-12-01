@@ -212,6 +212,10 @@ class ExecKernel(msgspec.Struct):
             resolvable=True,
         ),
     ] = None
+    enable_muse_spark_verify_attn_kernel: A[
+        bool,
+        "Muse Spark full-attention target verify on FA3 FP8 caches: one JIT kernel per layer, o-norm and gate fused.",
+    ] = False
     decode_attention_backend: A[
         Optional[str],
         Arg(
@@ -224,6 +228,15 @@ class ExecKernel(msgspec.Struct):
         Optional[bool],
         "Enable Lean (Work-Centric) Attention decode kernel for long-context serving. When None (default), uses auto-gate that activates Lean for long contexts and falls back to standard kernel for short contexts. Set to True to force enable, False to force disable.",
     ] = None
+    enable_muse_spark_verify_attn_wave_splits: A[
+        bool,
+        "FA3 SM90 full-attention verify: pick the KV split count by whole SM waves. Changes "
+        "only the split-combine order.",
+    ] = False
+    enable_muse_spark_sm90_norm_clusters: A[
+        bool,
+        "Muse Spark SM90: multi-CTA (cluster) norm-residual kernel for <= 32 tokens.",
+    ] = False
     enable_nvidia_megakernel: A[
         bool,
         "Enable the NVIDIA megakernel from the sgl-nvidia-mega package. Supported decode and verify steps use its fused kernels; other steps use the standard forward. An unsupported startup configuration raises an error listing the reasons. Experimental feature.",
@@ -737,6 +750,11 @@ class ExecComm(msgspec.Struct):
         bool,
         "Enable using torch symm mem for all-reduce kernel and fall back to NCCL. Only supports CUDA device SM90 and above. SM90 supports world size 4, 6, 8. SM100 supports world size 6, 8.",
     ] = False
+    enable_muse_spark_sm90_ag_norm_fusion: A[
+        bool,
+        "Muse Spark SM90, multicast custom all-reduce: fuse the sliced unpooler's all-gather "
+        "into the FFN norm-residual kernel (<= 8 tokens). Same arithmetic.",
+    ] = False
     enable_scattered_sconv: A[
         bool,
         "Inkling: replace the attention/MLP output all-reduce with a hidden-dimension reduce-scatter, run the channelwise output short convolution on the [T, H/P] shard, then all-gather before the residual add. This shards the convolution cache across tensor-parallel ranks without changing communication volume.",
@@ -991,6 +1009,48 @@ class ExecMoe(msgspec.Struct):
     enforce_shared_experts_fusion: A[
         bool,
         "Enforce shared experts fusion even when it would normally be disabled (e.g. under DeepEP). On a Quark MXFP4 Qwen3.5/Qwen3.8 checkpoint that excludes its shared expert from quantization, this also quantizes that shared expert to MXFP4 while loading so it can be fused, which runs its weights and its input activations at MXFP4 where the standalone path ran in BF16 - validate accuracy before using it. Mutually exclusive with --disable-shared-experts-fusion.",
+    ] = False
+    enable_muse_spark_fused_w4a16_moe: A[
+        bool,
+        "Run Muse Spark's NVFP4 routed experts with a fused SM90 W4A16 kernel (grouped GEMMs for "
+        "large batches) instead of Marlin; Marlin's precision, not bitwise equal. Needs the "
+        "Marlin MoE runner, else Marlin runs (with a warning).",
+    ] = False
+    enable_muse_spark_fused_bf16_moe: A[
+        bool,
+        "Run decode/verify batches of Muse Spark's BF16 experts on a BF16-weight build of the "
+        "fused W4A16 kernel instead of Triton (SM90; not bitwise equal).",
+    ] = False
+    enable_muse_spark_expert_rebalance: A[
+        bool,
+        "Swap Muse Spark's routed experts across EP ranks online by extend-batch route counts "
+        "(SGLANG_MUSE_SPARK_EXPERT_REBALANCE_*); only the order of the ranks' partial sums "
+        "changes. Needs EP == TP and --enable-muse-spark-fused-w4a16-moe.",
+    ] = False
+    enable_muse_spark_expert_borrow: A[
+        bool,
+        "Balance Muse Spark's prefill SP expert work per batch by copying experts off the busiest "
+        "EP ranks; same sums, other order. Needs --enable-muse-spark-prefill-sp.",
+    ] = False
+    enable_muse_spark_decode_aware_placement: A[
+        bool,
+        "With --enable-muse-spark-expert-rebalance, also spread experts often active in the same "
+        "decode step over EP ranks (by sampled decode routes); extend loads stay within 2 percent.",
+    ] = False
+    enable_muse_spark_async_expert_moves: A[
+        bool,
+        "Rebalance experts off the critical path: parallel CUDA-IPC pulls instead of NCCL "
+        "broadcasts, no host syncs, CPU planning in a thread. Needs --enable-muse-spark-expert-rebalance.",
+    ] = False
+    enable_muse_spark_compact_expert_scales: A[
+        bool,
+        "Store Muse Spark's NVFP4 expert block scales as 6-bit offsets where a layer's span "
+        "<= 64 values: ~1.5 GB less per GPU, bit-identical. Needs the fused W4A16 MoE.",
+    ] = False
+    enable_muse_spark_single_launch_router: A[
+        bool,
+        "Compute Muse Spark's FP32 router logits for <= 16 tokens in one launch per layer; "
+        "only the FP32 summation order differs.",
     ] = False
 
     # -------------------------------------------------------------------------

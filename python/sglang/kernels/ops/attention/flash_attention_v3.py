@@ -80,6 +80,13 @@ def _load_fa3_kernel_from_sgl():
     }
 
 
+def fa3_kernels_from_sgl_kernel() -> bool:
+    """Whether FA3 runs sgl-kernel's build (which has ``get_scheduler_metadata``)."""
+    from sgl_kernel.flash_attn import flash_attn_with_kvcache
+
+    return _load_fa3_kernels()["flash_attn_with_kvcache"] is flash_attn_with_kvcache
+
+
 @cache_once
 def _is_fa3_supported(device=None) -> bool:
     #  There some fa3 FYI

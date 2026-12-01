@@ -1579,7 +1579,8 @@ class Envs:
     # it under live traffic isolates where ranks actually diverge. Comma
     # separated presets ("all", "rng", "init", "off"), or SpecTpSyncSite slugs
     # and numbers, each negatable with a leading "-": "all,-dspark-plan,-dspark-draft".
-    SGLANG_SPEC_TP_SYNC = EnvStr("all")
+    # Default "init" (startup memory probes only); set "all" if TP ranks diverge.
+    SGLANG_SPEC_TP_SYNC = EnvStr("init")
     # Kill-switch for the draft-extend cuda graph. Draft extend then always runs
     # eager. Escape hatch for setups where the capture's memory pool costs more
     # than the graph saves (e.g. DeepEP MoE workspace captured at full dispatch
@@ -2026,6 +2027,18 @@ class Envs:
     SGLANG_ENABLE_MUSE_SPARK_FINALIZE_AR = EnvBool(True)
     # Fuse the unpooler all-gather into the FFN-boundary norm-residual kernel.
     SGLANG_ENABLE_MUSE_SPARK_AG_NORM_FUSION = EnvBool(True)
+    # --enable-muse-spark-prefill-sp shards extend batches from here on. Arbitrary.
+    SGLANG_MUSE_SPARK_PREFILL_SP_MIN_TOKENS = EnvInt(2048)
+    # --enable-muse-spark-prefill-overlap: split from here on into PARTS parts of >= 2K tokens.
+    SGLANG_MUSE_SPARK_PREFILL_OVERLAP_MIN_TOKENS = EnvInt(8192)
+    SGLANG_MUSE_SPARK_PREFILL_OVERLAP_PARTS = EnvInt(4)
+    # Run the experts on two halves of the parts from here on; measured at 16K tokens (TP8).
+    SGLANG_MUSE_SPARK_PREFILL_OVERLAP_EXPERT_SPLIT_MIN_TOKENS = EnvInt(12288)
+    # --enable-muse-spark-expert-rebalance: passes between updates. Arbitrary.
+    SGLANG_MUSE_SPARK_EXPERT_REBALANCE_INTERVAL = EnvInt(256)
+
+    # Freeze the placement after this many updates; 0 never freezes it.
+    SGLANG_MUSE_SPARK_EXPERT_REBALANCE_MAX_ROUNDS = EnvInt(0)
     SGLANG_USE_CUSTOM_ROUTER_SUM = EnvBoolWithAlias(
         False, deprecated_name="SGLANG_USE_TRITON_ROUTER_SUM"
     )

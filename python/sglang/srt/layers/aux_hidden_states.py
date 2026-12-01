@@ -94,9 +94,29 @@ class AuxHiddenStatePacker:
 AuxHiddenStateAccumulator = Union[AuxHiddenStateList, AuxHiddenStatePacker]
 
 
+def _packed_base(parts: List[torch.Tensor]) -> Optional[torch.Tensor]:
+    """The [N, sum of widths] tensor ``parts`` are consecutive column views of."""
+    width = sum(p.shape[-1] for p in parts)
+    first = parts[0]
+    offset = first.storage_offset()
+    for p in parts:
+        if (
+            p.dim() != 2
+            or p.shape[0] != first.shape[0]
+            or p.dtype != first.dtype
+            or p.stride() != (width, 1)
+            or p.untyped_storage().data_ptr() != first.untyped_storage().data_ptr()
+            or p.storage_offset() != offset
+        ):
+            return None
+        offset += p.shape[-1]
+    return first.as_strided((first.shape[0], width), (width, 1))
+
+
 def pack_aux_hidden_states(aux_hidden_states: AuxHiddenStates) -> torch.Tensor:
     if isinstance(aux_hidden_states, torch.Tensor):
         return aux_hidden_states
     if len(aux_hidden_states) == 1:
         return aux_hidden_states[0]
-    return torch.cat(aux_hidden_states, dim=-1)
+    packed = _packed_base(aux_hidden_states)
+    return packed if packed is not None else torch.cat(aux_hidden_states, dim=-1)

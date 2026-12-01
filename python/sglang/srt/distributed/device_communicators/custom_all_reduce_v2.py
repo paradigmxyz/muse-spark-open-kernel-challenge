@@ -321,10 +321,12 @@ class CustomAllReduceV2:
         )
         pull_plane = None
         if self.pull_enabled:
+            workspaces = slice_all([pull_bytes], pull_offset)
+            self._pull_local = workspaces[self.rank]
             pull_plane = PullPlane(
                 self.rank,
                 self.world_size,
-                workspaces=slice_all([pull_bytes], pull_offset),
+                workspaces=workspaces,
                 semaphores=slice_all(
                     [cfg.num_pull_blocks, _SEMAPHORE_BYTES], sem_offset
                 ),
@@ -452,6 +454,16 @@ class CustomAllReduceV2:
             return self.override_algo == AllReduceAlgo.TWO_SHOT_PUSH
         config = self._pick_config(nbytes, self._can_use_graph())
         return config is not None and config.algo == AllReduceAlgo.TWO_SHOT_PUSH
+
+    def staging_buffer(self, shape, dtype: torch.dtype) -> Optional[torch.Tensor]:
+        """In-place input of a captured 2-shot all-reduce (valid until the next pull all-reduce)."""
+        nbytes = torch.Size(shape).numel() * dtype.itemsize
+        if self.disabled or self.override_algo or not self._can_use_graph():
+            return None
+        config = self._pick_config(nbytes, True)
+        if nbytes % 16 or not config or config.use_graph or config.algo.is_push():
+            return None
+        return self._pull_local[:nbytes].view(dtype).view(shape)
 
     def custom_all_reduce(self, input: torch.Tensor) -> torch.Tensor:
         nbytes = input.numel() * input.element_size()

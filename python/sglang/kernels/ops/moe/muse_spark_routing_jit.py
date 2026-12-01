@@ -70,11 +70,12 @@ def fused_muse_spark_routing_jit(
     local_expert_mapping: Optional[torch.Tensor] = None,  # [num_experts] int32
     num_valid_tokens: Optional[torch.Tensor] = None,  # [1] int32, device scalar
     packed_topk_ids: Optional[torch.Tensor] = None,  # [num_tokens, topk] int32
+    lo_offset: int = 0,  # see routing.cuh
 ) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
     assert gating_output.dim() == 2 and gating_output.is_contiguous()
     assert gating_output.dtype == torch.float32
-    num_tokens, num_experts = gating_output.shape
-    assert bias.shape[0] == num_experts and bias.is_contiguous()
+    num_tokens, num_experts = gating_output.shape[0], bias.shape[0]
+    assert gating_output.shape[1] == num_experts + lo_offset and bias.is_contiguous()
 
     norm_mode = _NORMALIZATION_MODES[router_score_normalization]
     bias_f32 = bias if bias.dtype == torch.float32 else bias.float()
@@ -114,5 +115,6 @@ def fused_muse_spark_routing_jit(
         float(
             router_score_division_eps if router_score_division_eps is not None else 0.0
         ),
+        lo_offset,
     )
     return topk_weights_view, topk_ids_view, packed_view

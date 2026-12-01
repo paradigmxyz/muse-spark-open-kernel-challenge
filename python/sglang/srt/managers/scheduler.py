@@ -218,6 +218,8 @@ from sglang.srt.managers.schedule_batch import (
     Req,
     ScheduleBatch,
     retract_all,
+    schedule_batch_field_names,
+    schedule_batch_field_values,
 )
 from sglang.srt.managers.schedule_policy import (
     AddReqResult,
@@ -399,6 +401,25 @@ def _prewarm_hccl_group(device, group, device_module):
 TEST_RETRACT = envs.SGLANG_TEST_RETRACT.get()
 TEST_RETRACT_INTERVAL = envs.SGLANG_TEST_RETRACT_INTERVAL.get()
 TEST_RETRACT_NO_PREFILL_BS = envs.SGLANG_TEST_RETRACT_NO_PREFILL_BS.get()
+
+
+def _dflash_mixed_rider_len(new_batch, running_batch, enable_overlap: bool) -> int:
+    """Tokens per running row in a mixed batch: 1 (stock), or under mixed riders
+    the DFLASH verify block, and 0 (do not mix) where riders are unsupported."""
+    spec = get_spec()
+    if not spec.enable_muse_spark_dflash_mixed_riders:
+        return 1
+    block = int(spec.speculative_num_draft_tokens)
+    num_tokens = new_batch.extend_num_tokens + block * running_batch.batch_size()
+    # MLP sync (DP attention) sizes its gathers from the 1-token tails.
+    ok = enable_overlap and new_batch.spec_algorithm.is_dflash() and not require_mlp_sync()
+    ok &= num_tokens < envs.SGLANG_MUSE_SPARK_PREFILL_SP_MIN_TOKENS.get()
+    for b in (new_batch, running_batch):  # plain greedy argmax rows only
+        info, pen = b.sampling_info, b.sampling_info.penalizer_orchestrator
+        ok &= info.is_all_greedy and not (b.has_grammar or b.return_hidden_states)
+        ok &= not info.has_custom_logit_processor and info.logit_bias is None
+        ok &= pen is None or not pen.is_required
+    return block if ok else 0
 
 
 STEP_MAX_US = 2_000_000
@@ -4381,6 +4402,11 @@ class Scheduler(
             and new_batch.input_embeds is None
             # Beam member rows are not supported inside a mixed extend batch.
             and all(r.beam_group is None for r in running_batch.reqs)
+            and (
+                rider_len := _dflash_mixed_rider_len(
+                    new_batch, running_batch, self.enable_overlap
+                )
+            )
         ):
             # TODO (lianmin): support return_logprob + mixed chunked prefill
             finishing_reqs = self._reqs_finishing_inflight(running_batch)
@@ -4393,6 +4419,7 @@ class Scheduler(
             if not running_batch.is_empty() and running_batch.check_decode_mem():
                 running_batch.prepare_for_decode()
                 new_batch.mix_with_running(running_batch)
+                new_batch.mix_rider_len = rider_len  # resolve_mixed_spec_tails widens
                 new_batch.decoding_reqs = running_batch.reqs
                 if not self.enable_overlap and not self.spec_algorithm.is_none():
                     # Non-overlap spec never writes the relay; stash the
@@ -4558,9 +4585,7 @@ class Scheduler(
         #       - for all non-future tensors (produced only by schedule stream),
         #       we shall keep its reference not being release during all the forwarding pass
         # Snapshot all fields: spec V2 rebinds seq_lens / spec_info mid-forward.
-        attr_snapshot = [
-            getattr(batch, f.name, None) for f in dataclasses.fields(batch)
-        ]
+        attr_snapshot = schedule_batch_field_values(batch)
         self.batch_record_ct = (self.batch_record_ct + 1) % 2
         # List (not tuple) so that workers can register additional refs via
         # GenerationBatchResult.extra_keep_alive_refs after forward returns.
@@ -4587,7 +4612,12 @@ class Scheduler(
         # 1. snapshot
         snapshot_v2_full = not batch.spec_algorithm.is_none()
         sched_snapshot = (
-            {f.name: getattr(batch, f.name) for f in dataclasses.fields(batch)}
+            dict(
+                zip(
+                    schedule_batch_field_names(type(batch)),
+                    schedule_batch_field_values(batch),
+                )
+            )
             if snapshot_v2_full
             else None
         )
@@ -4605,8 +4635,8 @@ class Scheduler(
             yield
         finally:
             if snapshot_v2_full:
-                for name, value in sched_snapshot.items():
-                    setattr(batch, name, value)
+                # Plain dataclass fields (no descriptors, no __setattr__ hook).
+                batch.__dict__.update(sched_snapshot)
             else:
                 batch.sampling_info = sched_sampling_info
 

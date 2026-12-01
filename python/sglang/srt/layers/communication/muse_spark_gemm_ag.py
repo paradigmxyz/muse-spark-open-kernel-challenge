@@ -15,14 +15,17 @@ from typing import TYPE_CHECKING, Optional
 import torch
 
 from sglang.kernels.ops.communication.muse_spark_all_gather import (
+    _VEC,
     MAX_TOKENS,
     all_gather,
 )
+from sglang.srt.layers.quantization.cublaslt_column_slice import column_slice_linear
 
 if TYPE_CHECKING:
     from sglang.srt.distributed.device_communicators.custom_all_reduce_v2 import (
         CustomAllReduceV2,
     )
+    from sglang.srt.distributed.parallel_state import GroupCoordinator
 
 
 def reserve_projection_workspace(comm: Optional[CustomAllReduceV2], n: int) -> None:
@@ -69,3 +72,69 @@ def gemm_ag(
     if out is None:
         out = torch.empty(x.shape[0], weight.shape[0], dtype=x.dtype, device=x.device)
     return all_gather(comm, local, out, b, c)
+
+
+def multicast_all_gather_supported(
+    comm: Optional[CustomAllReduceV2], num_tokens: int, n: int
+) -> bool:
+    """Whether ``all_gather`` can assemble a ``[num_tokens, n]`` output."""
+    from sglang.srt.distributed.device_communicators.custom_all_reduce_v2 import (
+        CustomAllReduceV2,
+    )
+
+    return (
+        isinstance(comm, CustomAllReduceV2)
+        and not comm.disabled
+        and comm.has_multicast
+        and comm.world_size >= 2
+        and 1 <= num_tokens <= MAX_TOKENS
+        and n % (comm.world_size * _VEC) == 0
+        and num_tokens * n * 2 <= comm.max_push_size
+        and comm.config.num_push_blocks >= 2
+    )
+
+
+def sliced_projection_gather(
+    tp_group: GroupCoordinator, num_tokens: int, n: int
+) -> Optional[str]:
+    """``sliced_projection``'s gather: multicast if it fits, NCCL for large M, else None."""
+    if multicast_all_gather_supported(tp_group.ca_comm, num_tokens, n):
+        return "multicast"
+    # Above the multicast gather's capacity; NCCL from 1024 tokens on.
+    if num_tokens >= 1024 and n % tp_group.world_size == 0:
+        return "nccl"
+    return None
+
+
+def sliced_projection(
+    tp_group: GroupCoordinator, x: torch.Tensor, weight: torch.Tensor, gather: str
+) -> torch.Tensor:
+    """``F.linear(x, weight)`` bit for bit from ``N / world`` columns per rank; ``x`` alike
+    on every rank, at a token count all verified (``verified_column_slice_tokens``)."""
+    world, rank = tp_group.world_size, tp_group.rank_in_group
+    n_local = weight.shape[0] // world
+    local = column_slice_linear(x, weight, rank * n_local, n_local)
+    if gather == "multicast":
+        out = torch.empty(x.shape[0], weight.shape[0], dtype=x.dtype, device=x.device)
+        return all_gather(tp_group.ca_comm, local, out)
+    return tp_group.all_gather(local, dim=-1)
+
+
+def gathered_projection(
+    tp_group: GroupCoordinator, x: torch.Tensor, weight: torch.Tensor
+) -> Optional[torch.Tensor]:
+    """``x @ weight.T`` as gathered skinny-GEMM row blocks, or None (by shape: alike on all ranks)."""
+    from sglang.kernels.ops.gemm.hopper_skinny_gemm import skinny_gemm
+    from sglang.srt.layers.quantization.unquant import skinny_gemm_supported
+
+    world, n = tp_group.world_size, weight.shape[0]
+    w = weight[tp_group.rank_in_group * (n // world) :][: n // world]
+    if not (
+        world > 1
+        and n % world == 0
+        and skinny_gemm_supported(x, w)
+        and multicast_all_gather_supported(tp_group.ca_comm, x.shape[0], n)
+    ):
+        return None
+    out = torch.empty(x.shape[0], n, dtype=x.dtype, device=x.device)
+    return all_gather(tp_group.ca_comm, skinny_gemm(x, w), out)

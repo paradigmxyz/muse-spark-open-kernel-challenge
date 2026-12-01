@@ -84,10 +84,11 @@ def _cluster_size_for_shape(hidden_size: int, num_tokens: int) -> int:
 
 
 def norm_residual_launch_config(
-    hidden_size: int, num_tokens: int
+    hidden_size: int, num_tokens: int, cluster_size: Optional[int] = None
 ) -> tuple[int, int, bool]:
-    """Return (cluster size, threads, prefetch) for the automatic shape policy."""
-    cluster_size = _cluster_size_for_shape(hidden_size, num_tokens)
+    """Return (cluster size, threads, prefetch); the shape policy picks the cluster size if unset."""
+    if cluster_size is None:
+        cluster_size = _cluster_size_for_shape(hidden_size, num_tokens)
     threads, prefetch = _cluster_launch_config(hidden_size, num_tokens, cluster_size)
     return cluster_size, threads, prefetch
 
@@ -184,12 +185,18 @@ def fused_norm_residual(
 
     auto_cluster = cluster_size is None
     if auto_cluster:
-        supports_clusters = torch.cuda.get_device_capability(branch.device)[0] >= 10
+        major = torch.cuda.get_device_capability(branch.device)[0]
+        sm90 = major == 9 and m <= 32
+        if sm90:  # opt-in; measured on H20: up to 32 rows, at most the portable 8 CTAs
+            from sglang.srt.runtime_context import get_exec
+
+            sm90 = get_exec().kernel.enable_muse_spark_sm90_norm_clusters
         cluster_size = (
             _cluster_size_for_shape(hidden_size, m)
-            if supports_clusters and not pre_norm_bf16
+            if (major >= 10 or sm90) and not pre_norm_bf16
             else 1
         )
+        cluster_size = min(cluster_size, 8) if sm90 else cluster_size
 
     assert cluster_size is not None
     num_threads, prefetch_weights = _cluster_launch_config(hidden_size, m, cluster_size)

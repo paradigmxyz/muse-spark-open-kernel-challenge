@@ -71,6 +71,28 @@ class Spec(msgspec.Struct):
         Optional[int],
         "DFLASH only. Block size (verify window length). Alias of --speculative-num-draft-tokens for DFLASH.",
     ] = None
+    speculative_prompt_lookup: A[
+        bool,
+        "DFLASH only. Per request and step, verify either the draft chain or the "
+        "continuation of the best match of the latest tokens in the request's own tokens, "
+        "picked by a learned score. Lossless; all-greedy batches without dp attention.",
+    ] = False
+    # Defaults: most robust pair in an offline replay of agentic-coding trajectories.
+    speculative_prompt_lookup_min_match: A[
+        int,
+        "Prompt lookup only. Minimum number of trailing tokens (the pending token "
+        "included) that must match before a lookup chain is proposed.",
+    ] = 6
+    speculative_prompt_lookup_max_match: A[
+        int,
+        "Prompt lookup only. Number of trailing tokens compared when searching for "
+        "the best match (at most 64).",
+    ] = 32
+    enable_muse_spark_dflash_mixed_riders: A[
+        bool,
+        "DFLASH, --enable-mixed-chunk, overlap: running requests join small all-greedy extend "
+        "batches with their verify block instead of a 1-token tail. Lossless.",
+    ] = False
     speculative_domino_candidate_pool_size: A[
         int,
         "Domino only. Size of the approximate block-shared base-logit candidate pool. Set to 0 to score the full vocabulary.",
