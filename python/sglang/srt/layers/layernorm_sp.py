@@ -187,10 +187,13 @@ except Exception:
 def sp_fused_matmul_eligible(linear) -> bool:
     """Whether the selected fused matmul+collective path applies.
 
-    Muse Spark selects CUTLASS; other models keep the Torch symmetric-memory
-    path. Both require an unquantized, bias-free bf16/fp16 linear. The decision
-    depends only on static layer properties and is identical across TP ranks.
+    Muse Spark selects CUTLASS on Blackwell and opts out (``_sp_unfused``) on
+    Hopper; other models keep the Torch symmetric-memory path. Both require an
+    unquantized, bias-free bf16/fp16 linear. The decision depends only on
+    static layer properties and is identical across TP ranks.
     """
+    if getattr(linear, "_sp_unfused", False):
+        return False
     if (
         not (_HAS_TORCH_SYMM_MEM_FUSED or getattr(linear, "_sp_use_cutlass", False))
         or linear.bias is not None

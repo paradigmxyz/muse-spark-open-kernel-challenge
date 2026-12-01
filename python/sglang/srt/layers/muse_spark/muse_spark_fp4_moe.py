@@ -272,8 +272,8 @@ class MuseSpark1xFp4Experts(nn.Module):
                 "Muse Spark sequence-parallel prefill dispatches the routed "
                 "experts through the TRT-LLM FP4 MoE runner, which needs a "
                 f"Blackwell (SM100+) device; this device reports SM{self._sm_major}x "
-                "and resolved the Marlin W4A16 backend. Launch without "
-                "sequence-parallel prefill on SM80-SM90."
+                "and resolved the Marlin W4A16 backend. Marlin SP prefill gathers "
+                "the shards in MuseSpark1xMoE instead; use --moe-a2a-backend none."
             )
         from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
             FlashInferTrtllmDeferredFinalizeOutput,
@@ -403,14 +403,39 @@ class MuseSpark1xFp4Experts(nn.Module):
 
         local_topk_ids = topk_ids.to(torch.int32)
         if expert_map is not None:
-            local_topk_ids = _map_topk_ids_to_local_experts(local_topk_ids, expert_map)
+            if (
+                local_topk_ids.is_cuda
+                and local_topk_ids.ndim == 2
+                and local_topk_ids.is_contiguous()
+                and expert_map.ndim == 1
+                and expert_map.is_contiguous()
+                and expert_map.dtype == torch.int32
+                and expert_map.device == local_topk_ids.device
+            ):
+                from sglang.kernels.ops.moe.topk_local_map import (
+                    map_topk_ids_to_local_experts,
+                )
+
+                local_topk_ids = map_topk_ids_to_local_experts(
+                    local_topk_ids, expert_map
+                )
+            else:
+                local_topk_ids = _map_topk_ids_to_local_experts(
+                    local_topk_ids, expert_map
+                )
         local_topk_ids = local_topk_ids.contiguous()
         topk_weights = topk_scores.to(torch.float32).contiguous()
 
+        # Routes spread over all experts, so under EP a local expert expects
+        # num_tokens * topk / global_num_experts of them, not / num_local_experts.
         for block_size_m in _MARLIN_BLOCK_SIZE_M_CANDIDATES:
-            if num_tokens * topk / self.num_local_experts / block_size_m < 0.9:
+            if num_tokens * topk / self.global_num_experts / block_size_m < 0.9:
                 break
 
+        # The CUDA counted aligner supports up to 8191 experts plus the -1 bucket.
+        use_prefix_count = expert_map is None or (
+            is_cuda() and local_topk_ids.is_cuda and self.num_local_experts <= 8191
+        )
         if num_tokens == 1 and topk <= 32 and expert_map is None:
             from sglang.kernels.ops.moe.moe_align_single_token import (
                 moe_align_single_token,
@@ -422,16 +447,14 @@ class MuseSpark1xFp4Experts(nn.Module):
                 )
             )
         else:
-            align_num_experts = (
-                self.global_num_experts
-                if expert_map is not None
-                else self.num_local_experts
-            )
+            # IDs were already mapped above: only -1 and local expert IDs
+            # remain. Empty global-expert buckets need no alignment storage.
+            align_num_experts = self.num_local_experts
             sorted_token_ids, expert_ids, num_tokens_post_padded = moe_align_block_size(
                 local_topk_ids,
                 block_size_m,
                 align_num_experts,
-                return_inactive_prefix_count=expert_map is None,
+                return_inactive_prefix_count=use_prefix_count,
             )
 
         # Both aligners emit ascending block IDs with inactive blocks first;
@@ -478,7 +501,7 @@ class MuseSpark1xFp4Experts(nn.Module):
             use_fp32_reduce=True,
             is_zp_float=False,
             expert_ids_are_sorted=True,
-            has_inactive_prefix_count=expert_map is None,
+            has_inactive_prefix_count=use_prefix_count,
         )
         silu_and_mul(
             cache1.view(-1, gemm1_n),
@@ -514,7 +537,7 @@ class MuseSpark1xFp4Experts(nn.Module):
             use_fp32_reduce=True,
             is_zp_float=False,
             expert_ids_are_sorted=True,
-            has_inactive_prefix_count=expert_map is None,
+            has_inactive_prefix_count=use_prefix_count,
         ).view(num_tokens, topk, size_k), local_topk_ids
 
     def _forward_marlin(
