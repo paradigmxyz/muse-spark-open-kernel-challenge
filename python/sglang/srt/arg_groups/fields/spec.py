@@ -71,6 +71,25 @@ class Spec(msgspec.Struct):
         Optional[int],
         "DFLASH only. Block size (verify window length). Alias of --speculative-num-draft-tokens for DFLASH.",
     ] = None
+    speculative_dflash_lookup_extend: A[
+        bool,
+        "DFLASH only, greedy requests. When the drafted block and the tokens before "
+        "it repeat an earlier span of the same request (prompt or output), also "
+        "verify the block that followed that span, so one target pass can accept "
+        "up to twice the block. Acceptance is unchanged greedy verification.",
+    ] = False
+    speculative_dflash_lookup_min_match: A[
+        int,
+        "DFLASH lookup extension: tokens that must match, ending at the last "
+        "drafted token (at least the block size, so the match covers the whole "
+        "drafted block).",
+    ] = 9
+    speculative_dflash_lookup_max_blocks: A[
+        int,
+        "DFLASH lookup extension: most extension blocks one request verifies in a "
+        "step. A request starts at one and gains a block after each step whose "
+        "extension was accepted in full. 1 = one extra block.",
+    ] = 1
     speculative_domino_candidate_pool_size: A[
         int,
         "Domino only. Size of the approximate block-shared base-logit candidate pool. Set to 0 to score the full vocabulary.",

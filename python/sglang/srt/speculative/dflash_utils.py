@@ -9,7 +9,6 @@ from typing import Any, List, Optional, Tuple
 import torch
 import torch.nn.functional as F
 
-from sglang.kernels.ops.sampling.renorm import top_k_renorm_prob, top_p_renorm_prob
 from sglang.kernels.ops.speculative.verify_sampling import (
     tree_speculative_sampling_target_only,
 )
@@ -18,6 +17,7 @@ from sglang.srt.layers.sampler import (
     apply_custom_logit_processor,
     top_p_normalize_probs_torch,
 )
+from sglang.srt.layers.sampling_renorm import top_k_renorm_prob, top_p_renorm_prob
 from sglang.srt.managers.schedule_batch import Req
 from sglang.srt.model_executor.runner_utils.pool import borrow_graph_pool
 from sglang.srt.runtime_context import get_spec
@@ -822,6 +822,38 @@ def is_dense_head_weight(weight: Any) -> bool:
     stores packed values, which a dense matmul would read as if they were
     activations."""
     return weight is not None and weight.dtype in _DENSE_HEAD_DTYPES
+
+
+# Below this many context rows the replicated projection is cheaper than the
+# all-gather a row split needs (decode and verify blocks stay replicated).
+DFLASH_CONTEXT_ROW_SPLIT_MIN_TOKENS = 2048
+
+
+def project_dflash_context_rows_split(
+    project,
+    target_hidden: torch.Tensor,
+    rank: int,
+    world_size: int,
+    all_gather_into_tensor,
+) -> torch.Tensor:
+    """Run a row-wise context projection on this rank's share of the rows only.
+
+    The draft's context projection (fc + norm) is replicated, so every TP rank
+    used to compute it for all prompt tokens. Each output row depends only on
+    its input row, so rank r projects rows [r * per, (r + 1) * per) and the
+    ranks all-gather the results. Every rank gets the same rows the replicated
+    projection would give. The last share is zero-padded to equal size and the
+    padding is sliced off.
+    """
+    num_rows = int(target_hidden.shape[0])
+    per_rank = -(-num_rows // world_size)
+    start = min(rank * per_rank, num_rows)
+    local = project(target_hidden[start : start + per_rank])
+    if local.shape[0] < per_rank:
+        local = F.pad(local, (0, 0, 0, per_rank - local.shape[0]))
+    out = local.new_empty((per_rank * world_size, local.shape[-1]))
+    all_gather_into_tensor(out, local.contiguous())
+    return out[:num_rows]
 
 
 def can_dflash_slice_qkv_weight(qkv_proj: Any) -> Tuple[bool, str]:

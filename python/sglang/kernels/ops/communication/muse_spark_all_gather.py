@@ -32,6 +32,10 @@ if TYPE_CHECKING:
 
 SMALL_PROJECTION_MAX_TOKENS = 8
 MAX_TOKENS = 512
+# Slicing a projection by output columns saves (world - 1) / world of its N x K
+# weight read and costs a gather of the M x N output. The multicast gather moves
+# bytes at roughly 1/32 of HBM speed (8xH200), so it pays while M <= K / 32.
+SLICED_PROJECTION_K_PER_TOKEN = 32
 _VEC = 8
 
 
@@ -45,6 +49,12 @@ def _jit_module(n: int, world_size: int) -> Module:
         cuda_wrappers=[("run", f"MuseSparkAllGather<{args}>::run")],
         extra_cuda_cflags=["-O3"],
     )
+
+
+def sliced_projection_push_bytes(n: int, k: int) -> int:
+    """Push capacity the column-sliced [N, K] projection needs at its largest M."""
+    max_tokens = min(MAX_TOKENS, max(SMALL_PROJECTION_MAX_TOKENS, k // SLICED_PROJECTION_K_PER_TOKEN))
+    return max_tokens * n * 2
 
 
 def gemm_ag_supported(
@@ -69,6 +79,7 @@ def gemm_ag_supported(
         1 <= m <= MAX_TOKENS
         and (
             m <= SMALL_PROJECTION_MAX_TOKENS
+            or m * SLICED_PROJECTION_K_PER_TOKEN <= k
             or (
                 comm.world_size in (4, 8)
                 and n in (4096, 8192)

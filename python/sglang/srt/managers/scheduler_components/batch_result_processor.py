@@ -812,9 +812,17 @@ class SchedulerBatchResultProcessor:
         # result.grammar_retained_tokens below instead of re-advancing.
         self.advance_grammar_fsm(result, batch)
 
+        extend_hints = (
+            result.spec_extend_hint.tolist()
+            if result.spec_extend_hint is not None
+            else None
+        )
+
         predict_tokens = []
         for i, req in enumerate(batch.reqs):
             accept_tokens = next_token_ids[i * stride : i * stride + accept_lens[i]]
+            if extend_hints is not None:
+                req.spec_extend_hint = int(extend_hints[i])
 
             if req.is_retracted or req.finished():
                 # Nothing to settle: no worker pre-claims the bonus, so

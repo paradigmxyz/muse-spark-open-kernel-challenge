@@ -25,6 +25,19 @@ def get_alloc_page_size() -> int:
     return get_schedule().page_size * get_parallel().attn_dcp_size
 
 
+def dflash_lookup_extension_tokens() -> int:
+    """Extra verify tokens a DFLASH step may carry with
+    --speculative-dflash-lookup-extend (up to --speculative-dflash-lookup-max-blocks
+    more blocks), else 0."""
+    spec = get_spec()
+    if spec.speculative_algorithm != "DFLASH" or not getattr(
+        spec, "speculative_dflash_lookup_extend", False
+    ):
+        return 0
+    blocks = int(getattr(spec, "speculative_dflash_lookup_max_blocks", 1) or 1)
+    return blocks * int(spec.speculative_num_draft_tokens or 0)
+
+
 def get_alloc_len_per_decode() -> int:
     """KV length one request may allocate in a single decode step.
 
@@ -39,6 +52,8 @@ def get_alloc_len_per_decode() -> int:
     spec_steps = spec.speculative_num_steps or 1
     spec_topk = spec.speculative_eagle_topk or 1
     spec_tokens = max_speculative_num_draft_tokens()
+    if spec_tokens is not None:
+        spec_tokens += dflash_lookup_extension_tokens()
     page_size = get_alloc_page_size()
 
     from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
@@ -103,6 +118,9 @@ def get_req_to_token_extra_context_len() -> int:
     """
     # FIXME(lsyin): temporary fix for the context length issue under spec decoding
     extra = 4 + (max_speculative_num_draft_tokens() or 0)
+    # A lookup-extended DFLASH step reserves two verify widths past the
+    # committed length (see DFlashDraftInputV2.prepare_for_decode).
+    extra += 3 * dflash_lookup_extension_tokens()
     page_size = get_alloc_page_size()
     spec_algorithm = get_spec().speculative_algorithm
     if spec_algorithm is not None:

@@ -6,6 +6,8 @@ from typing import cast
 
 import torch
 
+from sglang.srt.environ import envs
+
 from sglang.srt.layers.quantization.modelopt_quant import (
     ModelOptNvFp4FusedMoEMethod,
     _compute_gemm1_alphas,
@@ -136,7 +138,52 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
                 del layer._parameters[native]
             elif hasattr(layer, native):
                 delattr(layer, native)
+        self._maybe_repack_for_hopper(layer)
+        from sglang.srt.layers.moe.expert_share import maybe_register
+
+        maybe_register(layer)
         return result
+
+    @staticmethod
+    def _maybe_repack_for_hopper(layer) -> None:
+        """On Hopper, re-pack the Marlin-packed experts in place for the
+        nvfp4_hopper_moe kernels; the layer then never runs Marlin."""
+        layer.nvfp4_hopper_layout = False
+        if not envs.SGLANG_MOE_NVFP4_HOPPER_LAYOUT.get():
+            return
+        from sglang.kernels.ops.moe.nvfp4_hopper_moe import (
+            is_nvfp4_hopper_moe_supported,
+            marlin_scales_supported,
+            repack_marlin_moe_weight_,
+            wgmma_engine_supported,
+        )
+
+        hidden = layer.w13_weight.shape[1] * 16
+        inter = layer.intermediate_size_per_partition
+        if not (
+            layer.moe_runner_config.is_gated
+            and layer.params_dtype == torch.bfloat16
+            and layer.w13_weight_scale_2.dtype == torch.bfloat16
+            and layer.w13_weight_scale_2.numel() == layer.w13_weight.shape[0]
+            and is_nvfp4_hopper_moe_supported(
+                layer.w13_weight.device, hidden, inter, layer.w13_weight.shape[0]
+            )
+            # Large batches need the wgmma engine; layers it does not cover
+            # keep Marlin.
+            and wgmma_engine_supported(
+                layer.w13_weight.shape[0], layer.moe_runner_config.top_k
+            )
+            and marlin_scales_supported(layer.w13_weight_scale)
+            and marlin_scales_supported(layer.w2_weight_scale)
+        ):
+            return
+        repack_marlin_moe_weight_(
+            layer.w13_weight.data, layer.w13_weight_scale.data, 2 * inter, hidden, True
+        )
+        repack_marlin_moe_weight_(
+            layer.w2_weight.data, layer.w2_weight_scale.data, hidden, inter, False
+        )
+        layer.nvfp4_hopper_layout = True
 
     def process_weights_after_loading(self, layer):
         """Prepare the TRT-LLM layout from native HF parameters in place."""
