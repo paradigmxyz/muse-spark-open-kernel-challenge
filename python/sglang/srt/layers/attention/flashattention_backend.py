@@ -20,6 +20,7 @@ from sglang.kernels.ops.attention.trtllm_mha_page_table import (
 )
 from sglang.kernels.ops.attention.utils import assert_buffer_fits
 from sglang.srt.configs.model_config import AttentionArch
+from sglang.srt.environ import envs
 from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
 from sglang.srt.layers.attention.kv_shard_hooks import (
     get_kv_shard_pool,
@@ -742,6 +743,45 @@ class FlashAttentionBackend(AttentionBackend):
                 ),
                 out_cache_loc=out_cache_loc,
             )
+        self._prepare_dflash_fp8_tree(forward_batch, self.forward_metadata)
+
+    def _prepare_dflash_fp8_tree(self, forward_batch, metadata):
+        ancestry = getattr(forward_batch.spec_info, "tree_ancestry", None)
+        if not forward_batch.forward_mode.is_target_verify() or ancestry is None:
+            metadata.dflash_fp8_tree = None
+            return
+        from sglang.srt.speculative.dflash_tree import AttentionPages
+
+        batch = forward_batch.batch_size
+        pages = getattr(metadata, "dflash_fp8_tree", None)
+        if pages is None:
+            capacity = batch
+            table = getattr(self, "target_verify_metadata", {}).get("page_table")
+            if table is not None:
+                capacity = max(capacity, table.shape[0])
+            storage = getattr(self, "_dflash_fp8_storage", None)
+            if storage is None:
+                storage = AttentionPages.allocate(
+                    capacity, self.sliding_window_size + 1, self.device
+                )
+                self._dflash_fp8_storage = storage
+            elif storage.full_prefix_lens.numel() < batch:
+                storage = AttentionPages.allocate(
+                    batch, self.sliding_window_size + 1, self.device
+                )
+            pages = storage.for_batch(batch)
+            metadata.dflash_fp8_tree = pages
+
+        slots = forward_batch.out_cache_loc
+        if slots is None:
+            slots = torch.empty(0, dtype=torch.int64, device=self.device)
+        pages.prepare(
+            metadata.page_table,
+            forward_batch.seq_lens,
+            slots,
+            ancestry,
+            self._in_graph_full_to_swa_index_mapping(),
+        )
 
     def _init_full_cg_prefill_metadata(
         self, forward_batch: ForwardBatch, in_capture: bool
@@ -1369,6 +1409,7 @@ class FlashAttentionBackend(AttentionBackend):
                 self.forward_metadata_spec_decode_expand.page_table = expand_page_table
 
         self.forward_metadata = metadata
+        self._prepare_dflash_fp8_tree(forward_batch, metadata)
 
     def get_paged_mha_kv_cache(
         self,
@@ -1473,6 +1514,51 @@ class FlashAttentionBackend(AttentionBackend):
                 return None
         return (*buffers, locations)
 
+    @staticmethod
+    def _pack_page_one_prefill(workspace, batch, q, query_rows, pages, key, value):
+        if (
+            batch.forward_mode != ForwardMode.EXTEND
+            or batch.batch_size != 1
+            or batch.seq_lens_cpu is None
+            or batch.extend_seq_lens_cpu is None
+            or batch.extend_prefix_lens_cpu is None
+            or not q.is_cuda
+            or torch.cuda.is_current_stream_capturing()
+            or q.shape[0] != query_rows
+            or query_rows < envs.SGLANG_MUSE_SPARK_DENSE_FP8_MIN_QUERY_ROWS.get()
+            or not (q.dtype == key.dtype == value.dtype == torch.float8_e4m3fn)
+            or key.shape != value.shape
+            or key.ndim != 4
+            or key.shape[1] != 1
+            or not (key.is_contiguous() and value.is_contiguous())
+            or pages is None
+            or pages.ndim != 2
+            or pages.shape[0] != 1
+            or pages.dtype != torch.int32
+            or not pages.is_contiguous()
+        ):
+            return None
+        total = int(batch.seq_lens_cpu[0])
+        prefix = batch.extend_prefix_lens_cpu[0]
+        if (
+            batch.extend_seq_lens_cpu[0] != query_rows
+            or prefix < 0
+            or total != query_rows + prefix
+            or total > pages.shape[1]
+            or total > key.shape[0]
+        ):
+            return None
+        shape = (total, *key.shape[2:])
+        words = shape[0] * shape[1] * shape[2]
+        if 2 * words > workspace.numel():
+            return None
+        packed = workspace[: 2 * words].view(2, *shape)
+        for source, destination in zip((key, value), packed.unbind(0)):
+            torch.index_select(
+                source[:, 0].view(torch.uint8), 0, pages[0, :total], out=destination
+            )
+        return packed.view(torch.float8_e4m3fn).unbind(0)
+
     def forward_extend(
         self,
         q: torch.Tensor,
@@ -1493,6 +1579,7 @@ class FlashAttentionBackend(AttentionBackend):
         rel_bias=None,
         rel_bias_event=None,
         return_lse: bool = False,
+        prefill_kv_workspace: Optional[torch.Tensor] = None,
     ):
         if score_mod is not None and self.fa_impl_ver != 4:
             raise RuntimeError("score_mod is only supported by the FA4 backend.")
@@ -1587,7 +1674,8 @@ class FlashAttentionBackend(AttentionBackend):
         # We don't use cascade attention for Sliding Window Attention:
         # - Different window sizes should be passed in for each q in the first stage of cascade attention, but FA3 interface doesn't support pass in a list of window sizes.
         # - The overhead of duplicated computation of the common prefix part is small for sliding window layers (seq_len <= window_size), so we can just expand it.
-        use_cascade_attn = (
+        tree = getattr(metadata, "dflash_fp8_tree", None)
+        use_cascade_attn = tree is not None or (
             forward_batch.forward_mode.is_target_verify()
             and self.topk > 1
             and not is_swa_layer
@@ -1656,8 +1744,31 @@ class FlashAttentionBackend(AttentionBackend):
             else None
         )
 
-        # Get the appropriate page table based on whether we're using local attention
-        if use_local_attn:
+        if tree is not None:
+            if (
+                cp_active
+                or return_lse
+                or not causal
+                or set(kwargs) - {"k_descale", "v_descale"}
+            ):
+                raise NotImplementedError("Unsupported mode for DFlash2 tree attention")
+            window_size = (-1, -1)
+            cu_seqlens_q = metadata.cu_seqlens_q
+            max_seqlen_q = metadata.max_seq_len_q
+            cu_seqlens_k = None
+            if is_swa_layer:
+                page_table = tree.swa_prefix
+                cache_seqlens = tree.swa_prefix_lens
+                tail_pages, tail_lens = tree.swa_suffix, tree.swa_suffix_lens
+            else:
+                page_table = metadata.page_table
+                cache_seqlens = tree.full_prefix_lens
+                tail_pages, tail_lens = tree.full_suffix, tree.full_suffix_lens
+            suffix_meta = FlashAttentionMetadata(
+                page_table=tail_pages,
+                cache_seqlens_int32=tail_lens,
+            )
+        elif use_local_attn:
             local_metadata = metadata.local_attn_metadata
             page_table = local_metadata.local_block_table
             cu_seqlens_q = local_metadata.local_query_start_loc
@@ -1785,6 +1896,54 @@ class FlashAttentionBackend(AttentionBackend):
                     out=_fa_out,
                     **kwargs,
                 )
+            elif (
+                prefill_kv_workspace is not None
+                and self.fa_impl_ver == 3
+                and self.page_size == 1
+                and not self.is_draft_runner
+                and self.num_splits == 0
+                and layer.head_dim == 64
+                and layer.tp_q_head_num == 16
+                and layer.tp_k_head_num == layer.tp_v_head_num == 2
+                and causal
+                and window_size == (-1, -1)
+                and not use_local_attn
+                and not use_cascade_attn
+                and not return_lse
+                and q_rope is None
+                and not kwargs.keys() - {"k_descale", "v_descale"}
+                and _fa_out is not None
+                and _fa_out.dtype == torch.bfloat16
+                and cu_seqlens_k is not None
+                and cu_seqlens_q.shape == cu_seqlens_k.shape == (2,)
+                and (
+                    packed := self._pack_page_one_prefill(
+                        prefill_kv_workspace,
+                        forward_batch,
+                        q,
+                        max_seqlen_q,
+                        page_table,
+                        key_cache,
+                        value_cache,
+                    )
+                )
+                is not None
+            ):
+                result = self.flash_attn_varlen_func(
+                    q=q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim),
+                    k=packed[0],
+                    v=packed[1],
+                    cu_seqlens_q=cu_seqlens_q,
+                    cu_seqlens_k=cu_seqlens_k,
+                    max_seqlen_q=max_seqlen_q,
+                    max_seqlen_k=packed[0].shape[0],
+                    softmax_scale=layer.scaling,
+                    causal=causal,
+                    softcap=layer.logit_cap,
+                    num_splits=self.num_splits,
+                    out=_fa_out,
+                    **kwargs,
+                )
             else:
                 result = flash_attn_with_kvcache(
                     q=q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim),
@@ -1837,8 +1996,18 @@ class FlashAttentionBackend(AttentionBackend):
                     softmax_scale=layer.scaling,
                 )
             elif use_cascade_attn:
+                suffix_q = q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim)
+                suffix_kwargs = kwargs
+                if tree is None:
+                    suffix_meta = self.forward_metadata_spec_decode_expand
+                else:
+                    suffix_q = suffix_q.unsqueeze(1)
+                    suffix_kwargs = {
+                        name: scale[:1].expand(suffix_q.shape[0], -1)
+                        for name, scale in kwargs.items()
+                    }
                 o_expand, softmax_lse_expand, *rest_expand = flash_attn_with_kvcache(
-                    q=q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim),
+                    q=suffix_q,
                     # The suffix table stores physical token slots, so expose
                     # the paged cache as page-size-one blocks.
                     k_cache=paged_view(
@@ -1848,25 +2017,27 @@ class FlashAttentionBackend(AttentionBackend):
                         value_cache.view(-1, layer.tp_v_head_num, layer.v_head_dim),
                         1,
                     ),
-                    page_table=self.forward_metadata_spec_decode_expand.page_table,
-                    cache_seqlens=self.forward_metadata_spec_decode_expand.cache_seqlens_int32,
-                    cu_seqlens_q=self.forward_metadata_spec_decode_expand.cu_seqlens_q,
-                    cu_seqlens_k_new=self.forward_metadata_spec_decode_expand.cu_seqlens_k,
-                    max_seqlen_q=self.forward_metadata_spec_decode_expand.max_seq_len_q,
+                    page_table=suffix_meta.page_table,
+                    cache_seqlens=suffix_meta.cache_seqlens_int32,
+                    cu_seqlens_q=suffix_meta.cu_seqlens_q,
+                    cu_seqlens_k_new=suffix_meta.cu_seqlens_k,
+                    max_seqlen_q=suffix_meta.max_seq_len_q,
                     softmax_scale=layer.scaling,
                     causal=False,
                     window_size=window_size,
                     softcap=layer.logit_cap,
                     return_softmax_lse=True,
-                    num_splits=self.num_splits,
+                    num_splits=self.num_splits if tree is None else 1,
                     ver=self.fa_impl_ver,
-                    **kwargs,
+                    **suffix_kwargs,
                 )
+                if tree is None:
+                    suffix_lse = softmax_lse_expand.T.contiguous()
+                else:
+                    o_expand = o_expand.squeeze(1)
+                    suffix_lse = softmax_lse_expand.squeeze(-1)
                 o, _ = merge_state_v2_wrapper(
-                    o,
-                    softmax_lse.T.contiguous(),
-                    o_expand,
-                    softmax_lse_expand.T.contiguous(),
+                    o, softmax_lse.T.contiguous(), o_expand, suffix_lse
                 )
             else:
                 o = result

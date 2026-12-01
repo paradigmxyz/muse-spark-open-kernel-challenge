@@ -84,10 +84,12 @@ def _cluster_size_for_shape(hidden_size: int, num_tokens: int) -> int:
 
 
 def norm_residual_launch_config(
-    hidden_size: int, num_tokens: int
+    hidden_size: int, num_tokens: int, *, allow_clusters: bool = True
 ) -> tuple[int, int, bool]:
     """Return (cluster size, threads, prefetch) for the automatic shape policy."""
-    cluster_size = _cluster_size_for_shape(hidden_size, num_tokens)
+    cluster_size = (
+        _cluster_size_for_shape(hidden_size, num_tokens) if allow_clusters else 1
+    )
     threads, prefetch = _cluster_launch_config(hidden_size, num_tokens, cluster_size)
     return cluster_size, threads, prefetch
 
@@ -224,3 +226,62 @@ def fused_norm_residual(
         bool(pre_norm_bf16),
     )
     return output, new_stream_out, router_out
+
+
+@cache_once
+def _regional_jit_module(
+    hidden_size: int, num_threads: int, prefetch_weights: bool
+) -> Module:
+    args = make_cpp_args(
+        hidden_size, num_threads, is_arch_support_pdl(), prefetch_weights, 1
+    )
+    return load_jit(
+        "muse_spark_norm_residual_regional",
+        *args,
+        cuda_files=["muse_spark/norm_residual.cuh"],
+        cuda_wrappers=[
+            ("run", f"MuseSparkNormResidual<{args}, false, false>::run"),
+        ],
+        extra_cuda_cflags=[
+            "-DSGLANG_MUSE_SPARK_REGIONAL_O_FOLD=1",
+            "-DNormResidualParams=RegionalNormResidualParams",
+        ],
+    )
+
+
+def fused_norm_residual_regional(
+    partials: torch.Tensor,
+    stream: torch.Tensor,
+    fold_orders: torch.Tensor,
+    post_eps: float,
+    pre_eps: float,
+    *,
+    pre_weight: Optional[torch.Tensor] = None,
+    alpha: Optional[torch.Tensor] = None,
+    beta: Optional[torch.Tensor] = None,
+    output: Optional[torch.Tensor] = None,
+    new_stream_out: Optional[torch.Tensor] = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    rows, hidden_size = stream.shape
+    if output is None:
+        output = torch.empty_like(stream, dtype=torch.bfloat16)
+    if new_stream_out is None:
+        new_stream_out = torch.empty_like(stream)
+    if rows:
+        num_threads, prefetch = _launch_config(hidden_size, rows)
+        _regional_jit_module(hidden_size, num_threads, prefetch).run(
+            partials,
+            stream,
+            output,
+            new_stream_out,
+            None,
+            None,
+            pre_weight,
+            alpha,
+            beta,
+            float(post_eps),
+            float(pre_eps),
+            False,
+            fold_orders,
+        )
+    return output, new_stream_out

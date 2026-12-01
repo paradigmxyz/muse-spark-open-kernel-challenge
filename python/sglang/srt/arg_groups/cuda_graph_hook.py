@@ -477,20 +477,28 @@ def finalize_cuda_graph_prefill_max_context(server_args: Any) -> None:
     )
 
 
-def generate_prefill_cuda_graph_batch_sizes(max_bs: int):
+def generate_prefill_cuda_graph_batch_sizes(max_bs: int, *, wide_buckets: bool = False):
     """
     Generate the list of batch sizes for prefill CUDA graph capture
     based on max_bs. For prefill, bs carries the
     captured token count (one shape knob per phase).
     """
+    dense_limit = min(max_bs, 16384) if wide_buckets else max_bs
     capture_sizes = (
         list(range(4, 33, 4))
         + list(range(48, 257, 16))
         + list(range(288, 513, 32))
         + list(range(576, 1024 + 1, 64))
         + list(range(1280, 4096 + 1, 256))
-        + list(range(4608, max_bs + 1, 512))
+        + list(range(4608, dense_limit + 1, 512))
     )
+
+    if wide_buckets and max_bs > 16384:
+        # Up to 2,047 padded rows; 24 fewer captures at max_bs=32,768.
+        capture_sizes.extend(range(18432, max_bs + 1, 2048))
+        ceiling = max_bs // 512 * 512
+        if capture_sizes[-1] < ceiling:
+            capture_sizes.append(ceiling)
 
     capture_sizes = [s for s in capture_sizes if s <= max_bs]
 

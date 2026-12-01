@@ -12,12 +12,19 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from sglang.kernels.ops.communication.muse_spark_all_gather import (
+    replicated_split_rows,
+)
 from sglang.kernels.ops.speculative.dflash import selector_walk_triton
 from sglang.kernels.ops.speculative.lilicorr import lilicorr_topk_lse
 from sglang.srt.configs.draft_parallel import DraftParallelSpec, DraftTPExecution
 from sglang.srt.configs.laguna import normalize_gating
 from sglang.srt.distributed.communication_op import tensor_model_parallel_all_gather
 from sglang.srt.layers.activation import SiluAndMul
+from sglang.srt.layers.communication.muse_spark_gemm_ag import (
+    gemm_ag,
+    gemm_ag_blocked,
+)
 from sglang.srt.layers.layernorm import GemmaRMSNorm, RMSNorm
 from sglang.srt.layers.linear import (
     ColumnParallelLinear,
@@ -839,10 +846,19 @@ class DFlashDraftModel(nn.Module):
                 "This usually means the target model is capturing a different number of layer features than "
                 "the draft checkpoint/config expects."
             )
-        projected = self.fc(target_hidden)
+        return self.hidden_norm(self._project_context(target_hidden))
+
+    def _project_context(self, target_hidden: torch.Tensor) -> torch.Tensor:
         if self.quantizable:
-            projected = projected[0]
-        return self.hidden_norm(projected)
+            return self.fc(target_hidden)[0]
+        parallel = get_parallel()
+        comm = parallel.tp_group.ca_comm if parallel.tp_size > 1 else None
+        block_rows = replicated_split_rows(comm, target_hidden, self.fc.weight)
+        if block_rows == 0:
+            return self.fc(target_hidden)
+        if target_hidden.shape[0] <= block_rows:
+            return gemm_ag(comm, target_hidden, self.fc.weight)
+        return gemm_ag_blocked(comm, target_hidden, self.fc.weight, block_rows)
 
     @torch.no_grad()
     def forward(

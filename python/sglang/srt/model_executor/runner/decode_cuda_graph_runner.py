@@ -404,6 +404,18 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             if self.ragged_verify_mode
             else None
         )
+        if (
+            self.attention_graph_variants is None
+            and get_exec().kernel.enable_dflash_tree_verify
+        ):
+            from sglang.srt.speculative.dflash_tree import create_tree_graphs
+
+            self.attention_graph_variants = create_tree_graphs(self)
+            if (
+                self.attention_graph_variants is not None
+                and get_parallel().tp_rank == 0
+            ):
+                logger.info("DFlash2 target verify captures linear and tree graphs.")
         self._ragged_graph_size = 0
         # Per-tier capture layouts; their verify_lens / qo_indptr tensors are
         # baked into the captured graphs and refreshed in place each replay.
@@ -2127,6 +2139,15 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                     CaptureHiddenMode.NULL
                     if self.model_runner.is_draft_worker
                     else CaptureHiddenMode.FULL
+                ),
+                tree_ancestry=(
+                    torch.empty(
+                        (0, self.captured_req_width),
+                        dtype=torch.uint8,
+                        device=self.model_runner.device,
+                    )
+                    if get_capture_attention_variant() == "dflash_tree"
+                    else None
                 ),
                 ragged_verify_layout=self._capture_ragged_verify_layout(num_tokens),
             )

@@ -124,18 +124,60 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
         ("w2_weight_scale_2", "down_proj_weight_scale_2"),
     )
 
+    def _pack_kda_experts(self, layer):
+        from sglang.kernels.ops.moe.muse_spark_experts import pack_muse_spark_experts
+        from sglang.srt.layers.muse_spark.muse_spark_layers import (
+            MuseSpark1xRMSNormWithInputScale,
+        )
+
+        norm = layer.post_expert_norm
+        if not isinstance(norm, MuseSpark1xRMSNormWithInputScale) or norm.eps != 1e-8:
+            return None
+        return pack_muse_spark_experts(
+            gate_up=layer.gate_up_proj.data,
+            gate_up_scale=layer.gate_up_proj_weight_scale.data,
+            gate_up_global_scale=layer.gate_up_proj_weight_scale_2.data[:, 0],
+            down=layer.down_proj.data,
+            down_scale=layer.down_proj_weight_scale.data,
+            down_global_scale=layer.down_proj_weight_scale_2.data,
+            local_expert_offset=layer.local_expert_offset,
+        )
+
+    @staticmethod
+    def _adopt_kda_experts(layer, kda_experts) -> None:
+        layer.kda_experts = kda_experts
+        layer.set_post_expert_norm(layer.post_expert_norm)
+
+    @staticmethod
+    def _drop_params(layer, names) -> None:
+        for name in names:
+            if name in layer._parameters:
+                del layer._parameters[name]
+            elif hasattr(layer, name):
+                delattr(layer, name)
+
     def _process_weights_for_marlin(self, layer):
+        from sglang.kernels.ops.moe.muse_spark_experts import check_muse_spark_experts
+
+        if layer.kda_experts is not None:
+            return None
+        natives = tuple(native for _, native in self._MARLIN_PARAM_ALIASES)
+        kda_experts = self._pack_kda_experts(layer) if layer.use_kda_experts else None
         for alias, native in self._MARLIN_PARAM_ALIASES:
             setattr(layer, alias, getattr(layer, native))
         result = super().process_weights_after_loading(layer)
+        if kda_experts is not None and check_muse_spark_experts(
+            kda_experts, layer.marlin_reference_output
+        ):
+            self._adopt_kda_experts(layer, kda_experts)
+            self._drop_params(layer, (alias for alias, _ in self._MARLIN_PARAM_ALIASES))
         # Marlin repacks into freshly allocated parameters. Drop the native
         # names so the unpacked originals are freed instead of being kept
         # alive at full size alongside the repacked copies.
-        for _, native in self._MARLIN_PARAM_ALIASES:
-            if native in layer._parameters:
-                del layer._parameters[native]
-            elif hasattr(layer, native):
-                delattr(layer, native)
+        self._drop_params(layer, natives)
+        if layer.use_kda_experts:
+            del kda_experts
+            torch.cuda.empty_cache()
         return result
 
     def process_weights_after_loading(self, layer):

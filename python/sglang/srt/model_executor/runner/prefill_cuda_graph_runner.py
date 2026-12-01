@@ -130,6 +130,7 @@ from sglang.srt.model_loader.utils import resolve_language_model
 from sglang.srt.runtime_context import (
     get_exec,
     get_flags,
+    get_forward,
     get_memory,
     get_parallel,
     get_schedule,
@@ -694,6 +695,13 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         # --- aiter chip info pre-warming (AMD) -------------------------
         maybe_pre_warm_aiter_chip_info()
 
+        bind_projection = vars(model_runner).pop("_projection_startup", None)
+        self._expert_split = (
+            bind_projection(model_runner.attn_backend, self.capture_num_tokens)
+            if bind_projection
+            else None
+        )
+
         # --- capture --------------------------------------------------
         self.device_module.synchronize()
         get_parallel().tp_group.barrier()
@@ -1096,6 +1104,19 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                     "prefix batch has no captured FullCG variant"
                 )
                 variant = _chunked_prefix_variant(captured_n)
+        if (
+            num_tokens == self.max_num_tokens == len(forward_batch.input_ids)
+            and forward_batch.batch_size == 1
+            and forward_batch.forward_mode == ForwardMode.EXTEND
+            and ForwardMode.MIXED
+            not in (
+                forward_batch.global_forward_mode,
+                forward_batch._original_forward_mode,
+            )
+        ):
+            split_key = ShapeKey(num_tokens, variant_label="expert_split")
+            if self.backend.can_run(forward_batch, split_key):
+                return split_key
         return ShapeKey(size=num_tokens, variant_label=variant)
 
     def _create_chunked_prefix_buffers(self) -> _ChunkedPrefixCaptureBuffers:
@@ -1700,6 +1721,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                         self._capture_one_stream()
         finally:
             dp_flags.capturing_prefill_graph = False
+            get_forward().set("sp_active", False)
         if dp_flags.prefill_graph_has_dp_gather:
             logger.info(
                 "Prefill CUDA graph captured a DP gather/scatter; "
@@ -1841,6 +1863,19 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             ),
             post_warmup_hook=post_warmup_hook,
         )
+        if num_tokens == self.max_num_tokens and self._expert_split is not None:
+            key = ShapeKey(num_tokens, variant_label="expert_split")
+            self._init_forward_metadata_for_capture(forward_batch, key)
+            from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.breakable_cuda_graph import (
+                _is_stream_capturing,
+            )
+
+            def split_once():
+                if _is_stream_capturing(self.stream):
+                    forward_batch._expert_split = self._expert_split
+                return run_once()
+
+            self.backend.capture_one(key, split_once)
 
     def load_batch(
         self, forward_batch: ForwardBatch, **kwargs
@@ -2355,8 +2390,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             static_num_tokens = len(static_forward_batch.input_ids)
             raw_num_tokens = self.raw_num_tokens
             shape_key = self._shape_key(static_num_tokens, forward_batch)
-            # The only variants this runner records are chunked-prefix ones.
-            if shape_key.variant_label is not None:
+            if self._capture_chunked_prefix and shape_key.variant_label is not None:
                 self._prepare_chunked_prefix_replay(shape_key, forward_batch)
             # Publish after replay prep, including the chunked-prefix gather
             # above, which also reads the shared tables.

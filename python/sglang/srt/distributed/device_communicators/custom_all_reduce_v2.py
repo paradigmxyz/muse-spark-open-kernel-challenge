@@ -70,8 +70,6 @@ MB = 1024 * 1024
 _ALIGN_BYTES = 1024
 _SEMAPHORE_BYTES = 128
 _MAX_GRAPH_INPUTS = 131072
-# resolved once at import time; explicit constructor sizes take precedence
-_DEFAULT_MAX_SIZE = envs.SGLANG_CUSTOM_ALL_REDUCE_V2_MAX_SIZE_KB.get() * 1024
 # forced per-direction workspace sizes; highest priority, override both the
 # tuned config and explicit constructor sizes (None = not forced)
 _FORCE_PULL_SIZE_KB = envs.SGLANG_FORCE_CUSTOM_ALL_REDUCE_V2_PULL_SIZE_KB.get()
@@ -82,22 +80,26 @@ def _ceil_align(nbytes: int, align: int) -> int:
     return (nbytes + align - 1) // align * align
 
 
-def _allocate_symmetric_memory(nbytes: int, device: torch.device, group: ProcessGroup):
-    from torch._C._distributed_c10d import _SymmetricMemory
+def _allocate_symmetric_memory(
+    nbytes: int, device: torch.device, group: ProcessGroup, *, all_ready=None
+):
+    try:
+        from torch._C._distributed_c10d import _SymmetricMemory
 
-    if torch.__version__ < "2.11.0":
-        import torch.distributed._symmetric_memory as torch_symm_mem
+        if torch.__version__ < "2.11.0":
+            import torch.distributed._symmetric_memory as torch_symm_mem
 
-        torch_symm_mem.enable_symm_mem_for_group(group.group_name)
-    tensor = _SymmetricMemory.empty_strided_p2p(
-        (nbytes,),
-        [1],
-        torch.uint8,
-        device,
-        group.group_name,
-    )
-    symm_mem = _SymmetricMemory.rendezvous(tensor)
-    return tensor, symm_mem
+            torch_symm_mem.enable_symm_mem_for_group(group.group_name)
+        tensor = _SymmetricMemory.empty_strided_p2p(
+            (nbytes,), [1], torch.uint8, device, group.group_name
+        )
+    except Exception:  # noqa: BLE001
+        if all_ready is None:
+            raise
+        tensor = None
+    if all_ready is not None and not all_ready(tensor is not None):
+        return None, None
+    return tensor, _SymmetricMemory.rendezvous(tensor)
 
 
 class AllReduceConfig(NamedTuple):
@@ -107,11 +109,13 @@ class AllReduceConfig(NamedTuple):
 
 
 class CustomAllReduceV2:
+    _pull_workspace: Optional[torch.Tensor] = None
+
     def __init__(
         self,
         group: ProcessGroup,
         device: torch.device,
-        max_size: int = _DEFAULT_MAX_SIZE,
+        max_size: Optional[int] = None,
         *,
         max_pull_size: Optional[int] = None,
         max_push_size: Optional[int] = None,
@@ -139,6 +143,8 @@ class CustomAllReduceV2:
         if not can_use_custom_all_reduce_v2(group=group, device=device):
             return
 
+        if max_size is None:
+            max_size = envs.SGLANG_CUSTOM_ALL_REDUCE_V2_MAX_SIZE_KB.get() * 1024
         self.group = group
         self.device = device
         self.rank = dist.get_rank(group=self.group)
@@ -209,6 +215,7 @@ class CustomAllReduceV2:
             dtype=torch.uint64,
             device=self.device,
         )
+        self._min_gather_bytes = 0
         self._init_workspace()
         self._ipc_manager = IPCManager()
         self._vmm_graph_input_manager = VmmGraphInputManager(
@@ -262,6 +269,33 @@ class CustomAllReduceV2:
         # Deliberately preserve self.config: capacity is not an AR crossover.
         self._init_workspace()
 
+    def reserve_pull_capacity(self, nbytes: int, *, gather_nbytes: int = 0) -> None:
+        current_bytes = max(self.max_pull_size, self._min_gather_bytes)
+        if (
+            self.disabled
+            or not self.pull_enabled
+            or (nbytes <= self.max_pull_size and gather_nbytes <= current_bytes)
+        ):
+            return
+        if _FORCE_PULL_SIZE_KB is not None:
+            return
+        if (
+            self._capture_started
+            or self._graph_mode_allowed
+            or self._graph_counter
+            or self._graph_inputs
+            or torch.cuda.is_current_stream_capturing()
+        ):
+            raise RuntimeError("Reserve pull capacity before CUDA graph capture")
+        torch.cuda.synchronize(self.device)
+        dist.barrier(group=self.group)
+        self.max_pull_size = max(self.max_pull_size, _ceil_align(nbytes, _ALIGN_BYTES))
+        self._min_gather_bytes = max(
+            self._min_gather_bytes, _ceil_align(gather_nbytes, _ALIGN_BYTES)
+        )
+        self.max_size = max(self.max_pull_size, self.max_push_size)
+        self._init_workspace()
+
     def _init_workspace(self) -> None:
         """Slice one symmetric-memory allocation into every shared buffer.
 
@@ -273,7 +307,7 @@ class CustomAllReduceV2:
         cfg = self.config
         push_num_slots = 2 * self.world_size  # 2 phases x world_size peers
         push_bytes = push_num_slots * self.max_push_size
-        pull_bytes = self.max_pull_size  # 0 when the pull half is disabled
+        pull_bytes = max(self.max_pull_size, self._min_gather_bytes)
         sem_bytes = _SEMAPHORE_BYTES * cfg.num_pull_blocks if self.pull_enabled else 0
         total_bytes = push_bytes + pull_bytes + sem_bytes
         pull_offset = push_bytes
@@ -320,11 +354,17 @@ class CustomAllReduceV2:
             mc_workspace=mc_at(0),
         )
         pull_plane = None
+        self._pull_workspace: Optional[torch.Tensor] = None
+        self._pull_base = 0
+        self._pull_multicast_base = mc_at(pull_offset) or 0
         if self.pull_enabled:
+            pull_workspaces = slice_all([self.max_pull_size], pull_offset)
+            self._pull_workspace = slabs[self.rank][pull_offset:sem_offset]
+            self._pull_base = self._pull_workspace.data_ptr()
             pull_plane = PullPlane(
                 self.rank,
                 self.world_size,
-                workspaces=slice_all([pull_bytes], pull_offset),
+                workspaces=pull_workspaces,
                 semaphores=slice_all(
                     [cfg.num_pull_blocks, _SEMAPHORE_BYTES], sem_offset
                 ),
@@ -413,6 +453,25 @@ class CustomAllReduceV2:
         if not self._graph_mode_allowed:
             return self._eager_plan(inp_size, inp.dtype) is not None
         return self._pick_config(inp_size, self._can_use_graph()) is not None
+
+    def blocked_all_reduce_nbytes(self) -> int:
+        if (
+            self.disabled
+            or self.override_algo is not None
+            or self.config.num_mc_blocks is None
+        ):
+            return 0
+        heuristic = self.config.graph if self._can_use_graph() else self.config.eager
+        return heuristic.mc.max_bytes
+
+    def owns_pull_tensor(self, tensor: torch.Tensor) -> bool:
+        if (
+            self._pull_workspace is None
+            or not tensor.is_cuda
+            or tensor.device != self.device
+        ):
+            return False
+        return 0 <= tensor.data_ptr() - self._pull_base < self._pull_workspace.numel()
 
     def _eager_plan(self, nbytes: int, dtype: torch.dtype):
         """The launch an eager all-reduce of this size takes, resolved once."""

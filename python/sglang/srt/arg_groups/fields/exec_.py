@@ -421,6 +421,31 @@ class ExecKernel(msgspec.Struct):
     flashinfer_mla_disable_ragged: A[
         bool, "Not using ragged prefill wrapper when running flashinfer mla"
     ] = False
+    enable_muse_spark_projected_prefill: A[
+        bool,
+        "Enable Muse Spark's sequence-parallel attention projection on supported Hopper prefill graphs.",
+    ] = False
+    enable_muse_spark_fp8_prefill_transport: A[
+        bool,
+        "Exchange prepared FP8 Q/K/V during supported projected prefill.",
+    ] = False
+    enable_muse_spark_fp8_verify: A[
+        bool,
+        "Fuse the Muse Spark target verify QK norm and FA3 E4M3 casts on supported Hopper devices.",
+    ] = False
+    muse_spark_split_experts: A[
+        Literal["off", "serial", "overlap", "chunked"],
+        "Split the Muse Spark wide expert gather on the exact prefill graph; chunked "
+        "also overlaps each pass's reduce-scatter.",
+    ] = "off"
+    enable_muse_spark_expert_rebalance: A[
+        bool,
+        "Share the busiest ranks' routed expert pairs with the least loaded ranks in Muse Spark SP prefill.",
+    ] = False
+    enable_dflash_tree_verify: A[
+        bool,
+        "Verify DFlash drafts as a tree on Hopper FA3 when every TP rank qualifies.",
+    ] = False
     enable_fused_qk_norm_rope: A[
         Optional[bool],
         Arg(

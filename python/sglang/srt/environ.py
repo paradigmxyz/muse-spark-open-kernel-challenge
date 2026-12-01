@@ -2026,6 +2026,15 @@ class Envs:
     SGLANG_ENABLE_MUSE_SPARK_FINALIZE_AR = EnvBool(True)
     # Fuse the unpooler all-gather into the FFN-boundary norm-residual kernel.
     SGLANG_ENABLE_MUSE_SPARK_AG_NORM_FUSION = EnvBool(True)
+    SGLANG_ENABLE_MUSE_SPARK_SP_LOCAL_EXPERTS = EnvBool(False)
+    SGLANG_MUSE_SPARK_CHUNKED_MIN_ROWS = EnvInt(None)
+    # H200 TP8: slower for short appends to long caches, faster from
+    # about 8K query rows; no crossover sweep near this floor.
+    SGLANG_MUSE_SPARK_DENSE_FP8_MIN_QUERY_ROWS = EnvInt(8192)
+    SGLANG_MUSE_SPARK_CHUNKED_PARTS = EnvInt(2)
+    SGLANG_ENABLE_MUSE_SPARK_SP_FULL_ROW_ROUTER = EnvBool(False)
+    SGLANG_MUSE_SPARK_REBALANCE_CAP = EnvInt(8192)  # 72 MiB return inbox.
+    SGLANG_MUSE_SPARK_REBALANCE_EXPERTS = EnvInt(1)
     SGLANG_USE_CUSTOM_ROUTER_SUM = EnvBoolWithAlias(
         False, deprecated_name="SGLANG_USE_TRITON_ROUTER_SUM"
     )

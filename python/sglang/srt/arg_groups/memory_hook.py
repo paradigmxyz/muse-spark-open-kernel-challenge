@@ -264,7 +264,10 @@ def handle_gpu_memory_settings(server_args: Any):
 
     if prefill_cuda_graph_config.bs is None:
         prefill_cuda_graph_config.bs = generate_prefill_cuda_graph_batch_sizes(
-            prefill_cuda_graph_config.max_bs
+            prefill_cuda_graph_config.max_bs,
+            wide_buckets=cfg.enable_muse_spark_projected_prefill
+            and "MuseSparkForConditionalGeneration"
+            in (model_config_of(server_args).hf_config.architectures or ()),
         )
 
     if cuda_graph_config != cfg.cuda_graph_config:

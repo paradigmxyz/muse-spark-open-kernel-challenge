@@ -26,6 +26,13 @@ from sglang.kernels.ops.layernorm.muse_spark_rmsnorm_nvfp4_quant import (
     fused_norm_fp4_quant,
     fused_norm_fp4_quant_static,
 )
+from sglang.kernels.ops.moe.muse_spark_experts import (
+    muse_spark_experts,
+    muse_spark_experts_route,
+    muse_spark_experts_supported,
+    muse_spark_experts_take_pre_norm,
+    set_muse_spark_experts_norm,
+)
 from sglang.kernels.ops.moe.muse_spark_post_expert_finalize_triton import (
     fused_post_expert_norm_weighted_sum,
 )
@@ -85,6 +92,12 @@ class MuseSpark1xFp4Experts(nn.Module):
     post-expert norm.
     """
 
+    use_kda_experts = False
+    kda_experts = None
+    rebalancer = None
+    _kda_pre_norm = None
+    _kda_pre_norm_weight = None
+
     def __init__(
         self,
         *,
@@ -131,6 +144,17 @@ class MuseSpark1xFp4Experts(nn.Module):
 
         capability = get_device_capability() if is_cuda() else None
         self.use_marlin = self.moe_runner_backend.is_marlin()
+        self.use_kda_experts = self.use_marlin and muse_spark_experts_supported(
+            capability=capability,
+            num_experts=num_experts,
+            num_local_experts=num_local_experts,
+            hidden_size=hidden_size,
+            intermediate_size=intermediate_size,
+            top_k=top_k,
+            dtype=self.params_dtype,
+        )
+        self.kda_experts = None
+        self.post_expert_norm = None
         self._sm_major = capability[0] if capability is not None else 0
         if not self.use_marlin and capability is not None and capability < (10, 0):
             raise ValueError(
@@ -237,6 +261,13 @@ class MuseSpark1xFp4Experts(nn.Module):
         weight_first = isinstance(post_expert_norm, MuseSpark1xRMSNormWithInputScale)
         self._post_expert_norm_eps = eps
         self._post_expert_norm_weight_first = weight_first
+        if self.kda_experts is not None:
+            set_muse_spark_experts_norm(
+                self.kda_experts,
+                self._post_expert_norm_weight,
+                eps=eps,
+                weight_first=weight_first,
+            )
         # Rebuild the fused op with the correct eps/weight_first; the old
         # op (wrong form) is discarded so it cannot silently mis-scale.
         if self._fused_finalize_op is not None and (
@@ -517,6 +548,62 @@ class MuseSpark1xFp4Experts(nn.Module):
             has_inactive_prefix_count=expert_map is None,
         ).view(num_tokens, topk, size_k), local_topk_ids
 
+    @torch.no_grad()
+    def _kda_pre_norm_weight_for(
+        self, pre_expert_norm: Optional[nn.Module]
+    ) -> Optional[torch.Tensor]:
+        if self._kda_pre_norm is not pre_expert_norm:
+            from sglang.srt.layers.muse_spark.muse_spark_layers import (
+                MuseSpark1xRMSNorm,
+            )
+
+            weight = None
+            if type(pre_expert_norm) is MuseSpark1xRMSNorm:
+                if muse_spark_experts_take_pre_norm(eps=pre_expert_norm.eps):
+                    weight = pre_expert_norm._get_effective_weight()
+            if weight is not None:
+                weight = weight.detach().float().contiguous()
+            object.__setattr__(self, "_kda_pre_norm", pre_expert_norm)
+            self._kda_pre_norm_weight = weight
+        return self._kda_pre_norm_weight
+
+    def route_early(
+        self,
+        topk_scores: torch.Tensor,
+        topk_ids: torch.Tensor,
+        pre_expert_norm: Optional[nn.Module],
+    ) -> None:
+        if self.kda_experts is None:
+            return
+        if self._post_expert_norm is not self.post_expert_norm:
+            self.set_post_expert_norm(self.post_expert_norm)
+        muse_spark_experts_route(
+            self.kda_experts,
+            topk_ids=topk_ids,
+            topk_weights=topk_scores,
+            pre_norm=self._kda_pre_norm_weight_for(pre_expert_norm) is not None,
+        )
+
+    def marlin_reference_output(
+        self,
+        hidden_states: torch.Tensor,
+        topk_ids: torch.Tensor,
+        topk_scores: torch.Tensor,
+    ) -> torch.Tensor:
+        expert_outputs, local_topk_ids = self._marlin_expert_outputs(
+            hidden_states, topk_scores, topk_ids
+        )
+        return fused_post_expert_norm_weighted_sum(
+            expert_outputs,
+            topk_scores,
+            norm_weight=torch.ones(
+                self.hidden_size, dtype=torch.bfloat16, device=hidden_states.device
+            ),
+            eps=1e-8,
+            weight_first=True,
+            slot_expert_ids=local_topk_ids,
+        )
+
     def _forward_marlin(
         self,
         hidden_states: torch.Tensor,
@@ -524,6 +611,8 @@ class MuseSpark1xFp4Experts(nn.Module):
         topk_ids: torch.Tensor,
         post_expert_norm: Optional[nn.Module],
         pre_expert_norm: Optional[nn.Module] = None,
+        *,
+        before_second_pass=None,
     ) -> torch.Tensor:
         if post_expert_norm is None:
             raise ValueError(
@@ -536,13 +625,25 @@ class MuseSpark1xFp4Experts(nn.Module):
                 "outputs are mis-scaled per expert. Run this checkpoint on "
                 "SM100+ with --moe-runner-backend flashinfer_trtllm instead."
             )
+        if self._post_expert_norm is not post_expert_norm:
+            self.set_post_expert_norm(post_expert_norm)
+        if self.kda_experts is not None:
+            pre_norm_weight = self._kda_pre_norm_weight_for(pre_expert_norm)
+            if pre_expert_norm is not None and pre_norm_weight is None:
+                hidden_states = pre_expert_norm(hidden_states)
+            return muse_spark_experts(
+                self.kda_experts,
+                hidden_states=hidden_states,
+                topk_ids=topk_ids,
+                topk_weights=topk_scores,
+                pre_norm_weight=pre_norm_weight,
+                before_second_pass=before_second_pass,
+            )
         if pre_expert_norm is not None:
             hidden_states = pre_expert_norm(hidden_states)
         expert_outputs, local_topk_ids = self._marlin_expert_outputs(
             hidden_states, topk_scores, topk_ids
         )
-        if self._post_expert_norm is not post_expert_norm:
-            self.set_post_expert_norm(post_expert_norm)
         if self._post_expert_norm_weight is not None:
             return fused_post_expert_norm_weighted_sum(
                 expert_outputs,
@@ -644,6 +745,7 @@ class MuseSpark1xFp4Experts(nn.Module):
         ] = None,
         *,
         ar_workspace: FinalizePushWorkspace | None = None,
+        before_second_pass=None,
     ) -> torch.Tensor:
         if self.use_marlin:
             return self._forward_marlin(
@@ -652,6 +754,7 @@ class MuseSpark1xFp4Experts(nn.Module):
                 topk_ids,
                 post_expert_norm,
                 pre_expert_norm=pre_expert_norm,
+                before_second_pass=before_second_pass,
             )
 
         from flashinfer.fused_moe import trtllm_fp4_block_scale_routed_moe

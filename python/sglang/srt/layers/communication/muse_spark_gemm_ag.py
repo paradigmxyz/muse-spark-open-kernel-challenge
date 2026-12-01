@@ -15,8 +15,9 @@ from typing import TYPE_CHECKING, Optional
 import torch
 
 from sglang.kernels.ops.communication.muse_spark_all_gather import (
-    MAX_TOKENS,
     all_gather,
+    blocked_gather_slot_bytes,
+    projection_max_tokens,
 )
 
 if TYPE_CHECKING:
@@ -42,7 +43,12 @@ def reserve_projection_workspace(comm: Optional[CustomAllReduceV2], n: int) -> N
         and comm.world_size in (4, 8)
         and n in (4096, 8192)
     ):
-        comm.reserve_push_capacity(MAX_TOKENS * n * 2)
+        comm.reserve_push_capacity(
+            max(
+                projection_max_tokens(comm.world_size, n, comm.device) * n * 2,
+                blocked_gather_slot_bytes(comm.world_size, n, comm.device),
+            )
+        )
 
 
 def gemm_local(
@@ -69,3 +75,14 @@ def gemm_ag(
     if out is None:
         out = torch.empty(x.shape[0], weight.shape[0], dtype=x.dtype, device=x.device)
     return all_gather(comm, local, out, b, c)
+
+
+def gemm_ag_blocked(
+    comm: CustomAllReduceV2, x: torch.Tensor, weight: torch.Tensor, block_rows: int
+) -> torch.Tensor:
+    local = gemm_local(comm, x, weight)
+    out = torch.empty(x.shape[0], weight.shape[0], dtype=x.dtype, device=x.device)
+    for start in range(0, x.shape[0], block_rows):
+        stop = start + block_rows
+        all_gather(comm, local[start:stop], out[start:stop])
+    return out

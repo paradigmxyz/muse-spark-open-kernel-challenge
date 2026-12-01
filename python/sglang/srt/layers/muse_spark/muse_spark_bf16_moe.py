@@ -52,6 +52,7 @@ _SWIGLU = 3
 # Precomputed routing skips the routing kernel; the launcher branches on this
 # only for Llama4, so any other value is inert.
 _ROUTING_METHOD_UNUSED = 1
+_FINALIZE_SLOT_IDS_MIN_TOKENS = 0
 
 
 def _trtllm_bf16_moe_supported(device: torch.device) -> bool:
@@ -191,6 +192,11 @@ class MuseSpark1xBf16Experts(nn.Module):
         if not _trtllm_bf16_moe_supported(self.gate_up_proj.device):
             if _triton_bf16_moe_supported(self.gate_up_proj.device):
                 self._triton_runner_config = self._build_triton_runner_config()
+                w13 = self.gate_up_proj.data
+                rows = torch.arange(w13.shape[1], device=w13.device)
+                rows = rows.view(2, -1).T.reshape(-1)
+                for expert in w13:
+                    expert.copy_(expert[rows])
                 self.use_triton = True
             return
         if getattr(self, "use_megamoe", False):
@@ -531,6 +537,7 @@ class MuseSpark1xBf16Experts(nn.Module):
                 router_logits=None,
             ),
             moe_runner_config=self._triton_runner_config,
+            fuse_swiglu_interleaved=True,
         )
 
         weight, eps, weight_first = self._finalize_norm_params(post_expert_norm)
@@ -541,6 +548,11 @@ class MuseSpark1xBf16Experts(nn.Module):
             eps=eps,
             weight_first=weight_first,
             apply_norm=post_expert_norm is not None,
+            slot_expert_ids=(
+                local_topk_ids
+                if hidden_states.shape[0] >= _FINALIZE_SLOT_IDS_MIN_TOKENS
+                else None
+            ),
         ).to(hidden_states.dtype)
 
     @torch.no_grad()
