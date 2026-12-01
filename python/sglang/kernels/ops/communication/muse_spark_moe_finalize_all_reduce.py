@@ -14,6 +14,7 @@ Backends:
 from __future__ import annotations
 
 import logging
+import sys
 from typing import TYPE_CHECKING
 
 import torch
@@ -55,6 +56,35 @@ def _should_use_pdl(num_blocks: int) -> bool:
     )
 
 
+def _finalize_index_metadata(
+    expanded_idx_to_permuted_idx: torch.Tensor | None,
+    slot_expert_ids: torch.Tensor | None,
+    output: torch.Tensor,
+    topk: int,
+) -> tuple[torch.Tensor, bool]:
+    """Borrow routing metadata without constructing token-major identity indices."""
+    identity_rows = slot_expert_ids is not None
+    if identity_rows == (expanded_idx_to_permuted_idx is not None):
+        raise ValueError(
+            "Finalize requires exactly one of expanded_idx_to_permuted_idx "
+            "and slot_expert_ids"
+        )
+    indices = slot_expert_ids if identity_rows else expanded_idx_to_permuted_idx
+    if (
+        indices.dtype != torch.int32
+        or indices.device != output.device
+        or not indices.is_contiguous()
+        or indices.numel() != output.shape[0] * topk
+        or indices.ndim not in (1, 2)
+        or (indices.ndim == 2 and indices.shape != (output.shape[0], topk))
+    ):
+        raise ValueError(
+            "Finalize indices must be contiguous int32 on the output device "
+            "with shape [M, topk] or [M * topk]"
+        )
+    return indices.view(-1), identity_rows
+
+
 def _ar_launch_config(
     num_tokens: int, controller_count: int, cluster_size=None, hidden_dim=4096
 ):
@@ -94,6 +124,10 @@ class FusedPostExpertNormWeightedSumTRTLLM(BaseFusedOp):
     The RMSNorm form is configurable: weight-first (``rms_norm(weight * x)``)
     or standard (``x / rms(x) * weight``). Eps is also configurable so the
     kernel reproduces the same math as the Python ``MuseSpark1xRMSNorm`` modules.
+    Marlin callers may pass ``expanded_idx_to_permuted_idx=None`` and
+    ``slot_expert_ids`` instead: nonnegative IDs select the corresponding
+    token-major row; negative IDs skip it. CuTeDSL only changes row addressing,
+    not normalization, expert order, output rounding, or TP rank reduction.
 
     Args:
         topk: Number of experts per token.
@@ -151,36 +185,56 @@ class FusedPostExpertNormWeightedSumTRTLLM(BaseFusedOp):
         self,
         gemm2_output: torch.Tensor,
         expert_weights: torch.Tensor,
-        expanded_idx_to_permuted_idx: torch.Tensor,
+        expanded_idx_to_permuted_idx: torch.Tensor | None,
         rms_norm_weight: torch.Tensor,
         output: torch.Tensor,
         *,
         ar_workspace: FinalizePushWorkspace | None = None,
+        slot_expert_ids: torch.Tensor | None = None,
     ) -> None:
         """Pure PyTorch fallback for fused finalize + RMSNorm.
 
         Args:
             gemm2_output: Permuted GEMM2 output [total_permuted_tokens, hidden_dim_padded].
             expert_weights: Router weights [num_tokens, topk] or [num_tokens * topk], BF16 or FP32.
-            expanded_idx_to_permuted_idx: Index mapping [num_tokens * topk], int32.
+            expanded_idx_to_permuted_idx: Index mapping [num_tokens * topk], int32,
+                or None for token-major Marlin rows with slot_expert_ids.
                 -1 indicates the expert should be skipped.
             rms_norm_weight: RMSNorm weight [hidden_dim] with 1.0 pre-added.
             output: Output tensor [num_tokens, hidden_dim]. Zeroed by this function.
+            slot_expert_ids: Optional contiguous int32 local expert IDs, whose
+                sign masks token-major rows. Does not materialize an index map.
         """
         topk = self.topk
         hidden_dim = self.hidden_dim
         num_tokens = output.shape[0]
-        idx_2d = expanded_idx_to_permuted_idx.view(num_tokens, topk)
+        if slot_expert_ids is None and expanded_idx_to_permuted_idx is not None:
+            indices, identity_rows = expanded_idx_to_permuted_idx, False
+        else:
+            indices, identity_rows = _finalize_index_metadata(
+                expanded_idx_to_permuted_idx, slot_expert_ids, output, topk
+            )
+        idx_2d = indices.view(num_tokens, topk)
         weights_2d = expert_weights.view(num_tokens, topk).to(torch.float32)
 
         output.zero_()
+        # Marlin's standalone finalize accumulates slots in FP32, rounding only
+        # at the rank-local output boundary before the unchanged TP all-reduce.
+        accumulated = (
+            torch.zeros_like(output, dtype=torch.float32) if identity_rows else output
+        )
         for k in range(topk):
             perm_idx = idx_2d[:, k]  # [num_tokens]
             # No .any() early-out: a host sync here breaks CUDA graph capture;
             # the `valid` mask below already zeroes skipped experts.
             valid = perm_idx >= 0
             # Gather expert output rows
-            gathered = gemm2_output[perm_idx.clamp(min=0)][:, :hidden_dim]
+            if identity_rows:
+                gathered = gemm2_output.view(num_tokens, topk, gemm2_output.shape[1])[
+                    :, k, :hidden_dim
+                ]
+            else:
+                gathered = gemm2_output[perm_idx.clamp(min=0)][:, :hidden_dim]
             w = rms_norm_weight.float()
             if self.weight_first:
                 # Weight-first: rms_norm(weight * x)
@@ -204,8 +258,10 @@ class FusedPostExpertNormWeightedSumTRTLLM(BaseFusedOp):
             w = weights_2d[:, k : k + 1]
             contribution = torch.where(
                 valid.unsqueeze(-1), w * normalized, torch.zeros_like(normalized)
-            ).to(output.dtype)
-            output += contribution
+            ).to(accumulated.dtype)
+            accumulated += contribution
+        if identity_rows:
+            output.copy_(accumulated)
         if ar_workspace is not None:
             torch.distributed.all_reduce(output, group=ar_workspace.group)
 
@@ -213,22 +269,30 @@ class FusedPostExpertNormWeightedSumTRTLLM(BaseFusedOp):
         self,
         gemm2_output: torch.Tensor,
         expert_weights: torch.Tensor,
-        expanded_idx_to_permuted_idx: torch.Tensor,
+        expanded_idx_to_permuted_idx: torch.Tensor | None,
         rms_norm_weight: torch.Tensor,
         output: torch.Tensor,
         *,
         ar_workspace: FinalizePushWorkspace | None = None,
+        slot_expert_ids: torch.Tensor | None = None,
+        compile_only: bool = False,
     ) -> None:
         """CuTeDSL kernel: vectorized unpermute + RMSNorm + weighted accumulate.
 
         Args:
             gemm2_output: Permuted GEMM2 output [total_permuted_tokens, hidden_dim_padded].
             expert_weights: Router weights [num_tokens, topk] or [num_tokens * topk], BF16 or FP32.
-            expanded_idx_to_permuted_idx: Index mapping [num_tokens * topk], int32.
+            expanded_idx_to_permuted_idx: Index mapping [num_tokens * topk], int32,
+                or None when slot_expert_ids supplies the token-major mask.
                 -1 indicates the expert should be skipped.
             rms_norm_weight: RMSNorm weight [hidden_dim] with 1.0 pre-added.
             output: Output tensor [num_tokens, hidden_dim].
             ar_workspace: Optional workspace for all-reduced output.
+            slot_expert_ids: Optional contiguous int32 local expert IDs. Only
+                their sign is used; rows are addressed as token * topk + slot.
+            compile_only: Resolve the exact kernel and AR arguments without
+                launching or communicating, so startup gates can agree on a
+                rank-local host failure before any rank enters the push.
         """
         if ar_workspace is not None and gemm2_output.shape[1] % 8:
             if not ar_workspace.fallback_logged:
@@ -244,8 +308,11 @@ class FusedPostExpertNormWeightedSumTRTLLM(BaseFusedOp):
                 expanded_idx_to_permuted_idx,
                 rms_norm_weight,
                 output,
+                slot_expert_ids=slot_expert_ids,
+                compile_only=compile_only,
             )
-            torch.distributed.all_reduce(output, group=ar_workspace.group)
+            if not compile_only:
+                torch.distributed.all_reduce(output, group=ar_workspace.group)
             return
 
         import cuda.bindings.driver as cuda
@@ -270,6 +337,7 @@ class FusedPostExpertNormWeightedSumTRTLLM(BaseFusedOp):
         if num_tokens == 0:
             return
         threads_per_row = None
+        ar_two_shot = False
         if ar_workspace is not None:
             cluster_size, threads_per_row = _ar_launch_config(
                 num_tokens,
@@ -278,6 +346,16 @@ class FusedPostExpertNormWeightedSumTRTLLM(BaseFusedOp):
                 self.hidden_dim,
             )
             ar_workspace.validate(output, cluster_size)
+            ar_two_shot = ar_workspace.uses_two_shot_fusion(num_tokens)
+            if ar_two_shot and not getattr(ar_workspace, "two_shot_logged", False):
+                print(
+                    f"[muse-finalize] two-shot fused finalize+AR: tokens={num_tokens} "
+                    f"max={ar_workspace.two_shot_max_tokens} cluster={cluster_size} "
+                    f"threads={threads_per_row} multicast={ar_workspace.multicast}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                ar_workspace.two_shot_logged = True
             if not ar_workspace.fusion_logged:
                 logger.info(
                     "Using fused MoE finalize + all-reduce: tokens=%s, capacity=%s, "
@@ -298,14 +376,9 @@ class FusedPostExpertNormWeightedSumTRTLLM(BaseFusedOp):
             expert_weights.dtype
         ]
 
-        assert expanded_idx_to_permuted_idx.dtype == torch.int32, (
-            f"expanded_idx_to_permuted_idx must be int32, got "
-            f"{expanded_idx_to_permuted_idx.dtype}"
+        idx_flat, identity_rows = _finalize_index_metadata(
+            expanded_idx_to_permuted_idx, slot_expert_ids, output, self.topk
         )
-        assert expanded_idx_to_permuted_idx.is_contiguous(), (
-            "expanded_idx_to_permuted_idx must be contiguous"
-        )
-        idx_flat = expanded_idx_to_permuted_idx.view(-1)
 
         torch_stream = torch.cuda.current_stream()
         stream = cuda.CUstream(torch_stream.cuda_stream)
@@ -328,6 +401,8 @@ class FusedPostExpertNormWeightedSumTRTLLM(BaseFusedOp):
             ar_controller_count=ar_workspace.controller_count
             if ar_workspace is not None
             else 0,
+            identity_rows=identity_rows,
+            ar_two_shot=ar_two_shot,
         )
 
         gemm2_ptr = make_ptr(cutlass_dtype, gemm2_output.data_ptr())
@@ -335,6 +410,9 @@ class FusedPostExpertNormWeightedSumTRTLLM(BaseFusedOp):
         idx_ptr = make_ptr(Int32, idx_flat.data_ptr())
         rmsw_ptr = make_ptr(cutlass_dtype, rms_norm_weight.data_ptr())
         out_ptr = make_ptr(cutlass_dtype, output.data_ptr())
+        ar_arguments = None if ar_workspace is None else ar_workspace.arguments()
+        if compile_only:
+            return
 
         compiled_kernel(
             gemm2_ptr,
@@ -344,19 +422,22 @@ class FusedPostExpertNormWeightedSumTRTLLM(BaseFusedOp):
             out_ptr,
             Int32(num_tokens),
             stream,
-            None if ar_workspace is None else ar_workspace.arguments(),
+            ar_arguments,
         )
 
     def _helion_eligible(
         self,
         gemm2_output: torch.Tensor,
         expert_weights: torch.Tensor,
-        expanded_idx_to_permuted_idx: torch.Tensor,
+        expanded_idx_to_permuted_idx: torch.Tensor | None,
         rms_norm_weight: torch.Tensor,
         output: torch.Tensor,
         *,
         ar_workspace: FinalizePushWorkspace | None = None,
+        slot_expert_ids: torch.Tensor | None = None,
     ) -> bool:
+        if slot_expert_ids is not None:
+            return False
         from sglang.kernels.jit.utils.helion_runtime import helion_supported
 
         return (
@@ -380,13 +461,19 @@ class FusedPostExpertNormWeightedSumTRTLLM(BaseFusedOp):
         self,
         gemm2_output: torch.Tensor,
         expert_weights: torch.Tensor,
-        expanded_idx_to_permuted_idx: torch.Tensor,
+        expanded_idx_to_permuted_idx: torch.Tensor | None,
         rms_norm_weight: torch.Tensor,
         output: torch.Tensor,
         *,
         ar_workspace: FinalizePushWorkspace | None = None,
+        slot_expert_ids: torch.Tensor | None = None,
     ) -> None:
         """Run Helion finalize, then a separate AR when delegated by the model."""
+        if slot_expert_ids is not None:
+            raise ValueError(
+                "Helion finalize does not support identity rows (slot_expert_ids); "
+                "use CuTeDSL or native finalize"
+            )
 
         from sglang.kernels.jit.utils.helion_runtime import (
             run_pinned_helion,

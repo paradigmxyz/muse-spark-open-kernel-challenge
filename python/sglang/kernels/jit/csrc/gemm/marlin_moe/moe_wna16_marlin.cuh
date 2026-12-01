@@ -866,6 +866,14 @@ void marlin_mm(
   }
 
   host::RuntimeDeviceCheck(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, max_shared_mem));
+#ifdef SGL_MARLIN_MOE_USE_PDL
+  // Same grid and arguments; the kernel waits on its predecessor before reading memory.
+  host::LaunchKernel(dim3(blocks), dim3(num_threads), stream, max_shared_mem).enable_pdl(true)(
+      kernel, A_ptr, B_ptr, C_ptr, C_tmp_ptr, bias_ptr, s_ptr, s2_ptr, zp_ptr, g_idx_ptr,
+      sorted_token_ids_ptr, expert_ids_ptr, num_tokens_past_padded_ptr, topk_weights_ptr, top_k,
+      mul_topk_weights, is_ep, num_groups, prob_m, prob_n, prob_k, locks, has_bias, use_atomic_add,
+      use_fp32_reduce, max_shared_mem);
+#else
   // clang-format off
   kernel<<<blocks, num_threads, max_shared_mem, stream>>>(
       A_ptr, B_ptr, C_ptr, C_tmp_ptr, bias_ptr, s_ptr, s2_ptr, zp_ptr, g_idx_ptr,
@@ -873,6 +881,7 @@ void marlin_mm(
       topk_weights_ptr, top_k, mul_topk_weights, is_ep, num_groups, prob_m,
       prob_n, prob_k, locks, has_bias, use_atomic_add, use_fp32_reduce, max_shared_mem);
   // clang-format on
+#endif
 }
 
 #endif

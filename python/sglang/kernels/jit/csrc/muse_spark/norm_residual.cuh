@@ -10,6 +10,8 @@
  * alpha / beta: [H] or [1] fp32 residual gates, null when ungated.
  */
 
+#pragma once
+
 #include <sgl_kernel/tensor.h>
 #include <sgl_kernel/utils.h>
 
@@ -65,6 +67,17 @@ SGL_DEVICE fp32x2_t round_bf16(fp32x2_t v) {
   return cast<fp32x2_t>(cast<bf16x2_t>(v));
 }
 
+struct DirectBranch {
+  const bf16_t* data;
+
+  template <typename Vec>
+  SGL_DEVICE Vec load(int64_t index) const {
+    Vec value;
+    value.load(data, index);
+    return value;
+  }
+};
+
 }  // namespace device::norm_residual
 
 // One CTA per row; the row stays in registers across both RMS reductions.
@@ -74,14 +87,13 @@ SGL_DEVICE fp32x2_t round_bf16(fp32x2_t v) {
 template <
     int64_t kHidden,
     int kNumThreads,
-    bool kUsePDL,
     bool kPrefetchWeights,
     bool kPostNormIsInputScale,
     bool kHasRouter,
     bool kPostWeight,
-    bool kGate>
-__global__ void __launch_bounds__(kNumThreads)
-    muse_spark_norm_residual_kernel(const __grid_constant__ NormResidualParams params) {
+    bool kGate,
+    typename BranchReader>
+SGL_DEVICE void norm_residual_row(const NormResidualParams& params, int row, BranchReader reader) {
   using namespace device;
   using namespace device::norm_residual;
 
@@ -93,8 +105,7 @@ __global__ void __launch_bounds__(kNumThreads)
   using BF16Vec = AlignedVector<bf16x2_t, kPairs>;
   using F32Vec = AlignedVector<fp32x2_t, kFPairs>;
 
-  const int64_t base = static_cast<int64_t>(blockIdx.x) * kHidden;
-  const auto branch = static_cast<const bf16_t*>(params.branch) + base;
+  const int64_t base = static_cast<int64_t>(row) * kHidden;
   const auto stream = static_cast<const fp32_t*>(params.stream) + base;
   const auto out = static_cast<bf16_t*>(params.output) + base;
   const auto new_stream = static_cast<fp32_t*>(params.new_stream) + base;
@@ -118,14 +129,11 @@ __global__ void __launch_bounds__(kNumThreads)
   F32Vec alpha_pf[kPreSlots][kFParts], beta_pf[kPreSlots][kFParts];
   BF16Vec pre_w_pf[kPreSlots];
 
-  PDLWaitPrimary<kUsePDL>();
-
   float sum_sq = 0.0f;
 #pragma unroll
   for (int p = 0; p < kPacks; ++p) {
     const int idx = threadIdx.x + p * kNumThreads;
-    BF16Vec branch_v;
-    branch_v.load(branch, idx);
+    const BF16Vec branch_v = reader.template load<BF16Vec>(base / kVec + idx);
 #pragma unroll
     for (int j = 0; j < kFParts; ++j)
       stream_v[p][j].load(stream, idx * kFParts + j);
@@ -268,7 +276,29 @@ __global__ void __launch_bounds__(kNumThreads)
     }
   }
 
-  PDLTriggerSecondary<kUsePDL>();
+}
+
+template <
+    int64_t kHidden,
+    int kNumThreads,
+    bool kUsePDL,
+    bool kPrefetchWeights,
+    bool kPostNormIsInputScale,
+    bool kHasRouter,
+    bool kPostWeight,
+    bool kGate>
+__global__ void __launch_bounds__(kNumThreads)
+    muse_spark_norm_residual_kernel(const __grid_constant__ NormResidualParams params) {
+  device::PDLWaitPrimary<kUsePDL>();
+  norm_residual_row<
+      kHidden,
+      kNumThreads,
+      kPrefetchWeights,
+      kPostNormIsInputScale,
+      kHasRouter,
+      kPostWeight,
+      kGate>(params, blockIdx.x, device::norm_residual::DirectBranch{static_cast<const bf16_t*>(params.branch)});
+  device::PDLTriggerSecondary<kUsePDL>();
 }
 
 // Multi-CTA path partitions each row and exchanges FP32 partials through DSM.
@@ -608,6 +638,85 @@ __global__ void __launch_bounds__(kNumThreads)
     }
   }
 }
+
+// The same register-resident row reduction, without a residual or second norm.
+template <int64_t kHidden, int kNumThreads, bool kUsePDL>
+__global__ void __launch_bounds__(kNumThreads) muse_spark_rmsnorm_kernel(
+    const bf16_t* input, const bf16_t* weight, bf16_t* output, float eps) {
+  using namespace device;
+  constexpr int kVec = device::norm_residual::kVec;
+  constexpr int kPairs = kVec / 2;
+  constexpr int kPacks = kHidden / (kNumThreads * kVec);
+  static_assert(kHidden % (kNumThreads * kVec) == 0);
+  using Vec = AlignedVector<bf16x2_t, kPairs>;
+  __shared__ float scratch[kNumThreads / kWarpThreads];
+  fp32x2_t values[kPacks][kPairs];
+  fp32x2_t weights[kPacks][kPairs];
+  const int64_t base = int64_t(blockIdx.x) * kHidden;
+  PDLWaitPrimary<kUsePDL>();
+  float sum_sq = 0.0f;
+#pragma unroll
+  for (int p = 0; p < kPacks; ++p) {
+    const int idx = threadIdx.x + p * kNumThreads;
+    Vec x, w;
+    x.load(input + base, idx);
+    if (weight != nullptr) w.load(weight, idx);
+#pragma unroll
+    for (int q = 0; q < kPairs; ++q) {
+      const auto v = cast<fp32x2_t>(x[q]);
+      values[p][q] = v;
+      if (weight != nullptr) weights[p][q] = cast<fp32x2_t>(w[q]);
+      sum_sq = fmaf(v.x, v.x, sum_sq);
+      sum_sq = fmaf(v.y, v.y, sum_sq);
+    }
+  }
+  sum_sq = cta::reduce_sum<kNumThreads>(sum_sq, scratch);
+  const float rstd = math::rsqrt(sum_sq / kHidden + eps);
+#pragma unroll
+  for (int p = 0; p < kPacks; ++p) {
+    Vec out;
+#pragma unroll
+    for (int q = 0; q < kPairs; ++q) {
+      auto v = values[p][q];
+      v.x *= rstd;
+      v.y *= rstd;
+      if (weight != nullptr) {
+        v.x *= weights[p][q].x;
+        v.y *= weights[p][q].y;
+      }
+      out[q] = cast<bf16x2_t>(v);
+    }
+    out.store(output + base, threadIdx.x + p * kNumThreads);
+  }
+  PDLTriggerSecondary<kUsePDL>();
+}
+
+template <int64_t kHidden, int kNumThreads, bool kUsePDL>
+struct MuseSparkRMSNorm {
+  static void run(
+      tvm::ffi::TensorView input,
+      tvm::ffi::Optional<tvm::ffi::TensorView> weight,
+      tvm::ffi::TensorView output,
+      double eps) {
+    using namespace host;
+    auto M = SymbolicSize{"num_tokens"};
+    auto device = SymbolicDevice{};
+    device.set_options<kDLCUDA>();
+    TensorMatcher({M, kHidden}).with_dtype<bf16_t>().with_device(device).verify(input);
+    TensorMatcher({M, kHidden}).with_dtype<bf16_t>().with_device(device).verify(output);
+    if (weight.has_value()) {
+      TensorMatcher({kHidden}).with_dtype<bf16_t>().with_device(device).verify(weight.value());
+    }
+    const auto rows = M.unwrap();
+    if (rows == 0) return;
+    LaunchKernel(rows, kNumThreads, device.unwrap()).enable_pdl(kUsePDL)(
+        muse_spark_rmsnorm_kernel<kHidden, kNumThreads, kUsePDL>,
+        static_cast<const bf16_t*>(input.data_ptr()),
+        weight.has_value() ? static_cast<const bf16_t*>(weight.value().data_ptr()) : nullptr,
+        static_cast<bf16_t*>(output.data_ptr()),
+        static_cast<float>(eps));
+  }
+};
 
 template <
     int64_t kHidden,

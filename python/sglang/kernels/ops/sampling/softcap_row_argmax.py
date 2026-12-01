@@ -5,6 +5,8 @@ import triton
 import triton.language as tl
 from triton.language.extra import libdevice
 
+from sglang.kernels.ops.speculative.row_argmax import _argmax_pair
+
 
 @triton.jit
 def _softcap_row_argmax_kernel(
@@ -27,12 +29,8 @@ def _softcap_row_argmax_kernel(
         x = libdevice.tanh(x)
         x = x * softcapping_value
         x = tl.where(mask, x, -float("inf"))
-        block_val, block_idx = tl.max(
-            x, axis=0, return_indices=True, return_indices_tie_break_left=True
-        )
-        take = block_val > best_val
-        best_idx = tl.where(take, start + block_idx, best_idx)
-        best_val = tl.where(take, block_val, best_val)
+        block_val, block_idx = tl.reduce((x, cols), 0, _argmax_pair)
+        best_val, best_idx = _argmax_pair(best_val, best_idx, block_val, block_idx)
     tl.store(out_ptr + row * 2, best_val)
     tl.store(out_ptr + row * 2 + 1, (best_idx + col_offset).to(tl.float32))
 

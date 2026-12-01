@@ -1,7 +1,9 @@
 """DFLASH spec-v2 overlap scheduling data structures."""
 
 import contextlib
-from dataclasses import dataclass
+import logging
+import threading
+from dataclasses import dataclass, field
 from typing import List, Optional
 
 import torch
@@ -14,7 +16,111 @@ from sglang.srt.runtime_context import get_spec
 from sglang.srt.speculative.spec_info import SpecInput, SpecInputType
 from sglang.srt.utils.common import is_pin_memory_available
 
+logger = logging.getLogger(__name__)
+
 _OVERLAP_PLAN_STREAMS: dict[str, torch.cuda.Stream] = {}
+_PREPARE_LENGTH_BUFFER_RING_SIZE = 4
+_PREPARE_LENGTH_BUFFER_LOCK = threading.Lock()
+# These private ownership APIs are absent in some supported PyTorch versions.
+_PREPARE_LENGTH_BUFFER_OWNERSHIP_AVAILABLE = all(
+    callable(getattr(torch._C, name, None))
+    for name in ("_storage_id", "_storage_Use_Count")
+)
+if not _PREPARE_LENGTH_BUFFER_OWNERSHIP_AVAILABLE:
+    logger.warning(
+        "DFLASH prepare scratch ring disabled: private PyTorch APIs "
+        "torch._C._storage_id and torch._C._storage_Use_Count are not both "
+        "callable; using private buffers."
+    )
+
+
+@dataclass
+class _PrepareLengthBufferSlot:
+    tensor: torch.Tensor
+    completion: Optional[torch.cuda.Event] = None
+    pending: bool = False
+
+    def available(self) -> bool:
+        # Count StorageImpl owners, not Python tensor references: detached/data
+        # aliases need not retain the tensor from which they were derived.
+        storage_id = torch._C._storage_id(self.tensor)
+        return (
+            not self.pending
+            and torch._C._storage_Use_Count(storage_id) == 1
+            and (self.completion is None or self.completion.query())
+        )
+
+
+@dataclass
+class _PrepareLengthBufferRing:
+    slots: list[Optional[_PrepareLengthBufferSlot]] = field(
+        default_factory=lambda: [None] * _PREPARE_LENGTH_BUFFER_RING_SIZE
+    )
+    next_slot: int = 0
+
+
+_PREPARE_LENGTH_BUFFER_RINGS: dict[
+    tuple[torch.device, Optional[torch.cuda.Stream], str, torch.dtype, bool],
+    _PrepareLengthBufferRing,
+] = {}
+
+
+def _borrow_prepare_length_buffer(
+    bs: int,
+    device: torch.device,
+    stream: Optional[torch.cuda.Stream],
+    name: str,
+    dtype: torch.dtype,
+    buffer_device: torch.device,
+    pin_memory: bool,
+) -> tuple[torch.Tensor, Optional[_PrepareLengthBufferSlot]]:
+    if not _PREPARE_LENGTH_BUFFER_OWNERSHIP_AVAILABLE:
+        return (
+            torch.empty(
+                (max(bs, 32),),
+                dtype=dtype,
+                device=buffer_device,
+                pin_memory=pin_memory,
+            ),
+            None,
+        )
+    # Retain the stream itself; a recycled stream handle must not inherit a ring.
+    key = (device, stream, name, dtype, pin_memory)
+    with _PREPARE_LENGTH_BUFFER_LOCK:
+        ring = _PREPARE_LENGTH_BUFFER_RINGS.get(key)
+        if ring is None:
+            ring = _PrepareLengthBufferRing()
+            _PREPARE_LENGTH_BUFFER_RINGS[key] = ring
+        for offset in range(_PREPARE_LENGTH_BUFFER_RING_SIZE):
+            index = (ring.next_slot + offset) % _PREPARE_LENGTH_BUFFER_RING_SIZE
+            slot = ring.slots[index]
+            if slot is not None and not slot.available():
+                continue
+            if slot is None or slot.tensor.numel() < bs:
+                capacity = max(bs, 32, 0 if slot is None else slot.tensor.numel() * 2)
+                slot = _PrepareLengthBufferSlot(
+                    torch.empty(
+                        (capacity,),
+                        dtype=dtype,
+                        device=buffer_device,
+                        pin_memory=pin_memory,
+                    )
+                )
+                ring.slots[index] = slot
+            ring.next_slot = (index + 1) % _PREPARE_LENGTH_BUFFER_RING_SIZE
+            # A distinct TensorImpl makes every borrower visible to the storage
+            # ownership count, including views that escape into ScheduleBatch.
+            return slot.tensor.detach(), slot
+
+    return (
+        torch.empty(
+            (max(bs, 32),),
+            dtype=dtype,
+            device=buffer_device,
+            pin_memory=pin_memory,
+        ),
+        None,
+    )
 
 
 def _get_overlap_plan_stream(
@@ -51,6 +157,15 @@ class DFlashDraftInputV2(SpecInput):
     _prepare_nxt_kv_lens_cpu_buf: Optional[torch.Tensor] = None
     _prepare_cur_kv_lens_gpu_buf: Optional[torch.Tensor] = None
     _prepare_nxt_kv_lens_gpu_buf: Optional[torch.Tensor] = None
+    _prepare_length_buffer_slots: tuple[_PrepareLengthBufferSlot, ...] = field(
+        default=(), init=False, repr=False
+    )
+    _prepare_length_buffer_stream: Optional[torch.cuda.Stream] = field(
+        default=None, init=False, repr=False
+    )
+    _prepare_capture_length_buffers: Optional[dict] = field(
+        default=None, init=False, repr=False
+    )
 
     # Filled by scheduler after dispatch.
     future_indices: Optional[torch.Tensor] = None
@@ -64,42 +179,82 @@ class DFlashDraftInputV2(SpecInput):
         self.num_tokens_for_logprob_per_req = 1
 
     def _ensure_prepare_length_buffers(
-        self, bs: int, device: torch.device | str
+        self,
+        bs: int,
+        device: torch.device | str,
+        stream: Optional[torch.cuda.Stream] = None,
     ) -> None:
-        pin_memory = is_pin_memory_available(device)
-
-        def needs_cpu_alloc(buf: Optional[torch.Tensor]) -> bool:
-            return buf is None or buf.numel() < bs
-
-        def needs_gpu_alloc(buf: Optional[torch.Tensor]) -> bool:
-            return buf is None or buf.numel() < bs or str(buf.device) != str(device)
-
-        def grown_capacity(buf: Optional[torch.Tensor]) -> int:
-            current = 0 if buf is None else int(buf.numel())
-            return max(bs, 32, current * 2 if current > 0 else 0)
-
-        # The three CPU scratch buffers grow together; capacity is the only
-        # invariant (batch is int64 non-pinned, cur/nxt are int32 pinned).
-        if needs_cpu_alloc(self._prepare_batch_seq_lens_cpu_buf):
-            capacity = grown_capacity(self._prepare_batch_seq_lens_cpu_buf)
-            self._prepare_batch_seq_lens_cpu_buf = torch.empty(
-                (capacity,), dtype=torch.int64, device="cpu"
+        device = torch.device(device)
+        is_cuda = device.type == "cuda"
+        device_ctx = torch.cuda.device(device) if is_cuda else contextlib.nullcontext()
+        with device_ctx:
+            if is_cuda:
+                device = torch.device("cuda", torch.cuda.current_device())
+                stream = stream if stream is not None else torch.cuda.current_stream()
+            elif device.type == "cpu":
+                device = torch.device("cpu")
+                stream = None
+            stream_ctx = (
+                torch.cuda.stream(stream) if is_cuda else contextlib.nullcontext()
             )
-            self._prepare_cur_kv_lens_cpu_buf = torch.empty(
-                (capacity,), dtype=torch.int32, device="cpu", pin_memory=pin_memory
-            )
-            self._prepare_nxt_kv_lens_cpu_buf = torch.empty(
-                (capacity,), dtype=torch.int32, device="cpu", pin_memory=pin_memory
-            )
+            with stream_ctx:
+                capturing = is_cuda and torch.cuda.is_current_stream_capturing()
+                pin_memory = is_pin_memory_available(device)
+                cpu = torch.device("cpu")
+                specs = (
+                    ("_prepare_batch_seq_lens_cpu_buf", torch.int64, cpu, False),
+                    ("_prepare_cur_kv_lens_cpu_buf", torch.int32, cpu, pin_memory),
+                    ("_prepare_nxt_kv_lens_cpu_buf", torch.int32, cpu, pin_memory),
+                    ("_prepare_cur_kv_lens_gpu_buf", torch.int32, device, False),
+                    ("_prepare_nxt_kv_lens_gpu_buf", torch.int32, device, False),
+                )
+                self._prepare_length_buffer_slots = ()
+                self._prepare_length_buffer_stream = None if capturing else stream
+                if capturing:
+                    if self._prepare_capture_length_buffers is None:
+                        self._prepare_capture_length_buffers = {}
+                    history = self._prepare_capture_length_buffers.setdefault(
+                        (device, stream, pin_memory), []
+                    )
+                    buffers = history[-1] if history else None
+                    if buffers is None or buffers[0].numel() < bs:
+                        current = 0 if buffers is None else buffers[0].numel()
+                        capacity = max(bs, 32, current * 2)
+                        buffers = tuple(
+                            torch.empty(
+                                (capacity,),
+                                dtype=dtype,
+                                device=buffer_device,
+                                pin_memory=pinned,
+                            )
+                            for _, dtype, buffer_device, pinned in specs
+                        )
+                        # Earlier captures can still reference an older capacity.
+                        history.append(buffers)
+                    for (name, _, _, _), buf in zip(specs, buffers):
+                        setattr(self, name, buf)
+                else:
+                    slots = []
+                    for name, dtype, buffer_device, pinned in specs:
+                        buf, slot = _borrow_prepare_length_buffer(
+                            bs, device, stream, name, dtype, buffer_device, pinned
+                        )
+                        setattr(self, name, buf)
+                        if slot is not None:
+                            slots.append(slot)
+                    self._prepare_length_buffer_slots = tuple(slots)
 
-        if needs_gpu_alloc(self._prepare_cur_kv_lens_gpu_buf):
-            capacity = grown_capacity(self._prepare_cur_kv_lens_gpu_buf)
-            self._prepare_cur_kv_lens_gpu_buf = torch.empty(
-                (capacity,), dtype=torch.int32, device=device
-            )
-            self._prepare_nxt_kv_lens_gpu_buf = torch.empty(
-                (capacity,), dtype=torch.int32, device=device
-            )
+    def _record_prepare_length_buffer_completion(self) -> None:
+        if (
+            self._prepare_length_buffer_stream is None
+            or not self._prepare_length_buffer_slots
+        ):
+            return
+        completion = torch.cuda.Event()
+        completion.record(self._prepare_length_buffer_stream)
+        for slot in self._prepare_length_buffer_slots:
+            slot.completion = completion
+            slot.pending = False
 
     @classmethod
     def create_idle_input(cls, device: torch.device) -> "DFlashDraftInputV2":
@@ -120,7 +275,21 @@ class DFlashDraftInputV2(SpecInput):
         lags by one iteration; keep it separate from the reserved upper bound that backs
         the overallocated mapping.
         """
-        plan_stream, plan_stream_ctx = _get_overlap_plan_stream(batch.device)
+        device = torch.device(batch.device)
+        device_ctx = (
+            torch.cuda.device(device)
+            if device.type == "cuda"
+            else contextlib.nullcontext()
+        )
+        with device_ctx:
+            if device.type == "cuda":
+                device = torch.device("cuda", torch.cuda.current_device())
+            plan_stream, plan_stream_ctx = _get_overlap_plan_stream(device)
+            caller_stream = (
+                torch.get_device_module(device).current_stream()
+                if plan_stream is not None
+                else None
+            )
 
         bs = batch.batch_size()
         if bs == 0:
@@ -128,7 +297,7 @@ class DFlashDraftInputV2(SpecInput):
 
         batch.maybe_evict_swa()
 
-        self._ensure_prepare_length_buffers(bs, batch.device)
+        self._ensure_prepare_length_buffers(bs, device, stream=plan_stream)
         assert self._prepare_batch_seq_lens_cpu_buf is not None
         assert self._prepare_cur_kv_lens_cpu_buf is not None
         assert self._prepare_nxt_kv_lens_cpu_buf is not None
@@ -178,10 +347,6 @@ class DFlashDraftInputV2(SpecInput):
         self.max_top_k = max(max_top_k, 1)
         self.uniform_top_k_value = uniform_top_k_value if uniform_top_k else None
 
-        caller_stream = None
-        if plan_stream is not None:
-            caller_stream = torch.get_device_module(batch.device).current_stream()
-
         with plan_stream_ctx:
             if plan_stream is not None and caller_stream is not None:
                 # `batch.seq_lens`, `batch.req_pool_indices`, and related tensors may
@@ -191,21 +356,29 @@ class DFlashDraftInputV2(SpecInput):
 
             cur_kv_lens = self._prepare_cur_kv_lens_gpu_buf[:bs]
             nxt_kv_lens = self._prepare_nxt_kv_lens_gpu_buf[:bs]
-            cur_kv_lens.copy_(cur_kv_lens_cpu_t, non_blocking=True)
-            nxt_kv_lens.copy_(nxt_kv_lens_cpu_t, non_blocking=True)
+            if self._prepare_length_buffer_stream is not None:
+                for slot in self._prepare_length_buffer_slots:
+                    slot.pending = True
+            try:
+                cur_kv_lens.copy_(cur_kv_lens_cpu_t, non_blocking=True)
+                nxt_kv_lens.copy_(nxt_kv_lens_cpu_t, non_blocking=True)
 
-            alloc_for_spec_decode(
-                batch.tree_cache,
-                batch.req_to_token_pool,
-                reqs=batch.reqs,
-                req_pool_indices=batch.req_pool_indices,
-                cur_kv_lens=cur_kv_lens,
-                cur_kv_lens_cpu=cur_kv_lens_cpu_t,
-                nxt_kv_lens=nxt_kv_lens,
-                nxt_kv_lens_cpu=nxt_kv_lens_cpu_t,
-                num_needed_tokens=num_needed_tokens,
-                batch=batch,
-            )
+                alloc_for_spec_decode(
+                    batch.tree_cache,
+                    batch.req_to_token_pool,
+                    reqs=batch.reqs,
+                    req_pool_indices=batch.req_pool_indices,
+                    cur_kv_lens=cur_kv_lens,
+                    cur_kv_lens_cpu=cur_kv_lens_cpu_t,
+                    nxt_kv_lens=nxt_kv_lens,
+                    nxt_kv_lens_cpu=nxt_kv_lens_cpu_t,
+                    num_needed_tokens=num_needed_tokens,
+                    batch=batch,
+                )
+            finally:
+                # Stream ordering does not stop CPU writes racing pinned H2D DMA,
+                # including copies already queued when KV allocation raises.
+                self._record_prepare_length_buffer_completion()
         if caller_stream is not None:
             # Enqueue the dependency on the caller's stream, not inside the
             # plan-stream context, so forward work cannot observe partially

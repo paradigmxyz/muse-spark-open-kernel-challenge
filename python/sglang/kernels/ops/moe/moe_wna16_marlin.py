@@ -23,6 +23,7 @@ def _jit_moe_wna16_marlin_module(
     expert_ids_are_sorted: bool = False,
     zero_inactive_output: bool = False,
     has_inactive_prefix_count: bool = False,
+    use_pdl: bool = False,
 ) -> Module:
     args = make_cpp_args(
         dtype,
@@ -32,10 +33,13 @@ def _jit_moe_wna16_marlin_module(
         zero_inactive_output,
         has_inactive_prefix_count,
     )
+    # PDL changes only the launch, so it is a build flag rather than a template argument.
     return load_jit(
         "moe_wna16_marlin",
         *args,
+        *(("pdl",) if use_pdl else ()),
         cuda_files=["gemm/marlin_moe/moe_wna16_marlin.cuh"],
+        extra_cuda_cflags=["-DSGL_MARLIN_MOE_USE_PDL"] if use_pdl else None,
         cuda_wrappers=[
             (
                 "moe_wna16_marlin_gemm",
@@ -82,6 +86,7 @@ def moe_wna16_marlin_gemm(
     expert_ids_are_sorted: bool = False,
     zero_inactive_output: bool = False,
     has_inactive_prefix_count: bool = False,
+    use_pdl: bool = False,
 ) -> torch.Tensor:
     """Project routes, preserving inactive rows in a caller-provided output.
 
@@ -95,6 +100,8 @@ def moe_wna16_marlin_gemm(
     ``has_inactive_prefix_count`` additionally certifies that a supporting
     producer wrote an aligned int32 pair ``[padded_tokens, inactive_blocks]``
     for these tables and this block size. It is ignored outside sorted non-EP.
+    ``use_pdl`` launches with programmatic stream serialization; the kernel
+    waits on its predecessor before any global access, so results are unchanged.
     """
     device = a.device
 
@@ -171,6 +178,7 @@ def moe_wna16_marlin_gemm(
         expert_ids_are_sorted and not is_ep,
         zero_inactive_output,
         has_inactive_prefix_count and expert_ids_are_sorted and not is_ep,
+        use_pdl,
     )
     module.moe_wna16_marlin_gemm(
         a,

@@ -1,7 +1,6 @@
 // bf16 all-gather of a [M, N / world] column slice into [M, N] (+ b) (+ c),
-// through the CustomAllReduceV2 push workspace (same phase / Lamport protocol
-// as all_reduce_1shot_push). Each rank multicast-stores its slice into every
-// peer's workspace, then spins its full rows together. Any TP world size.
+// through the CustomAllReduceV2 push workspace. The shared phase counters are
+// unchanged, but readiness lives outside the raw BF16 payload.
 #include <sgl_kernel/tensor.h>
 #include <sgl_kernel/utils.h>
 
@@ -15,8 +14,12 @@
 #include <tvm/ffi/extra/stl.h>
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
+#include <limits>
 #include <optional>
+
+#include "gather_transport.cuh"
 
 namespace sglang {
 
@@ -25,15 +28,16 @@ namespace muse_all_gather {
 using device::distributed::Counter;
 
 constexpr uint32_t kBlock = 128;
-constexpr uint32_t kVec = 16 / sizeof(bf16_t);  // 8 bf16 (16B) per thread
+constexpr uint32_t kVec = muse_gather::kVec;
 
 template <uint32_t kWorld>
 struct Params {
+  std::array<uint8_t*, device::distributed::kMaxWorldSize> ws_peers;
   uint8_t* ws_local;      // LOCAL VA of the push workspace base (poll + reset)
-  uint8_t* ws_mc;         // multicast VA of the push workspace base (push)
   Counter* counter;       // per-block phase counters
   uint32_t num_counters;  // PushPlane::num_blocks
   uint32_t half_bytes;    // world_size * slot_bytes
+  uint32_t ready_offset;  // fixed readiness tail within each half
   uint32_t rank;
   const bf16_t* local;  // [M, N / world]
   const bf16_t* b;      // [M, N] or null
@@ -42,7 +46,7 @@ struct Params {
   uint32_t num_rows;
 };
 
-// Slot layout inside a phase half: dense [world][M][N / world] bf16.
+// Payload prefix inside a phase half: dense [world][M][N / world] bf16.
 template <uint32_t N, uint32_t kWorld, bool kHasB, bool kHasC, bool kUsePDL>
 __global__ __launch_bounds__(kBlock) void all_gather_kernel(const __grid_constant__ Params<kWorld> params) {
   using namespace device;
@@ -71,15 +75,8 @@ __global__ __launch_bounds__(kBlock) void all_gather_kernel(const __grid_constan
   const uint32_t stride = (gridDim.x - 1) * kBlock * kVec;
   for (uint32_t local_elem = tid * kVec; local_elem < params.num_rows * kNLocal; local_elem += stride) {
     uint4 raw = *reinterpret_cast<const uint4*>(params.local + local_elem);
-    // +0.0 is the "not arrived" marker; -0.0 is numerically identical
-    uint32_t* w = reinterpret_cast<uint32_t*>(&raw);
-#pragma unroll
-    for (uint32_t j = 0; j < 4; ++j) {
-      if ((w[j] & 0xffffu) == 0) w[j] |= 0x8000u;
-      if ((w[j] >> 16) == 0) w[j] |= 0x80000000u;
-    }
-    const uint32_t byte_off = half_off + (params.rank * params.num_rows * kNLocal + local_elem) * sizeof(bf16_t);
-    ptx::st_multimem_16B(raw, params.ws_mc + byte_off, 0);
+    const uint32_t index = (params.rank * params.num_rows * kNLocal + local_elem) / kVec;
+    muse_gather::publish_vector<kWorld>(params.ws_peers.data(), half_off, params.ready_offset, index, raw);
   }
   PDLTriggerSecondary<kUsePDL>();
 
@@ -87,16 +84,11 @@ __global__ __launch_bounds__(kBlock) void all_gather_kernel(const __grid_constan
   for (uint32_t elem = tid * kVec; elem < params.num_rows * N; elem += stride) {
     const auto row = elem / N;
     const auto col = elem % N;
-    const auto base = reinterpret_cast<bf16_t*>(params.ws_local + half_off);
-    const auto src = base + ((col / kNLocal) * params.num_rows + row) * kNLocal + col % kNLocal;
+    const uint32_t index = (((col / kNLocal) * params.num_rows + row) * kNLocal + col % kNLocal) / kVec;
     vec_t b_vec, c_vec;
     if constexpr (kHasB) b_vec.load(params.b + elem);
     if constexpr (kHasC) c_vec.load(params.c + elem);
-    uint4 raw;
-    do {
-      ptx::ld_relaxed_16B(raw, src, 0);
-    } while ((raw.x & 0xffffu) == 0 || (raw.x >> 16) == 0 || (raw.y & 0xffffu) == 0 || (raw.y >> 16) == 0 ||
-             (raw.z & 0xffffu) == 0 || (raw.z >> 16) == 0 || (raw.w & 0xffffu) == 0 || (raw.w >> 16) == 0);
+    const uint4 raw = muse_gather::take_vector(params.ws_local + half_off, params.ready_offset, index);
     const auto& gathered = *reinterpret_cast<const vec_t*>(&raw);
     vec_t out_vec;
 #pragma unroll
@@ -107,9 +99,6 @@ __global__ __launch_bounds__(kBlock) void all_gather_kernel(const __grid_constan
       if constexpr (kHasC) out_vec[j] = Trait::add(out_vec[j], c_vec[j]);
     }
     out_vec.store(params.out + elem);
-    AlignedVector<uint32_t, 4> zero;
-    zero.fill(0);
-    zero.store(src);
   }
   __syncthreads();
   if (tx == 0) params.counter[bx].set(phase ^ 1);
@@ -142,16 +131,19 @@ struct MuseSparkAllGather {
     const auto num_tokens = static_cast<uint32_t>(M.unwrap());
     CHECK_HOST(num_tokens >= 1);
     CHECK_HOST(push.world_size == kWorld) << "the kernel is compiled for TP" << kWorld;
-    CHECK_HOST(int64_t(num_tokens) * N * 2 <= push.slot_bytes)
-        << "gathered rows exceed the push slot size " << push.slot_bytes;
+    CHECK_HOST(muse_gather::slot_bytes(int64_t(num_tokens) * kNLocal) <= push.slot_bytes)
+        << "gather payload and readiness exceed the push slot size " << push.slot_bytes;
+    CHECK_HOST(2 * push.slot_bytes * kWorld <= std::numeric_limits<uint32_t>::max())
+        << "gather push plane exceeds the 32-bit offset range";
     CHECK_HOST(push.mc_workspace != nullptr) << "requires a multicast-capable push plane";
 
     muse_all_gather::Params<kWorld> params{
+        .ws_peers = push.workspaces,
         .ws_local = push.workspaces[push.rank],
-        .ws_mc = push.mc_workspace,
         .counter = push.counter,
         .num_counters = push.num_blocks,
         .half_bytes = static_cast<uint32_t>(push.slot_bytes * push.world_size),
+        .ready_offset = muse_gather::ready_offset(static_cast<uint32_t>(push.slot_bytes * push.world_size)),
         .rank = push.rank,
         .local = static_cast<const bf16_t*>(local.data_ptr()),
         .b = b.has_value() ? static_cast<const bf16_t*>(b.value().data_ptr()) : nullptr,

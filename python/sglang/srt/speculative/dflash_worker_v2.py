@@ -4,6 +4,8 @@ import os
 from typing import TYPE_CHECKING, List, Optional, Tuple
 
 import torch
+from triton.compiler.errors import CompilationError
+from triton.runtime.errors import OutOfResources
 
 from sglang.kernels.ops.speculative.cache_locs import (
     assign_extend_cache_locs_func,
@@ -13,9 +15,6 @@ from sglang.kernels.ops.speculative.dflash import (
     _compute_dflash_accept_bonus_triton_unchecked,
     _prepare_dflash_draft_block_unchecked,
     compute_dflash_correct_drafts_and_bonus,
-)
-from sglang.kernels.ops.speculative.dspark.dspark_accept import (
-    accept_sampling,
 )
 from sglang.srt.configs.hybrid_arch import mambaish_config
 from sglang.srt.environ import envs
@@ -58,7 +57,13 @@ from sglang.srt.server_args import ServerArgs
 from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
 from sglang.srt.speculative.dflash_dp import gather_draft_embedding
 from sglang.srt.speculative.dflash_info import DFlashVerifyInput
-from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
+from sglang.srt.speculative.dflash_info_v2 import (
+    _PREPARE_LENGTH_BUFFER_OWNERSHIP_AVAILABLE,
+    _PREPARE_LENGTH_BUFFER_RING_SIZE,
+    DFlashDraftInputV2,
+)
+from sglang.srt.speculative.dflash_kv_graph import DFlashKVMaterializeGraph
+from sglang.srt.speculative.dflash_prompt_lookup import augment_dflash_prompt_lookup
 from sglang.srt.speculative.dflash_utils import (
     _get_or_create_chain_verify_buffers,
     apply_dflash_simulated_acceptance,
@@ -93,9 +98,7 @@ from sglang.srt.speculative.lilicorr_utils import (
     target_input_embeddings,
 )
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
-from sglang.srt.speculative.spec_sampling_mask import (
-    SpeculativeSamplingMaskCapture,
-)
+from sglang.srt.speculative.spec_sampling_mask import SpeculativeSamplingMaskCapture
 from sglang.srt.speculative.spec_tp_sync import SpecTpSync, SpecTpSyncSite
 from sglang.srt.speculative.spec_utils import (
     SIMULATE_ACC_LEN,
@@ -111,9 +114,28 @@ from sglang.srt.speculative.spec_utils import (
 from sglang.srt.utils import async_h2d, is_cuda, is_hip, is_npu, is_xpu
 
 _is_npu = is_npu()
+sparse_selector_accept = None
+
+if is_cuda():
+    from sglang.kernels.ops.speculative.dspark.sparse_selector_accept import (
+        sparse_selector_accept,
+        sparse_selector_accept_fits,
+    )
+
+    try:
+        from sglang.kernels.ops.speculative.dspark.dspark_accept import (
+            accept_sampling_triton as accept_sampling,
+        )
+    except ImportError:
+        from sglang.kernels.ops.speculative.dspark.dspark_accept import accept_sampling
+else:
+    from sglang.kernels.ops.speculative.dspark.dspark_accept import accept_sampling
 
 
 if TYPE_CHECKING:
+    from sglang.kernels.ops.speculative.fused_kv_materialize import (
+        FusedKVMaterializeHelper,
+    )
     from sglang.srt.model_executor.model_runner import ModelRunner
 
 logger = logging.getLogger(__name__)
@@ -394,6 +416,7 @@ class DFlashWorkerV2(BaseSpecWorker):
     ):
         super().__init__()
 
+        self._verify_mode = self._resolve_verify_mode()
         self.server_args = server_args
         self.gpu_id = gpu_id
         self.nccl_port = nccl_port
@@ -595,7 +618,9 @@ class DFlashWorkerV2(BaseSpecWorker):
         self._draft_greedy_selected_ids_buf: Optional[torch.Tensor] = None
         self._draft_greedy_index_cap: int = 0
         self._use_fused_kv_materialize = is_cuda() or is_hip() or is_xpu()
-        self._fused_kv_helper: Optional[object] = None
+        self._fused_kv_helper: FusedKVMaterializeHelper | None = None
+        self._draft_kv_graph: DFlashKVMaterializeGraph | None = None
+        self._draft_kv_graph_helper: FusedKVMaterializeHelper | None = None
         if self._use_fused_kv_materialize:
             self._init_fused_kv_helper()
 
@@ -623,8 +648,22 @@ class DFlashWorkerV2(BaseSpecWorker):
         ]
         if len(processors) != 1:
             return None
+        if self._verify_mode == "full_stock":
+            processors[0].defer_verify_gather = False
+            return None
         processors[0].defer_verify_gather = True
         return processors[0]
+
+    @staticmethod
+    def _resolve_verify_mode() -> str:
+        mode = envs.SGLANG_DFLASH_VERIFY_MODE.get()
+        if mode not in ("auto", "compact_tie_safe", "dense_cdf", "full_stock"):
+            raise ValueError(f"Invalid SGLANG_DFLASH_VERIFY_MODE={mode!r}")
+        if envs.SGLANG_DFLASH_SPARSE_VERIFY_STRICT_TIES.get():
+            return "full_stock"
+        if mode == "auto":
+            return "compact_tie_safe"
+        return mode
 
     def _can_skip_verify_logits(self, batch: ScheduleBatch, sampling_info) -> bool:
         if (
@@ -645,6 +684,88 @@ class DFlashWorkerV2(BaseSpecWorker):
             and getattr(sampling_info, "logit_bias", None) is None
             and sampling_info.sampling_mask_batch_indices is None
         )
+
+    @staticmethod
+    def _has_unit_temperatures(batch: ScheduleBatch) -> bool:
+        # Match SamplingBatchInfo's host source without reading device scalars.
+        reqs = getattr(batch, "reqs", None)
+        info = getattr(batch, "sampling_info", None)
+        temperatures = getattr(info, "temperatures", None)
+        if not reqs or temperatures is None or len(reqs) != temperatures.shape[0]:
+            return False
+        return all(
+            isinstance(
+                temperature := getattr(
+                    getattr(req, "sampling_params", None), "temperature", None
+                ),
+                (int, float),
+            )
+            and temperature == 1.0
+            for req in reqs
+        )
+
+    @staticmethod
+    def _has_positive_temperatures(batch: ScheduleBatch) -> bool:
+        reqs = getattr(batch, "reqs", None)
+        info = getattr(batch, "sampling_info", None)
+        temperatures = getattr(info, "temperatures", None)
+        if not reqs or temperatures is None or len(reqs) != temperatures.shape[0]:
+            return False
+        return all(
+            isinstance(
+                temperature := getattr(
+                    getattr(req, "sampling_params", None), "temperature", None
+                ),
+                (int, float),
+            )
+            and math.isfinite(temperature)
+            and temperature > 0
+            for req in reqs
+        )
+
+    def _shard_topk_verify_k(
+        self, batch: ScheduleBatch, sampling_info, draft_input, shard: torch.Tensor
+    ) -> Optional[int]:
+        """Candidate width for explicitly enabled compact verification."""
+        if (
+            self._verify_mode not in ("compact_tie_safe", "dense_cdf")
+            or not envs.SGLANG_ENABLE_DFLASH_SPARSE_VERIFY.get()
+            or SIMULATE_ACC_LEN > 0
+            or SIMULATE_ACC_TOKEN_MODE == "real-draft-token"
+            or self._selector_sample is None
+            or sparse_selector_accept is None
+            or self._block_verification
+            or not shard.is_cuda
+            or sampling_info is None
+            or not self._has_positive_temperatures(batch)
+            or envs.SGLANG_DFLASH_SPARSE_VERIFY_STRICT_TIES.get()
+            or batch.has_grammar
+            or batch.return_logprob
+            or not sampling_info.need_top_k_sampling
+            or sampling_info.need_min_p_sampling
+            or sampling_info.has_custom_logit_processor
+            or getattr(sampling_info, "acc_linear_penalties", None) is not None
+            or getattr(sampling_info, "grammar_mask", None) is not None
+            or getattr(sampling_info, "logit_bias", None) is not None
+            or sampling_info.sampling_mask_batch_indices is not None
+        ):
+            return None
+        penalizer = sampling_info.penalizer_orchestrator
+        if penalizer is not None and penalizer.is_required:
+            return None
+        k = draft_input.max_top_k
+        if k is None:
+            return None
+        k = int(k)
+        shard_width = int(shard.shape[-1])
+        vocab = int(self._target_logits_processor.vocab_size)
+        world = int(get_parallel().tp_group.world_size)
+        last_width = vocab - (world - 1) * shard_width
+        if vocab > 1 << 24 or not 1 <= k <= min(shard_width, last_width):
+            return None
+        if not sparse_selector_accept_fits(k, int(self._selector_sample[0].shape[-1])):
+            return None
+        return k
 
     @property
     def draft_worker(self):
@@ -695,7 +816,38 @@ class DFlashWorkerV2(BaseSpecWorker):
             "update_mamba_state_after_mtp_verify",
         )
 
+    def _startup_activation_summary(self, model_summary: str) -> str:
+        schedule = get_schedule()
+        configured_bs = get_exec().graph.cuda_graph_config.decode.bs
+        target_lp = self._target_logits_processor
+        fields = (
+            f"verify_mode={self._verify_mode}",
+            f"prepare_ring_active={_PREPARE_LENGTH_BUFFER_OWNERSHIP_AVAILABLE}",
+            f"prepare_ring_slots={_PREPARE_LENGTH_BUFFER_RING_SIZE}",
+            f"min_bs={schedule.prefill_decode_interval_min_bs}",
+            "short_extend_min_bs="
+            + os.environ.get("SGLANG_PREFILL_DECODE_SHORT_EXTEND_MIN_BS", "12"),
+            "backlog=" + os.environ.get("SGLANG_PREFILL_DECODE_INTERVAL_BACKLOG", "6"),
+            f"prefill_decode_interval={schedule.prefill_decode_interval}",
+            "configured_decode_bs=[" + ",".join(map(str, configured_bs)) + "]",
+            f"draft_kv_graph={self._draft_kv_graph is not None}",
+            "draft_kv_graph_capture=lazy",
+            f"target_softcap={target_lp.final_logit_softcapping if target_lp else 'unavailable'}",
+            # Checkpoint-dependent paths that otherwise only log on fallback.
+            f"fused_kv_materialize={self._use_fused_kv_materialize}",
+            f"draft_sampler_folded={self._draft_sampler is not None}",
+            f"triton_accept_bonus={self._use_triton_accept_bonus}",
+            f"triton_prepare_block={self._use_triton_prepare_block}",
+            "graph_fill_fast_path="
+            + str(envs.SGLANG_OPT_CUDA_GRAPH_FILL_FAST_PATH.get()),
+        )
+        return " ".join((*fields, model_summary))
+
     def init_cuda_graphs(self):
+        if self._draft_kv_graph is not None:
+            self._draft_kv_graph.teardown()
+        self._draft_kv_graph = None
+        self._draft_kv_graph_helper = None
         target_dp_enabled = get_parallel().attn_dp_enabled
         with (
             draft_pp_context(),
@@ -750,6 +902,61 @@ class DFlashWorkerV2(BaseSpecWorker):
             )
             if target_dp_enabled and not _is_npu and self.selector is not None:
                 self._warm_eager_selector()
+
+        # Startup logs are elided before this point; keep the gate outcome visible.
+        summary = (
+            getattr(
+                self._target_worker.model_runner, "_muse_startup_gate_summary", None
+            )
+            or "model_preparation=not_reported"
+        )
+        if self._target_tp_rank == 0:
+            logger.info("DFLASH verification policy: %s", self._verify_mode)
+        if (
+            is_cuda()
+            and capture_decode_cuda_graph
+            and self._use_fused_kv_materialize
+            and self._fused_kv_helper is not None
+            and self.lilicorr is None
+            and not self.server_args.enable_lora
+        ):
+            # Include odd live sizes.
+            capture_bs = range(1, max(get_exec().graph.cuda_graph_config.decode.bs) + 1)
+            # Isolate graph scratch from eager prefill growth.
+            try:
+                helper = self._fused_kv_helper.clone_with_disjoint_workspace(
+                    len(capture_bs) * int(self.block_size),
+                    self._fused_kv_helper.flat_kv_weight_t.dtype,
+                )
+            except torch.OutOfMemoryError:
+                logger.warning(
+                    "DFLASH draft-KV graph workspace exhausted device memory; "
+                    "keeping eager materialization.",
+                    exc_info=True,
+                )
+                if self._target_tp_rank == 0:
+                    logger.info(
+                        "Muse Hopper startup gate summary: %s",
+                        self._startup_activation_summary(summary),
+                    )
+                return
+            self._draft_kv_graph_helper = helper
+            # Capture after KV sizing to avoid shrinking the KV pool.
+            self._draft_kv_graph = DFlashKVMaterializeGraph(
+                append=self._append_target_hidden_to_draft_kv_graph,
+                capture_bs=capture_bs,
+                block_size=int(self.block_size),
+                on_disable=self._disable_draft_kv_graph,
+            )
+        if self._target_tp_rank == 0:
+            logger.info(
+                "Muse Hopper startup gate summary: %s",
+                self._startup_activation_summary(summary),
+            )
+
+    def _disable_draft_kv_graph(self) -> None:
+        self._draft_kv_graph = None
+        self._draft_kv_graph_helper = None
 
     def _warm_eager_selector(self) -> None:
         # Build selector kernels before serving rather than under the watchdog.
@@ -1526,8 +1733,41 @@ class DFlashWorkerV2(BaseSpecWorker):
         q_rows: torch.Tensor,
         sampling_info,
         draft_input,
-    ) -> Tuple[torch.Tensor, torch.Tensor]:
-        """Scatter the selector's sparse q into a dense one for DSpark's kernel."""
+        target_topk: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+        unit_temperature: bool = False,
+        target_topk_prescaled: bool = False,
+    ) -> torch.Tensor:
+        """Return int64 ``[2, bs]`` accept lengths and bonus ids using sparse q."""
+        if (
+            self._verify_mode in ("compact_tie_safe", "dense_cdf")
+            and sparse_selector_accept is not None
+            and envs.SGLANG_ENABLE_DFLASH_SPARSE_VERIFY.get()
+            and SIMULATE_ACC_LEN <= 0
+            and SIMULATE_ACC_TOKEN_MODE != "real-draft-token"
+            and (unit_temperature or target_topk_prescaled)
+            and not envs.SGLANG_DFLASH_SPARSE_VERIFY_STRICT_TIES.get()
+            and not self._block_verification
+            and candidates.is_cuda
+        ):
+            result = sparse_selector_accept(
+                candidates=candidates,
+                target_logits=next_token_logits,
+                candidate_ids=candidate_ids,
+                q_rows=q_rows,
+                sampling_info=sampling_info,
+                max_top_k=draft_input.max_top_k,
+                uniform_top_k_value=draft_input.uniform_top_k_value,
+                target_topk=target_topk,
+                unit_temperature=unit_temperature,
+                target_topk_prescaled=target_topk_prescaled,
+                dense_cdf=self._verify_mode == "dense_cdf",
+                vocab_size=self._target_logits_processor.vocab_size
+                if target_topk is not None
+                else None,
+            )
+            if result is not None:
+                return result
+        assert target_topk is None, "dense selector verification requires full logits"
         bs, block = candidates.shape
         gamma = block - 1
         vocab = int(next_token_logits.shape[-1])
@@ -1558,7 +1798,7 @@ class DFlashWorkerV2(BaseSpecWorker):
             # buffer the next draft step overwrites. In finally because the next
             # call scatters different ids and reads q across the whole vocabulary.
             draft_probs.scatter_(-1, candidate_ids, 0.0)
-        return accept_len.to(torch.int32), bonus.to(torch.int64)
+        return torch.stack((accept_len.to(torch.int64), bonus.to(torch.int64)))
 
     def _greedy_sample_from_quantized_head(
         self,
@@ -1818,6 +2058,48 @@ class DFlashWorkerV2(BaseSpecWorker):
         physical ids for a fused draft, the virtual ids for a private one."""
         return plan.write_ids(self.draft_model_runner.kv_index_translator)
 
+    def _append_target_hidden_to_draft_kv_decode(
+        self,
+        *,
+        target_hidden: torch.Tensor,
+        cache_loc: torch.Tensor,
+        positions: torch.Tensor,
+        cache_loc_2d: torch.Tensor,
+        commit_lens: torch.Tensor,
+    ) -> None:
+        inputs = {
+            "target_hidden": target_hidden,
+            "cache_loc": cache_loc,
+            "positions": positions,
+            "cache_loc_2d": cache_loc_2d,
+            "commit_lens": commit_lens,
+        }
+        if self._draft_kv_graph is None or not self._draft_kv_graph.run(**inputs):
+            if self._draft_kv_graph is not None and self._draft_kv_graph.disabled:
+                self._draft_kv_graph = None
+                self._draft_kv_graph_helper = None
+            self._append_target_hidden_to_draft_kv_by_loc(**inputs)
+
+    def _append_target_hidden_to_draft_kv_graph(
+        self,
+        *,
+        target_hidden: torch.Tensor,
+        cache_loc: torch.Tensor,
+        positions: torch.Tensor,
+        cache_loc_2d: torch.Tensor,
+        commit_lens: torch.Tensor,
+    ) -> None:
+        with torch.inference_mode(), draft_tp_context(self.draft_parallel_layout):
+            ctx_hidden = self.draft_model.project_target_hidden(target_hidden)
+            self._append_target_hidden_fused(
+                ctx_hidden=ctx_hidden,
+                ctx_positions=positions,
+                ctx_cache_loc=cache_loc,
+                ctx_cache_loc_2d=cache_loc_2d,
+                commit_lens=commit_lens,
+                materialize_helper=self._draft_kv_graph_helper,
+            )
+
     def _append_target_hidden_to_draft_kv_by_loc(
         self,
         *,
@@ -2044,10 +2326,16 @@ class DFlashWorkerV2(BaseSpecWorker):
         ctx_cache_loc: torch.Tensor,
         ctx_cache_loc_2d: Optional[torch.Tensor] = None,
         commit_lens: Optional[torch.Tensor] = None,
+        materialize_helper: "FusedKVMaterializeHelper | None" = None,
     ) -> None:
         """Fused KV materialization using batched projection + Triton kernel."""
         token_to_kv_pool = self.draft_model_runner.token_to_kv_pool
-        if self._fused_kv_helper is None:
+        helper = (
+            materialize_helper
+            if materialize_helper is not None
+            else self._fused_kv_helper
+        )
+        if helper is None:
             raise RuntimeError("DFLASH fused KV helper is not initialized.")
 
         def _write_layer_kv(
@@ -2076,7 +2364,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                     attn.v_scale,
                 )
 
-        self._fused_kv_helper.materialize(
+        helper.materialize(
             ctx_hidden=ctx_hidden,
             positions=ctx_positions,
             write_layer_kv=_write_layer_kv,
@@ -2194,20 +2482,27 @@ class DFlashWorkerV2(BaseSpecWorker):
         prefix_lens: torch.Tensor,
         bs: int,
         target_predict: Optional[torch.Tensor] = None,
+        target_topk: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+        unit_temperature: bool = False,
+        target_topk_prescaled: bool = False,
     ):
         new_seq_lens = None
         if self._selector_sample is not None:
             selector_candidate_ids, selector_q_rows = self._selector_sample
-            accept_len, bonus = self._selector_sampling_accept(
+            decision = self._selector_sampling_accept(
                 candidates=candidates,
                 next_token_logits=next_token_logits,
                 candidate_ids=selector_candidate_ids,
                 q_rows=selector_q_rows,
                 sampling_info=sampling_info,
                 draft_input=draft_input,
+                target_topk=target_topk,
+                unit_temperature=unit_temperature,
+                target_topk_prescaled=target_topk_prescaled,
             )
-            self._tp_sync.sync(SpecTpSyncSite.DFLASH_SELECTOR, accept_len)
-            self._tp_sync.sync(SpecTpSyncSite.DFLASH_SELECTOR, bonus)
+            # Both decisions in one int64 buffer: one broadcast, no casts.
+            self._tp_sync.sync(SpecTpSyncSite.DFLASH_SELECTOR, decision)
+            accept_len, bonus = decision.unbind(0)
             out_tokens, commit_lens = _commit_accept(candidates, accept_len, bonus)
         elif target_predict is None and (
             not _is_all_greedy(sampling_info) and is_dflash_sampling_verify_available()
@@ -2246,8 +2541,14 @@ class DFlashWorkerV2(BaseSpecWorker):
                         prefix_lens=prefix_lens,
                         new_seq_lens_out=new_seq_lens,
                     )
-                except Exception as e:
+                except (
+                    ValueError,
+                    CompilationError,
+                    OutOfResources,
+                    torch.OutOfMemoryError,
+                ) as e:
                     self._use_triton_accept_bonus = False
+                    new_seq_lens = None
                     logger.warning(
                         "DFLASH Triton accept/bonus failed; falling back to eager path: %s",
                         e,
@@ -2810,6 +3111,14 @@ class DFlashWorkerV2(BaseSpecWorker):
         draft_tokens = self._draft_block_tokens_buf[:bs]
         draft_tokens[:, 0].copy_(block_ids[:, 0])
         draft_tokens[:, 1:].copy_(draft_next)
+        augment_dflash_prompt_lookup(
+            draft_tokens,
+            batch.reqs,
+            batch.sampling_info,
+            batch.seq_lens_cpu,
+            enabled=envs.SGLANG_ENABLE_DFLASH_PROMPT_LOOKUP.get(),
+            selector_sample=self._selector_sample,
+        )
 
         # Must stay ahead of the target verify launch below.
         grammar_tree = (
@@ -2883,6 +3192,7 @@ class DFlashWorkerV2(BaseSpecWorker):
         logits_output = target_out.logits_output
         can_run_cuda_graph = target_out.can_run_cuda_graph
         target_predict = None
+        target_topk = None
         target_lp = self._target_logits_processor
         if target_lp is not None and target_lp.is_deferred_shard(
             logits_output.next_token_logits
@@ -2890,6 +3200,17 @@ class DFlashWorkerV2(BaseSpecWorker):
             if self._can_skip_verify_logits(batch, sampling_info):
                 target_predict = target_lp.deferred_argmax(
                     logits_output.next_token_logits
+                )
+                logits_output.next_token_logits = None
+            elif (
+                topk_k := self._shard_topk_verify_k(
+                    batch, sampling_info, draft_input, logits_output.next_token_logits
+                )
+            ) is not None:
+                target_topk = target_lp.deferred_topk(
+                    logits_output.next_token_logits,
+                    topk_k,
+                    temperatures=sampling_info.temperatures,
                 )
                 logits_output.next_token_logits = None
             else:
@@ -2907,7 +3228,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                 barrier=grammar_barrier,
             )
 
-        if sampling_info is not None and target_predict is None:
+        if sampling_info is not None and target_predict is None and target_topk is None:
             apply_dflash_verify_logits_adjustments(
                 next_token_logits=logits_output.next_token_logits,
                 sampling_info=sampling_info,
@@ -2933,6 +3254,9 @@ class DFlashWorkerV2(BaseSpecWorker):
             prefix_lens=prefix_lens,
             bs=bs,
             target_predict=target_predict,
+            target_topk=target_topk,
+            unit_temperature=self._has_unit_temperatures(batch),
+            target_topk_prescaled=target_topk is not None,
         )
 
         sampling_mask_capture = SpeculativeSamplingMaskCapture.from_logits(
@@ -2983,7 +3307,7 @@ class DFlashWorkerV2(BaseSpecWorker):
         # Consume in this step: every decode graph size shares one aux output,
         # which the next target forward overwrites (resolve_aux_hidden_states_width).
         cache_loc = self._draft_write_ids(kv_loc_plan)
-        self._append_target_hidden_to_draft_kv_by_loc(
+        self._append_target_hidden_to_draft_kv_decode(
             target_hidden=hidden.reshape(-1, hidden.shape[-1]),
             cache_loc=cache_loc,
             cache_loc_2d=cache_loc.view(verify_out_cache_loc_2d.shape),

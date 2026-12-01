@@ -30,10 +30,11 @@ from sglang.kernels.ops.activation.softcap import (
 from sglang.kernels.ops.activation.softcap import (
     softcap_inplace_logits as fused_softcap,
 )
-from sglang.kernels.ops.activation.softcap import (
-    softcap_to_float32_logits,
-)
+from sglang.kernels.ops.activation.softcap import softcap_to_float32_logits
 from sglang.kernels.ops.sampling.softcap_row_argmax import softcap_row_argmax
+from sglang.kernels.ops.sampling.softcap_temperature import (
+    try_fused_softcap_temperature_,
+)
 from sglang.srt.beam_search.logits_capture import BeamLogitsCapture
 from sglang.srt.distributed.device_communicators import triton_symm_mem_ag
 from sglang.srt.environ import envs
@@ -490,6 +491,7 @@ class LogitsProcessor(nn.Module):
         # Set before graph capture by a speculative worker that finishes the TP
         # gather itself (see finish_deferred_gather / deferred_argmax).
         self.defer_verify_gather = False
+        self._deferred_topk_bufs = {}
         self.final_logit_softcapping = getattr(
             self.config, "final_logit_softcapping", None
         )
@@ -1082,7 +1084,13 @@ class LogitsProcessor(nn.Module):
             self.do_tensor_parallel_all_gather
             and not self.use_attn_tp_group
             and not self.do_tensor_parallel_all_gather_dp_attn
-            and bool(self.final_logit_softcapping)
+            and (
+                bool(self.final_logit_softcapping)
+                or (
+                    self.defer_verify_gather
+                    and logits_metadata.forward_mode.is_target_verify()
+                )
+            )
             and logits.is_cuda
             and not (_is_npu or _is_cpu)
             and logits.dtype == torch.float32
@@ -1098,25 +1106,124 @@ class LogitsProcessor(nn.Module):
 
     def finish_deferred_gather(self, logits: torch.Tensor) -> torch.Tensor:
         """Full softcapped logits from a target-verify vocab shard."""
+        if not self.final_logit_softcapping:
+            return self._logits_gatherer(logits)[:, : self.vocab_size]
         return self._gather_softcap_fused(logits, None, use_buffer=False)
 
     def deferred_argmax(self, logits: torch.Tensor) -> torch.Tensor:
-        """``argmax`` of the full softcapped logits from a target-verify vocab
-        shard, gathering only each rank's row maxima. Ties resolve to the lowest
-        vocab index, as ``torch.argmax`` over the gathered row does."""
+        """Return full-domain argmax, preserving NaN and leftmost-tie semantics."""
+        if self.vocab_size > 2**24:
+            return self.finish_deferred_gather(logits).argmax(dim=-1)
         group = get_parallel().tp_group
         num_tokens, shard_width = logits.shape
         col_offset = group.rank_in_group * shard_width
         valid_width = max(0, min(shard_width, self.vocab_size - col_offset))
-        local = softcap_row_argmax(
-            logits, self.final_logit_softcapping, valid_width, col_offset
-        )
+        if self.final_logit_softcapping:
+            local = softcap_row_argmax(
+                logits, self.final_logit_softcapping, valid_width, col_offset
+            )
+        elif valid_width:
+            values, ids = logits[:, :valid_width].max(dim=-1)
+            local = torch.stack((values, (ids + col_offset).float()), dim=-1)
+        else:
+            local = logits.new_empty((num_tokens, 2))
+            local[:, 0] = -float("inf")
+            local[:, 1] = col_offset
         gathered = torch.empty(
             (group.world_size, num_tokens, 2), dtype=local.dtype, device=local.device
         )
         group.all_gather_into_tensor(gathered.view(-1, 2), local)
         best_rank = gathered[..., 0].argmax(dim=0, keepdim=True)
         return gathered[..., 1].gather(0, best_rank).squeeze(0).long()
+
+    def deferred_topk(
+        self,
+        logits: torch.Tensor,
+        k: int,
+        *,
+        temperatures: Optional[torch.Tensor] = None,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Gather canonical lowest-ID top-k, optionally pre-scaled per request.
+
+        Canonical ties are not stock torch.topk ties. Strict mode is the stock
+        full-domain control; compact selection is an opt-in diagnostic.
+        """
+        num_tokens, shard_width = logits.shape
+        bs = 0 if temperatures is None else temperatures.numel()
+        if temperatures is not None and (bs == 0 or num_tokens % bs != 0):
+            raise ValueError("temperatures must contain one entry per request")
+        if envs.SGLANG_DFLASH_SPARSE_VERIFY_STRICT_TIES.get():
+            full = self.finish_deferred_gather(logits)
+            if temperatures is not None:
+                full.view(bs, num_tokens // bs, full.shape[-1]).div_(
+                    temperatures.view(bs, 1, 1)
+                )
+            return torch.topk(full, k=k, dim=-1)
+        transformed = (
+            temperatures is not None
+            and bool(self.final_logit_softcapping)
+            and envs.SGLANG_ENABLE_DFLASH_SOFTCAP_TEMPERATURE.get()
+            and try_fused_softcap_temperature_(
+                logits, self.final_logit_softcapping, temperatures, fused_softcap
+            )
+        )
+        if not transformed:
+            if self.final_logit_softcapping:
+                fused_softcap(logits, self.final_logit_softcapping)
+            if temperatures is not None:
+                logits.view(bs, num_tokens // bs, shard_width).div_(
+                    temperatures.view(bs, 1, 1)
+                )
+        group = get_parallel().tp_group
+        col_offset = group.rank_in_group * shard_width
+        valid_width = min(shard_width, self.vocab_size - col_offset)
+        vals, ids = torch.topk(logits[:, :valid_width], k=k, dim=-1)
+        stream, capturing = None, False
+        if logits.is_cuda:
+            with torch.cuda.device(logits.device):
+                stream = torch.cuda.current_stream(logits.device)
+                capturing = torch.cuda.is_current_stream_capturing()
+        buffers = None
+        if not capturing:
+            cache = getattr(self, "_deferred_topk_bufs", None)
+            if cache is None:
+                self._deferred_topk_bufs = cache = {}
+            # Keep streams alive with their scratch; never share eager addresses
+            # with a captured graph, whose replay is invisible to this cache.
+            streams = cache.setdefault((logits.device, group.world_size), {})
+            buffers = streams.get(stream)
+        capacity = max(num_tokens, 256) * max(2 * k, 128)
+        if buffers is None or buffers[0].numel() < capacity:
+            buffers = (
+                torch.empty(capacity, dtype=torch.float32, device=logits.device),
+                torch.empty(
+                    group.world_size * capacity,
+                    dtype=torch.float32,
+                    device=logits.device,
+                ),
+            )
+            if not capturing:
+                streams[stream] = buffers
+        # Slice the flat prefix, not a padded 2D capacity view: collectives need
+        # contiguous rows and rank-major output even when M and k shrink.
+        used = num_tokens * 2 * k
+        local = buffers[0][:used].view(num_tokens, 2 * k)
+        gathered = buffers[1][: group.world_size * used].view(
+            group.world_size, num_tokens, 2 * k
+        )
+        local[:, :k].copy_(vals)
+        # TensorIterator adds in int64 before converting to the fp32 out slice.
+        # Vocab ids < 2**24 ride exactly in fp32: one gather for both halves.
+        torch.add(ids, col_offset, out=local[:, k:])
+        group.all_gather_into_tensor(gathered.view(-1, 2 * k), local)
+        cand = gathered.view(group.world_size, num_tokens, 2, k).permute(1, 2, 0, 3)
+        cand = cand.reshape(num_tokens, 2, group.world_size * k)
+        id_order = torch.argsort(cand[:, 1], dim=-1, stable=True)
+        value_order = torch.argsort(
+            cand[:, 0].gather(1, id_order), dim=-1, descending=True, stable=True
+        )[:, :k]
+        pos = id_order.gather(1, value_order)
+        return cand[:, 0].gather(1, pos), cand[:, 1].gather(1, pos).long()
 
     def _gather_softcap_fused(
         self,

@@ -137,6 +137,38 @@ def _jit_module(
     )
 
 
+@cache_once
+def _rmsnorm_jit_module(hidden_size: int, num_threads: int) -> Module:
+    args = make_cpp_args(hidden_size, num_threads, is_arch_support_pdl())
+    return load_jit(
+        "muse_spark_rmsnorm",
+        *args,
+        cuda_files=["muse_spark/norm_residual.cuh"],
+        cuda_wrappers=[("run", f"MuseSparkRMSNorm<{args}>::run")],
+    )
+
+
+def rms_norm(
+    x: torch.Tensor, weight: Optional[torch.Tensor], eps: float
+) -> torch.Tensor:
+    """Run the norm-residual kernel's standalone, BF16 row-norm specialization."""
+    if x.ndim != 2 or x.dtype != torch.bfloat16 or not x.is_contiguous():
+        raise ValueError("Muse RMSNorm requires contiguous 2-D BF16 input")
+    if weight is not None and (
+        weight.shape != (x.shape[1],)
+        or weight.dtype != x.dtype
+        or weight.device != x.device
+        or not weight.is_contiguous()
+    ):
+        raise ValueError("Muse RMSNorm weight must be a contiguous BF16 hidden row")
+    if x.shape[0] == 0:
+        return x
+    threads, _ = _launch_config(x.shape[1], x.shape[0])
+    output = torch.empty_like(x)
+    _rmsnorm_jit_module(x.shape[1], threads).run(x, weight, output, eps)
+    return output
+
+
 def fused_norm_residual(
     branch: torch.Tensor,
     stream: torch.Tensor,

@@ -27,6 +27,9 @@ The public API is ``FusedPostExpertNormWeightedSumTRTLLM`` in
 ``muse_spark_moe_finalize_all_reduce.py``.  This module exposes
 the CuTeDSL kernel and its compilation cache; the borrowed TP push workspace
 is ``sglang.srt.layers.communication.muse_spark_finalize_workspace``.
+With ``identity_rows=True``, the same index pointer holds Marlin local expert
+IDs: negative IDs skip unwritten rows, otherwise row = token * topk + slot.
+This specialization removes index-map construction without changing arithmetic.
 """
 
 import functools
@@ -262,6 +265,257 @@ if HAS_CUTEDSL:
             for src in cutlass.range_constexpr(world):
                 cute.copy(store_atom, zero, poll_ptrs[None, src, vector_iter])
 
+    # =================================================================
+    # Two-shot push AR helpers
+    # =================================================================
+    # Slot layout per (inbox, source): partial chunks [0, M*C/2) words, then
+    # reduced chunks [M*C/2, M*C) words, with C = H / world BF16 elements.
+    # Stage 1 sums an owned chunk exactly like reduce_token (FP32, rank order,
+    # one BF16 rounding); stage 2 gathers it. A zero reduced word is marked
+    # with a NaN pattern FP32->BF16 conversion never emits (it yields canonical
+    # NaN), so stage 2 restores it exactly and the output matches one-shot.
+    AR_TWO_SHOT_ZERO_MARK = 0xFFC1FFC1
+
+    def _uint32_vector(ptr):
+        return cute.make_tensor(
+            cute.make_ptr(
+                cutlass.Uint32,
+                ptr.toint(),
+                cute.AddressSpace.gmem,
+                assumed_align=AR_COPY_BITS // 8,
+            ),
+            cute.make_layout((AR_VEC_WORDS,)),
+        )
+
+    @cute.jit
+    def push_token_two_shot(
+        acc,
+        ar,
+        token,
+        offset,
+        threads: cutlass.Constexpr,
+        hidden: cutlass.Constexpr,
+        cluster: cutlass.Constexpr,
+        epoch,
+    ):
+        peers, _, rank, slot_words, _, _ = ar
+        vec, iters = acc.shape
+        assert cutlass.const_expr(vec == AR_VEC_SIZE), "Finalize AR requires vec=8"
+        world = len(peers)
+        assert cutlass.const_expr(hidden % (world * AR_VEC_SIZE) == 0)
+        chunk = hidden // world
+        base = Int32(epoch & 1) * world * slot_words
+        expert_values = cute.make_rmem_tensor(
+            cute.make_layout((vec,)), cutlass.BFloat16
+        )
+        packed = cute.recast_tensor(expert_values, cutlass.Uint32)
+        store_atom = cute.make_copy_atom(
+            cute.nvgpu.CopyR2GOp(),
+            cutlass.Uint32,
+            num_bits_per_copy=AR_COPY_BITS,
+            memory_order=cute.nvgpu.MemoryOrder.RELAXED,
+            memory_scope=cute.nvgpu.MemoryScope.SYS,
+        )
+        for p in cutlass.range_constexpr(iters):
+            # Same rounding and Lamport marking as push_token.
+            expert_values.store(acc[None, p].load().to(cutlass.BFloat16))
+            for v in cutlass.range_constexpr(AR_VEC_WORDS):
+                value = packed[v]
+                if value == 0:
+                    value = cutlass.Uint32(0x8000)
+                packed[v] = value
+            element = offset + p * threads * cluster * vec
+            owner = element // chunk
+            word = (token * chunk + element - owner * chunk) // 2
+            # Only the chunk owner receives this vector.
+            for dst in cutlass.range_constexpr(world):
+                if owner == dst:
+                    cute.copy(
+                        store_atom,
+                        packed,
+                        _uint32_vector(peers[dst] + base + rank * slot_words + word),
+                    )
+
+    @cute.jit
+    def reduce_scatter_token(
+        ar,
+        token,
+        tidx: Int32,
+        cta_rank: Int32,
+        threads: cutlass.Constexpr,
+        hidden: cutlass.Constexpr,
+        cluster: cutlass.Constexpr,
+        epoch,
+        num_tokens: cutlass.Constexpr,
+        multicast: cutlass.Constexpr,
+    ):
+        peers, _, rank, slot_words, poll_workspace, mc_workspace = ar
+        world = len(peers)
+        chunk = hidden // world
+        chunk_vecs = chunk // AR_VEC_SIZE
+        lanes = threads * cluster
+        reduced_words = num_tokens * chunk // 2
+        base = Int32(epoch & 1) * world * slot_words
+        vector = (
+            tidx // cute.arch.WARP_SIZE * cluster + cta_rank
+        ) * cute.arch.WARP_SIZE + tidx % cute.arch.WARP_SIZE
+        load_atom = cute.make_copy_atom(
+            cute.nvgpu.CopyG2ROp(),
+            cutlass.Uint32,
+            num_bits_per_copy=AR_COPY_BITS,
+            memory_order=cute.nvgpu.MemoryOrder.RELAXED,
+            memory_scope=cute.nvgpu.MemoryScope.SYS,
+        )
+        publish_atom = cute.make_copy_atom(
+            cute.nvgpu.CopyR2GOp(),
+            cutlass.Uint32,
+            num_bits_per_copy=AR_COPY_BITS,
+            memory_order=cute.nvgpu.MemoryOrder.RELAXED,
+            memory_scope=cute.nvgpu.MemoryScope.SYS,
+        )
+        clear_atom = cute.make_copy_atom(
+            cute.nvgpu.CopyR2GOp(),
+            cutlass.Uint32,
+            num_bits_per_copy=AR_COPY_BITS,
+            memory_order=cute.nvgpu.MemoryOrder.WEAK,
+            memory_scope=cute.nvgpu.MemoryScope.CTA,
+        )
+        assert cutlass.const_expr(threads % cute.arch.WARP_SIZE == 0)
+        rank_values = cute.make_rmem_tensor(
+            cute.make_layout((AR_VEC_WORDS, world)), cutlass.Uint32
+        )
+        rank_bf16 = cute.recast_tensor(rank_values, cutlass.BFloat16)
+        result = cute.make_rmem_tensor(
+            cute.make_layout((AR_VEC_SIZE,)), cutlass.BFloat16
+        )
+        packed = cute.recast_tensor(result, cutlass.Uint32)
+        zero = cute.make_rmem_tensor(cute.make_layout((AR_VEC_WORDS,)), cutlass.Uint32)
+        zero.fill(0)
+        for it in cutlass.range_constexpr((chunk_vecs + lanes - 1) // lanes):
+            v = vector + it * lanes
+            if v < chunk_vecs:
+                word = token * (chunk // 2) + v * AR_VEC_WORDS
+                polls = cute.make_tensor(
+                    cute.make_ptr(
+                        cutlass.Uint32,
+                        (poll_workspace + base + word).toint(),
+                        cute.AddressSpace.gmem,
+                        assumed_align=AR_COPY_BITS // 8,
+                    ),
+                    cute.make_layout(
+                        (AR_VEC_WORDS, world),
+                        stride=(1, cute.assume(slot_words, divby=AR_VEC_WORDS)),
+                    ),
+                )
+                ready = False
+                while not ready:
+                    for src in cutlass.range_constexpr(world):
+                        cute.copy(load_atom, polls[None, src], rank_values[None, src])
+                    ready = True
+                    for src in cutlass.range_constexpr(world):
+                        for a in cutlass.range_constexpr(AR_VEC_WORDS):
+                            ready = ready & (rank_values[a, src] != 0)
+                # Identical arithmetic to reduce_token.
+                total = rank_bf16[None, 0].load().to(Float32)
+                for src in cutlass.range_constexpr(1, world):
+                    total = total + rank_bf16[None, src].load().to(Float32)
+                result.store(total.to(cutlass.BFloat16))
+                for a in cutlass.range_constexpr(AR_VEC_WORDS):
+                    value = packed[a]
+                    if value == 0:
+                        value = cutlass.Uint32(AR_TWO_SHOT_ZERO_MARK)
+                    packed[a] = value
+                dst_word = base + rank * slot_words + reduced_words + word
+                if cutlass.const_expr(multicast):
+                    _store_multicast(
+                        mc_workspace + dst_word,
+                        packed[0],
+                        packed[1],
+                        packed[2],
+                        packed[3],
+                    )
+                else:
+                    for dst in cutlass.range_constexpr(world):
+                        cute.copy(
+                            publish_atom, packed, _uint32_vector(peers[dst] + dst_word)
+                        )
+                for src in cutlass.range_constexpr(world):
+                    cute.copy(clear_atom, zero, polls[None, src])
+
+    @cute.jit
+    def all_gather_token(
+        output,
+        ar,
+        token,
+        tidx: Int32,
+        cta_rank: Int32,
+        threads: cutlass.Constexpr,
+        hidden: cutlass.Constexpr,
+        cluster: cutlass.Constexpr,
+        epoch,
+        num_tokens: cutlass.Constexpr,
+    ):
+        peers, _, _, slot_words, poll_workspace, _ = ar
+        world = len(peers)
+        chunk = hidden // world
+        chunk_vecs = chunk // AR_VEC_SIZE
+        hidden_vecs = hidden // AR_VEC_SIZE
+        lanes = threads * cluster
+        reduced_words = num_tokens * chunk // 2
+        base = Int32(epoch & 1) * world * slot_words
+        vector = (
+            tidx // cute.arch.WARP_SIZE * cluster + cta_rank
+        ) * cute.arch.WARP_SIZE + tidx % cute.arch.WARP_SIZE
+        load_atom = cute.make_copy_atom(
+            cute.nvgpu.CopyG2ROp(),
+            cutlass.Uint32,
+            num_bits_per_copy=AR_COPY_BITS,
+            memory_order=cute.nvgpu.MemoryOrder.RELAXED,
+            memory_scope=cute.nvgpu.MemoryScope.SYS,
+        )
+        store_atom = cute.make_copy_atom(
+            cute.nvgpu.CopyR2GOp(),
+            cutlass.Uint32,
+            num_bits_per_copy=AR_COPY_BITS,
+            memory_order=cute.nvgpu.MemoryOrder.WEAK,
+            memory_scope=cute.nvgpu.MemoryScope.CTA,
+        )
+        values = cute.make_rmem_tensor(
+            cute.make_layout((AR_VEC_WORDS,)), cutlass.Uint32
+        )
+        zero = cute.make_rmem_tensor(cute.make_layout((AR_VEC_WORDS,)), cutlass.Uint32)
+        zero.fill(0)
+        for it in cutlass.range_constexpr((hidden_vecs + lanes - 1) // lanes):
+            g = vector + it * lanes
+            if g < hidden_vecs:
+                owner = g // chunk_vecs
+                within = g - owner * chunk_vecs
+                poll = _uint32_vector(
+                    poll_workspace
+                    + base
+                    + owner * slot_words
+                    + reduced_words
+                    + token * (chunk // 2)
+                    + within * AR_VEC_WORDS
+                )
+                ready = False
+                while not ready:
+                    cute.copy(load_atom, poll, values)
+                    ready = True
+                    for a in cutlass.range_constexpr(AR_VEC_WORDS):
+                        ready = ready & (values[a] != 0)
+                for a in cutlass.range_constexpr(AR_VEC_WORDS):
+                    value = values[a]
+                    if value == cutlass.Uint32(AR_TWO_SHOT_ZERO_MARK):
+                        value = cutlass.Uint32(0)
+                    values[a] = value
+                cute.copy(
+                    store_atom,
+                    values,
+                    _uint32_vector(output.iterator + token * hidden + g * AR_VEC_SIZE),
+                )
+                cute.copy(store_atom, zero, poll)
+
     _torch_to_cutlass_dtype = {
         torch.float16: cutlass.Float16,
         torch.bfloat16: cutlass.BFloat16,
@@ -496,6 +750,8 @@ if HAS_CUTEDSL:
             ar_world_size: int = 0,
             ar_controller_count: int = 0,
             ar_multicast: bool = False,
+            identity_rows: bool = False,
+            ar_two_shot: bool = False,
         ):
             self.cfg = MOEFinalizeRMSNormConfig(
                 dtype, hidden_dim, hidden_dim_padded, threads_per_row, cluster_size
@@ -511,12 +767,18 @@ if HAS_CUTEDSL:
             self.weight_first = bool(weight_first)
             self.ar_world_size = ar_world_size
             self.ar_multicast = ar_multicast
+            self.identity_rows = identity_rows
+            self.ar_two_shot = bool(ar_two_shot)
             self.num_tokens = num_tokens
             self.is_persistent = (
                 ar_world_size > 0 and num_tokens * cluster_size > ar_controller_count
             )
             if ar_world_size > 0 and self.cfg.vec_size != AR_VEC_SIZE:
                 raise ValueError("Finalize push requires eight BF16 values per lane")
+            if ar_two_shot and (
+                not ar_world_size or hidden_dim % (ar_world_size * AR_VEC_SIZE)
+            ):
+                raise ValueError("Two-shot finalize requires H divisible by world * 8")
 
         @cute.jit
         def __call__(
@@ -702,6 +964,9 @@ if HAS_CUTEDSL:
                 if cutlass.const_expr(topk <= min(32, threads_per_row)):
                     if lane < topk:
                         lane_row = mIdx[token_idx * topk + lane]
+                        if cutlass.const_expr(self.identity_rows):
+                            if lane_row >= 0:
+                                lane_row = token_idx * topk + lane
                         lane_weight = Float32(mExpW[token_idx * topk + lane])
                     remaining = cute.arch.vote_ballot_sync(lane_row >= 0)
                 next_expert = Int32(0)
@@ -729,6 +994,8 @@ if HAS_CUTEDSL:
                                 candidate = mIdx[token_idx * topk + next_expert]
                                 if candidate >= 0:
                                     row = candidate
+                                    if cutlass.const_expr(self.identity_rows):
+                                        row = token_idx * topk + next_expert
                                     route = Float32(
                                         mExpW[token_idx * topk + next_expert]
                                     )
@@ -829,7 +1096,19 @@ if HAS_CUTEDSL:
                                         acc[v, p] = (
                                             acc[v, p] + expert_weights[e] * value
                                         )
-                if cutlass.const_expr(self.ar_world_size > 0):
+                if cutlass.const_expr(self.ar_two_shot):
+                    # Push each H / world chunk to the rank that reduces it.
+                    push_token_two_shot(
+                        acc,
+                        ar,
+                        token_idx,
+                        offset,
+                        threads_per_row,
+                        hidden_dim,
+                        self.cluster_size,
+                        epoch,
+                    )
+                elif cutlass.const_expr(self.ar_world_size > 0):
                     # Push finalized values to peer GPUs.
                     push_token(
                         acc,
@@ -859,7 +1138,38 @@ if HAS_CUTEDSL:
             if cutlass.const_expr(self.use_pdl):
                 cute.arch.griddepcontrol_launch_dependents()
             # Reduce received values for each token.
-            if cutlass.const_expr(self.ar_world_size > 0):
+            if cutlass.const_expr(self.ar_two_shot):
+                # Finish every owned chunk before gathering, so no rank waits on
+                # a peer stage that depends on this CTA's later work.
+                for token_iteration in cutlass.range(token_iterations):
+                    token_idx = token_start + token_iteration * token_stride
+                    reduce_scatter_token(
+                        ar,
+                        token_idx,
+                        tidx,
+                        cta_rank,
+                        threads_per_row,
+                        hidden_dim,
+                        self.cluster_size,
+                        epoch,
+                        self.num_tokens,
+                        self.ar_multicast,
+                    )
+                for token_iteration in cutlass.range(token_iterations):
+                    token_idx = token_start + token_iteration * token_stride
+                    all_gather_token(
+                        mOut,
+                        ar,
+                        token_idx,
+                        tidx,
+                        cta_rank,
+                        threads_per_row,
+                        hidden_dim,
+                        self.cluster_size,
+                        epoch,
+                        self.num_tokens,
+                    )
+            elif cutlass.const_expr(self.ar_world_size > 0):
                 for token_iteration in cutlass.range(token_iterations):
                     token_idx = token_start + token_iteration * token_stride
                     reduce_token(
@@ -913,6 +1223,8 @@ if HAS_CUTEDSL:
         ar_world_size: int = 0,
         ar_controller_count: int = 0,
         ar_multicast: bool = False,
+        identity_rows: bool = False,
+        ar_two_shot: bool = False,
     ):
         if num_tokens <= 0:
             raise ValueError("Finalize requires a positive token count")
@@ -934,6 +1246,8 @@ if HAS_CUTEDSL:
             ar_controller_count,
             num_tokens,
             ar_multicast,
+            identity_rows,
+            ar_two_shot,
         )
         if key not in _compile_cache:
             if ar_controller_count < 0 or (ar_controller_count and not ar_world_size):
@@ -954,6 +1268,8 @@ if HAS_CUTEDSL:
                 ar_world_size=ar_world_size,
                 ar_controller_count=ar_controller_count,
                 ar_multicast=ar_multicast,
+                identity_rows=identity_rows,
+                ar_two_shot=ar_two_shot,
             )
             compiled = cute.compile(
                 kernel_obj,

@@ -56,13 +56,30 @@ class Schedule(msgspec.Struct):
     prefill_decode_interval: A[
         Optional[int],
         Arg(
-            help="The number of decode rounds to run after a prefill batch before scheduling the next prefill. By default, this is disabled except for profiled Qwen3-VL serving configurations on Hopper. In data-parallel attention mode, the interval is synchronized across all DP ranks. Set to 0 to disable.",
+            help=(
+                "The number of decode rounds after a prefill before the next prefill. "
+                "Defaults to 1 at running batch size >= 12 for chunked CUDA DFlash "
+                "without PP, attention-DP, disaggregation, mixed chunks, priority "
+                "scheduling or HiSparse; profiled Qwen3-VL Hopper configurations "
+                "use their model default. Otherwise disabled. In attention-DP mode, "
+                "the interval is synchronized across ranks. Set to 0 to disable."
+            ),
             resolvable=True,
         ),
     ] = None
     prefill_decode_interval_min_bs: A[
         int,
-        "Apply --prefill-decode-interval only while the running batch holds at least this many requests. Below it, prefill is admitted every round so the batch fills quickly. In data-parallel attention mode, each rank compares its own running batch. Set to 0 to always apply the interval.",
+        Arg(
+            help=(
+                "Apply --prefill-decode-interval only while the running batch holds "
+                "at least this many requests. Below it, prefill is admitted every "
+                "round. The automatic DFlash minimum defaults to 12, overridable "
+                "with SGLANG_DFLASH_PREFILL_DECODE_MIN_BS. With an "
+                "explicit interval, 0 always applies it. In attention-DP mode, "
+                "each rank compares its own running batch."
+            ),
+            resolvable=True,
+        ),
     ] = 0
     enable_dynamic_chunking: A[
         bool,
