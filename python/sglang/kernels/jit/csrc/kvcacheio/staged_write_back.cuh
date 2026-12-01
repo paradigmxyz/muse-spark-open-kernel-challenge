@@ -81,12 +81,22 @@ inline void copy_page_first_pages_fallback(
     const size_t src_page_bytes = static_cast<size_t>(page_size * src_stride0 * elem_size);
     const size_t dst_page_bytes = static_cast<size_t>(page_size * dst_stride0 * elem_size);
     RuntimeCheck(src_page_bytes == dst_page_bytes, "Source and destination page spans must match");
-    for (const auto page_offset : irange(num_pages)) {
+    for (int64_t page_offset = 0; page_offset < num_pages;) {
+      // Consecutive host pages, which is mostly what its free list hands out, go as one copy: with one-token
+      // pages a copy each is the largest cost of a prefill chunk.
+      const int64_t dst_index = dst_indices_ptr[page_offset * page_size];
+      int64_t run = 1;
+      while (page_offset + run < num_pages &&
+             dst_indices_ptr[(page_offset + run) * page_size] == dst_index + run * page_size) {
+        ++run;
+      }
       const char* src_ptr = static_cast<const char*>(src_ptrs[tensor_id].data_ptr()) +
                             static_cast<size_t>(page_offset * page_size * src_stride0 * elem_size);
-      char* dst_ptr = static_cast<char*>(dst_ptrs[tensor_id].data_ptr()) +
-                      static_cast<size_t>(dst_indices_ptr[page_offset * page_size] * dst_stride0 * elem_size);
-      RuntimeDeviceCheck(cudaMemcpyAsync(dst_ptr, src_ptr, src_page_bytes, cudaMemcpyDeviceToHost, stream));
+      char* dst_ptr =
+          static_cast<char*>(dst_ptrs[tensor_id].data_ptr()) + static_cast<size_t>(dst_index * dst_stride0 * elem_size);
+      RuntimeDeviceCheck(
+          cudaMemcpyAsync(dst_ptr, src_ptr, static_cast<size_t>(run) * src_page_bytes, cudaMemcpyDeviceToHost, stream));
+      page_offset += run;
     }
   }
 }
@@ -107,6 +117,11 @@ inline bool try_copy_page_first_pages_batch(
   thread_local std::vector<CudaMemcpyBatchPtr> batch_srcs;
   thread_local std::vector<CudaMemcpyBatchPtr> batch_dsts;
   thread_local std::vector<size_t> batch_sizes;
+
+  if (static_cast<size_t>(page_size * src_ptrs[0].stride(0) * host::dtype_bytes(src_ptrs[0].dtype())) <
+      kLargeCopyThresholdBytes) {
+    return false;
+  }
 
   int driver_version = 0;
   cudaError_t driver_version_err = cudaDriverGetVersion(&driver_version);

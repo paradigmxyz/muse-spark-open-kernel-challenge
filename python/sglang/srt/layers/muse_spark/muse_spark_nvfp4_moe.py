@@ -138,10 +138,45 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
                 delattr(layer, native)
         return result
 
+    def _process_weights_for_hopper(self, layer):
+        """Repack the native experts into the serving layout that replaces Marlin's.
+
+        One copy of the experts fits next to the KV cache, so the natives go as
+        soon as the repack (a lossless permutation of their bytes) is made.
+        """
+        from sglang.srt.layers.muse_spark_okc_moe import (
+            serve_compile,
+            serve_pack,
+            serve_sync,
+        )
+
+        u13, u2 = serve_pack(
+            layer.gate_up_proj,
+            layer.gate_up_proj_weight_scale,
+            layer.down_proj,
+            layer.down_proj_weight_scale,
+        )
+        # One global scale for both GEMM1 halves (the gate's), in BF16, as Marlin
+        # keeps them; the post-expert RMSNorm cancels the per-expert gain.
+        gs13 = layer.gate_up_proj_weight_scale_2[:, 0].to(torch.bfloat16)
+        gs13 = gs13.float().contiguous()
+        gs2 = layer.down_proj_weight_scale_2.to(torch.bfloat16).float().contiguous()
+        for _, native in self._MARLIN_PARAM_ALIASES:
+            del layer._parameters[native]
+        # Now, before later allocations split the natives' segments: a segment with
+        # anything left in it never goes back to the KV pool (11 GB over the model).
+        torch.cuda.empty_cache()
+        layer.bind_hopper_weights(
+            u13=u13, u2=u2, gs13=gs13, gs2=gs2, sync=serve_sync(u13.device)
+        )
+        serve_compile()
+
     def process_weights_after_loading(self, layer):
         """Prepare the TRT-LLM layout from native HF parameters in place."""
         backend = getattr(self, "_moe_runner_backend", None)
         if backend is not None and backend.is_marlin():
+            if layer.hopper_experts_supported():
+                return self._process_weights_for_hopper(layer)
             return self._process_weights_for_marlin(layer)
         input_scale = layer.gate_up_proj_input_scale.max().float()
         output_scale = layer.down_proj_input_scale.max().float()

@@ -44,7 +44,7 @@ from sglang.srt.runtime_context import (
     get_forward,
     get_parallel,
 )
-from sglang.srt.utils.common import ceil_align
+from sglang.srt.utils.common import ceil_align, get_device_capability, is_cuda
 
 # Architectures whose decoder layers route attention/MLP through
 # layer boundaries with the standard participant linears, and for which SP
@@ -62,11 +62,32 @@ def initialize_layernorm_sp(*, model_config) -> None:
     """Materialize ``flags.sp.enabled``; runs once per worker after distributed
     setup, alongside ``initialize_dp_attention``."""
     architectures = model_config.hf_config.architectures
-    get_flags().sp.enabled = bool(
-        get_parallel().enable_layernorm_sp
-        and architectures
-        and architectures[0] in SP_SUPPORTED_ARCHITECTURES
+    architecture = architectures[0] if architectures else None
+    get_flags().sp.enabled = architecture in SP_SUPPORTED_ARCHITECTURES and (
+        bool(get_parallel().enable_layernorm_sp) or _hopper_sp(architecture)
     )
+
+
+def _hopper_sp(architecture: Optional[str]) -> bool:
+    """Muse Spark TP8/EP8 on Hopper runs prefill SP without the flag: it has neither
+    FlashInfer's A2A kernels nor the Blackwell fused collectives, so its experts run
+    on the gathered sequence (``sp_gathers_experts``)."""
+    parallel = get_parallel()
+    return (
+        is_muse_spark_architecture(architecture)
+        and parallel.tp_size == 8
+        and parallel.moe_ep_size == 8
+        and parallel.attn_dp_size == 1
+        and is_cuda()
+        and get_device_capability() == (9, 0)
+    )
+
+
+def sp_gathers_experts() -> bool:
+    """SP that shards only what every rank would repeat under plain TP (pooler, router,
+    norms, unpooler): tokens and routes are all-gathered for the experts, and their sums
+    reduce-scattered, instead of the A2A dispatch of ``--enable-layernorm-sp``."""
+    return layernorm_sp_enabled() and not get_parallel().enable_layernorm_sp
 
 
 def layernorm_sp_enabled() -> bool:
@@ -194,6 +215,7 @@ def sp_fused_matmul_eligible(linear) -> bool:
     if (
         not (_HAS_TORCH_SYMM_MEM_FUSED or getattr(linear, "_sp_use_cutlass", False))
         or linear.bias is not None
+        or getattr(linear, "_sp_use_nccl", False)
     ):
         return False
     from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod

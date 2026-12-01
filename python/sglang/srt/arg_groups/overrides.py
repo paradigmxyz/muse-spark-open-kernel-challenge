@@ -318,6 +318,11 @@ def _muse_spark_overrides(server_args: Any, hf_config: Any) -> dict:
     if cfg.kv_cache_dtype == "auto":
         logger.info("Use fp8_e4m3 KV cache by default for Muse Spark")
         overrides["kv_cache_dtype"] = "fp8_e4m3"
+    if cfg.swa_full_tokens_ratio is None:
+        # A sliding layer keeps about one window per request, a full layer the whole
+        # context: with long contexts the default ratio leaves most sliding slots unused
+        # and caps how many long requests fit in the full-attention pool.
+        overrides["swa_full_tokens_ratio"] = 0.1
     if cfg.mm_enable_dp_encoder is None and cfg.attn_dp_size > 1:
         # NaViT shards over the full TP group only, so attention TP narrower
         # than TP needs the replicated (data-parallel) encoder.
