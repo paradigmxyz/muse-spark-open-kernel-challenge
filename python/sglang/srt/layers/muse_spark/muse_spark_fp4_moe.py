@@ -51,6 +51,8 @@ _NVFP4_PER_TOKEN_SCALE_INV = 1.0 / (448.0 * 6.0)
 
 _MARLIN_SHAPE_ALIGNMENT = 64
 _MARLIN_BLOCK_SIZE_M_CANDIDATES = (8, 16, 32, 48, 64)
+# Measured on the EP path: tile 8 is never faster than tile 16.
+_MARLIN_EP_BLOCK_SIZE_M_CANDIDATES = (16, 32, 48, 64)
 
 
 def _resolve_moe_runner_backend():
@@ -407,8 +409,16 @@ class MuseSpark1xFp4Experts(nn.Module):
         local_topk_ids = local_topk_ids.contiguous()
         topk_weights = topk_scores.to(torch.float32).contiguous()
 
-        for block_size_m in _MARLIN_BLOCK_SIZE_M_CANDIDATES:
-            if num_tokens * topk / self.num_local_experts / block_size_m < 0.9:
+        # Routes spread over all experts; under EP only this rank's share is
+        # active, so the per-expert load comes from the global expert count.
+        tokens_per_expert = num_tokens * topk / self.global_num_experts
+        block_size_m_candidates = (
+            _MARLIN_EP_BLOCK_SIZE_M_CANDIDATES
+            if expert_map is not None
+            else _MARLIN_BLOCK_SIZE_M_CANDIDATES
+        )
+        for block_size_m in block_size_m_candidates:
+            if tokens_per_expert / block_size_m < 0.9:
                 break
 
         if num_tokens == 1 and topk <= 32 and expert_map is None:

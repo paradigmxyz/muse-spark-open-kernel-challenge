@@ -10,6 +10,7 @@ import json
 import logging
 import math
 from functools import cached_property
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 from sglang.srt.arg_groups.overrides import (
@@ -24,6 +25,12 @@ if TYPE_CHECKING:
     from sglang.srt.server_args import ServerArgs
 
 logger = logging.getLogger(__name__)
+
+# DFLASH drafts a whole block in one pass, so it keeps longer blocks than the
+# EAGLE defaults below at the same batch size.
+DFLASH_ADAPTIVE_CONFIG_PATH = str(
+    Path(__file__).with_name("dflash_adaptive_config.json")
+)
 
 DEFAULT_ADAPTIVE_CONFIG: dict[str, dict] = {
     "1": {
@@ -58,10 +65,18 @@ def adaptive_unsupported_reason(server_args: ServerArgs) -> str | None:
 
     cfg = resolving_view(server_args)
 
-    if cfg.speculative_algorithm not in ("EAGLE", "EAGLE3"):
+    if cfg.speculative_algorithm not in ("EAGLE", "EAGLE3", "DFLASH"):
         return (
             f"speculative_algorithm={cfg.speculative_algorithm} "
-            "(only EAGLE/EAGLE3 are supported)"
+            "(only EAGLE/EAGLE3/DFLASH are supported)"
+        )
+    if (
+        cfg.speculative_algorithm == "DFLASH"
+        and cfg.speculative_draft_window_size is not None
+    ):
+        return (
+            f"speculative_draft_window_size={cfg.speculative_draft_window_size} "
+            "is not supported (the compact draft cache is sized for one block)"
         )
     platform_worker_cls = SpeculativeAlgorithm.from_string(
         cfg.speculative_algorithm
@@ -324,6 +339,9 @@ class AdaptiveSpeculativeParams:
         if params.update(num_correct_drafts_per_req):
             return params.current_steps
         return None
+
+    def candidate_steps_for_batch(self, batch_size: int) -> list[int]:
+        return self._route(batch_size).candidate_steps
 
     def cuda_graph_bs_for_step(self, step: int) -> list[int] | None:
         """Return cuda_graph_bs values that can reach *step* at runtime.

@@ -1395,6 +1395,10 @@ def _init_adaptive_speculative_params(server_args: ServerArgs) -> None:
         resolve_candidate_steps_from_config,
     )
 
+    if cfg.speculative_algorithm == "DFLASH":
+        _init_dflash_adaptive_params(server_args)
+        return
+
     candidate_steps = resolve_candidate_steps_from_config(
         cfg_path=cfg.speculative_adaptive_config,
     )
@@ -1425,6 +1429,39 @@ def _init_adaptive_speculative_params(server_args: ServerArgs) -> None:
         "_init_adaptive_speculative_params",
         speculative_num_draft_tokens=cfg.speculative_num_steps + 1,
     )
+
+
+def _init_dflash_adaptive_params(server_args: ServerArgs) -> None:
+    """A DFLASH candidate step is the drafts per block: block_size - 1."""
+    cfg = resolving_view(server_args)
+    from sglang.srt.speculative.adaptive_spec_params import (
+        DFLASH_ADAPTIVE_CONFIG_PATH,
+        resolve_candidate_steps_from_config,
+    )
+
+    if cfg.speculative_adaptive_config is None:
+        declare_resolution(
+            server_args,
+            "_init_dflash_adaptive_params",
+            speculative_adaptive_config=DFLASH_ADAPTIVE_CONFIG_PATH,
+        )
+    candidate_steps = resolve_candidate_steps_from_config(
+        cfg_path=cfg.speculative_adaptive_config,
+    )
+
+    block_size = cfg.speculative_dflash_block_size or cfg.speculative_num_draft_tokens
+    if block_size is None:
+        declare_resolution(
+            server_args,
+            "_init_dflash_adaptive_params",
+            speculative_num_draft_tokens=candidate_steps[len(candidate_steps) // 2] + 1,
+        )
+    elif block_size - 1 not in candidate_steps:
+        raise ValueError(
+            f"DFLASH block size {block_size} is not in the adaptive config: "
+            f"candidate_steps {candidate_steps} allow block sizes "
+            f"{[steps + 1 for steps in candidate_steps]}."
+        )
 
 
 def _auto_choose_speculative_params(server_args: ServerArgs, model_arch: str) -> tuple:
