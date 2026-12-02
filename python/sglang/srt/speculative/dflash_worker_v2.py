@@ -114,9 +114,31 @@ _is_npu = is_npu()
 
 
 if TYPE_CHECKING:
+    from sglang.srt.configs.draft_parallel import DraftParallelLayout
+    from sglang.srt.distributed.parallel_state import GroupCoordinator
     from sglang.srt.model_executor.model_runner import ModelRunner
 
 logger = logging.getLogger(__name__)
+
+# Estimated, not measured: smallest M whose per-rank projection saving covers
+# the NCCL all-gather; spec-v2 verify batches (bs x block_size) normally stay below.
+_TARGET_HIDDEN_ROW_SPLIT_MIN_TOKENS = 1024
+
+
+def _resolve_target_hidden_row_split_group(
+    layout: "DraftParallelLayout",
+) -> Optional["GroupCoordinator"]:
+    """TP group whose ranks all hold the same target_hidden rows, else None."""
+    parallel = get_parallel()
+    if (
+        layout.tp_group is None
+        and not parallel.attn_dp_enabled
+        and parallel.attn_cp_size == 1
+        and parallel.tp_group.world_size > 1
+    ):
+        return parallel.tp_group
+    return None
+
 
 _FusedKVMaterializeHelper = None
 
@@ -427,6 +449,9 @@ class DFlashWorkerV2(BaseSpecWorker):
         )
         # Inside the draft scope the context answers the draft's narrowed rank.
         self._target_tp_rank = get_parallel().tp_rank
+        self._target_hidden_row_split_group = _resolve_target_hidden_row_split_group(
+            self.draft_parallel_layout
+        )
         with draft_pp_context(), draft_tp_context(self.draft_parallel_layout):
             bundle = build_draft_tp_worker(
                 server_args=server_args,
@@ -1818,6 +1843,25 @@ class DFlashWorkerV2(BaseSpecWorker):
         physical ids for a fused draft, the virtual ids for a private one."""
         return plan.write_ids(self.draft_model_runner.kv_index_translator)
 
+    def _project_target_hidden(self, target_hidden: torch.Tensor) -> torch.Tensor:
+        """Row-wise draft projection; large M splits rows across the TP group."""
+        group = self._target_hidden_row_split_group
+        num_tokens = target_hidden.shape[0]
+        if group is None or num_tokens < _TARGET_HIDDEN_ROW_SPLIT_MIN_TOKENS:
+            return self.draft_model.project_target_hidden(target_hidden)
+        rows_per_rank = -(-num_tokens // group.world_size)
+        start = group.rank_in_group * rows_per_rank
+        local = self.draft_model.project_target_hidden(
+            target_hidden[start : start + rows_per_rank]
+        )
+        # The last rank owns fewer rows when M % world != 0; zero rows fill its block.
+        pad_rows = rows_per_rank - local.shape[0]
+        if pad_rows > 0:
+            local = torch.nn.functional.pad(local, (0, 0, 0, pad_rows))
+        out = local.new_empty((rows_per_rank * group.world_size, local.shape[1]))
+        group.all_gather_into_tensor(out, local.contiguous())
+        return out[:num_tokens]
+
     def _append_target_hidden_to_draft_kv_by_loc(
         self,
         *,
@@ -1926,7 +1970,7 @@ class DFlashWorkerV2(BaseSpecWorker):
             torch.inference_mode(),
             draft_tp_context(self.draft_parallel_layout),
         ):
-            ctx_hidden = self.draft_model.project_target_hidden(target_hidden)
+            ctx_hidden = self._project_target_hidden(target_hidden)
             if self.lilicorr is not None:
                 self._lilicorr_anchor = publish_anchor(
                     draft_sampler=self._draft_sampler,
