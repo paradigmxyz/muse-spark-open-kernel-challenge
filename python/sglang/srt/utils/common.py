@@ -605,6 +605,17 @@ def async_h2d_stack(
     return torch.stack(tensors, out=out).to(device, non_blocking=pin)
 
 
+def async_h2d_tensor(tensor: torch.Tensor, device: torch.device | str) -> torch.Tensor:
+    """Copy ``tensor`` to ``device``, staging host tensors in pinned memory."""
+    if not tensor.is_cpu:
+        return tensor.to(device)
+    if not is_pin_memory_available(device):
+        return tensor.to(device, non_blocking=True)
+    if not tensor.is_pinned():
+        tensor = tensor.pin_memory()
+    return tensor.to(device, non_blocking=True)
+
+
 def async_d2h(tensor: torch.Tensor) -> torch.Tensor:
     """Enqueue an accelerator-to-pinned-host copy on the current stream."""
     if tensor.device.type == "cpu":

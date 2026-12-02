@@ -2026,6 +2026,8 @@ class Envs:
     SGLANG_ENABLE_MUSE_SPARK_FINALIZE_AR = EnvBool(True)
     # Fuse the unpooler all-gather into the FFN-boundary norm-residual kernel.
     SGLANG_ENABLE_MUSE_SPARK_AG_NORM_FUSION = EnvBool(True)
+    # SM90 NVFP4 experts on the grouped W4A16 kernel instead of Marlin (--moe-runner-backend marlin).
+    SGLANG_ENABLE_MUSE_SPARK_SM90_GROUPED_MOE = EnvBool(True)
     SGLANG_USE_CUSTOM_ROUTER_SUM = EnvBoolWithAlias(
         False, deprecated_name="SGLANG_USE_TRITON_ROUTER_SUM"
     )
