@@ -184,15 +184,22 @@ except Exception:
     _HAS_TORCH_SYMM_MEM_FUSED = False
 
 
-def sp_fused_matmul_eligible(linear) -> bool:
+def sp_fused_matmul_eligible(linear, num_tokens: int) -> bool:
     """Whether the selected fused matmul+collective path applies.
 
-    Muse Spark selects CUTLASS; other models keep the Torch symmetric-memory
+    Muse Spark selects CUTLASS on Blackwell; others keep the Torch symmetric-memory
     path. Both require an unquantized, bias-free bf16/fp16 linear. The decision
-    depends only on static layer properties and is identical across TP ranks.
+    depends only on static layer properties and the token count, so it is
+    identical across TP ranks.
+    A model sets ``_sp_fused_matmul = False`` on a linear to keep the plain
+    all-gather / reduce-scatter around its GEMM, or ``_sp_fused_matmul_min_tokens``
+    to keep it below that many tokens.
+    Both paths leave the same sequence shard, so the choice may differ per batch.
     """
     if (
         not (_HAS_TORCH_SYMM_MEM_FUSED or getattr(linear, "_sp_use_cutlass", False))
+        or not getattr(linear, "_sp_fused_matmul", True)
+        or num_tokens < getattr(linear, "_sp_fused_matmul_min_tokens", 0)
         or linear.bias is not None
     ):
         return False
@@ -214,7 +221,7 @@ def column_parallel_g_matmul(
     tile-gated all-gather; other models retain their existing implementation.
     """
     num_tokens = sp_num_tokens()
-    if sp_fused_matmul_eligible(linear):
+    if sp_fused_matmul_eligible(linear, num_tokens):
         if getattr(linear, "_sp_use_cutlass", False):
             from sglang.kernels.ops.communication.sp_collective_gemm import (
                 all_gather_matmul,
@@ -256,7 +263,7 @@ def row_parallel_gbar_matmul(linear, input_: torch.Tensor, bias) -> torch.Tensor
     padded = ceil_align(num_tokens, tp_size)
     if padded != num_tokens:
         x = torch.nn.functional.pad(x, (0, 0, 0, padded - num_tokens))
-    if sp_fused_matmul_eligible(linear):
+    if sp_fused_matmul_eligible(linear, num_tokens):
         if getattr(linear, "_sp_use_cutlass", False):
             from sglang.kernels.ops.communication.sp_collective_gemm import (
                 matmul_reduce_scatter,

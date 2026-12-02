@@ -538,6 +538,20 @@ class MuseSpark1xFp4Experts(nn.Module):
             )
         if pre_expert_norm is not None:
             hidden_states = pre_expert_norm(hidden_states)
+        fused_moe = getattr(self, "fused_moe_sm90", None)
+        if fused_moe is not None:
+            # MuseSparkNvFp4FusedMoEMethod repacked the experts for it at load.
+            # It runs the whole Marlin path in one launch, or a few for prefill.
+            if self._post_expert_norm is not post_expert_norm:
+                self.set_post_expert_norm(post_expert_norm)
+            return fused_moe(
+                hidden_states,
+                topk_ids,
+                topk_scores,
+                self._post_expert_norm_weight,
+                self._post_expert_norm_eps,
+                self._post_expert_norm_weight_first,
+            )
         expert_outputs, local_topk_ids = self._marlin_expert_outputs(
             hidden_states, topk_scores, topk_ids
         )

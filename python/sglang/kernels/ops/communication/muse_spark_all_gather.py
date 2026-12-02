@@ -32,6 +32,9 @@ if TYPE_CHECKING:
 
 SMALL_PROJECTION_MAX_TOKENS = 8
 MAX_TOKENS = 512
+# Hopper and B300 also take this path above SMALL_PROJECTION_MAX_TOKENS rows.
+# Reading the weight is most of a decode GEMM's time, and each rank reads 1/tp of it.
+LARGE_PROJECTION_CAPABILITIES = ((9, 0), (10, 3))
 _VEC = 8
 
 
@@ -72,7 +75,8 @@ def gemm_ag_supported(
             or (
                 comm.world_size in (4, 8)
                 and n in (4096, 8192)
-                and torch.cuda.get_device_capability(x.device) == (10, 3)
+                and torch.cuda.get_device_capability(x.device)
+                in LARGE_PROJECTION_CAPABILITIES
             )
         )
         and weight.shape[1] == k

@@ -1018,7 +1018,11 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         return input_ids, token_type_ids
 
     async def _tokenize_texts(
-        self, texts: Union[str, List[str]], is_cross_encoder: bool = False
+        self,
+        texts: Union[str, List[str]],
+        is_cross_encoder: bool = False,
+        *,
+        cache_generation_prompt: bool = False,
     ) -> Union[
         Tuple[List[int], Optional[List[int]]],
         Tuple[List[List[int]], Optional[List[List[int]]]],
@@ -1065,11 +1069,26 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 input_ids = [self.tokenizer.encode(t) for t in tokenizer_input]
                 token_type_ids = None
             else:
-                encoded = self.tokenizer(tokenizer_input, **tokenizer_kwargs)
-                input_ids = encoded["input_ids"]
-                token_type_ids = (
-                    encoded.get("token_type_ids") if is_cross_encoder else None
-                )
+                input_ids = None
+                token_type_ids = None
+                if (
+                    cache_generation_prompt
+                    and not is_cross_encoder
+                    and input_format == InputFormat.SINGLE_STRING
+                ):
+                    from sglang.srt.entrypoints.openai.incremental_prompt_encode_specials import (
+                        try_incremental_batch_ids,
+                    )
+
+                    input_ids = try_incremental_batch_ids(
+                        self.tokenizer, tokenizer_input, tokenizer_kwargs
+                    )
+                if input_ids is None:
+                    encoded = self.tokenizer(tokenizer_input, **tokenizer_kwargs)
+                    input_ids = encoded["input_ids"]
+                    token_type_ids = (
+                        encoded.get("token_type_ids") if is_cross_encoder else None
+                    )
 
         # vLLM's OpenAI embeddings endpoint includes special tokens for
         # encoder models. EmbeddingGemma's restored Gemma tokenizer adds BOS
@@ -1144,7 +1163,10 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 input_ids = []
             else:
                 input_ids, token_type_ids = await self._tokenize_texts(
-                    input_text, is_cross_encoder_request
+                    input_text,
+                    is_cross_encoder_request,
+                    cache_generation_prompt=isinstance(obj, GenerateReqInput)
+                    and not contains_mm_input,
                 )
 
         if contains_mm_input and get_disagg().language_model_only:

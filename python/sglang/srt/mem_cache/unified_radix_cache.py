@@ -116,6 +116,7 @@ from sglang.srt.runtime_context import (
     get_memory,
     get_model,
     get_observability,
+    get_parallel,
 )
 from sglang.srt.session.streaming_session import StreamingSession, is_virtual_node
 from sglang.srt.utils.common import ceil_align
@@ -352,14 +353,46 @@ class UnifiedRadixCache(BasePrefixCache):
             f"Tree Core: {type(self.tree_core).__name__}"
         )
 
-    def _all_reduce_attn_groups(self, tensor: torch.Tensor, op):
+    def _all_reduce_attn_groups(
+        self, tensor: torch.Tensor, op, *, gather_ready_counts: bool = False
+    ):
         reduced = False
         for group in (self.attn_cp_group, self.attn_tp_group):
             if group is not None and torch.distributed.get_world_size(group=group) > 1:
-                torch.distributed.all_reduce(tensor, op=op, group=group)
+                self._reduce_attn_group(tensor, op, group, gather_ready_counts)
                 reduced = True
         if not reduced and self.tp_world_size > 1:
-            torch.distributed.all_reduce(tensor, op=op, group=self.tp_group)
+            self._reduce_attn_group(tensor, op, self.tp_group, gather_ready_counts)
+
+    @staticmethod
+    def _reduce_attn_group(tensor, op, group, gather_ready_counts):
+        """Gathering small readiness vectors avoids Gloo's serial ring transfers."""
+        world_size = torch.distributed.get_world_size(group=group)
+        if not (
+            gather_ready_counts
+            and op == torch.distributed.ReduceOp.MIN
+            and tensor.device.type == "cpu"
+            and tensor.dtype == torch.int64
+            and tensor.ndim == 1
+            and tensor.is_contiguous()
+            and tensor.numel() <= 32
+            and 8 <= world_size <= 16
+            and torch.distributed.get_backend(group) == "gloo"
+        ):
+            torch.distributed.all_reduce(tensor, op=op, group=group)
+            return
+
+        # No rank may act on its local readiness before receiving the minimum.
+        root = torch.distributed.get_process_group_ranks(group)[0]
+        gathered = (
+            [torch.empty_like(tensor) for _ in range(world_size)]
+            if torch.distributed.get_rank() == root
+            else None
+        )
+        torch.distributed.gather(tensor, gather_list=gathered, dst=root, group=group)
+        if gathered is not None:
+            tensor.copy_(torch.stack(gathered).amin(dim=0))
+        torch.distributed.broadcast(tensor, src=root, group=group)
 
     def _drain_async_work(self):
         """
@@ -3453,7 +3486,15 @@ class UnifiedRadixCache(BasePrefixCache):
             dtype=torch.int64,
             device="cpu",
         )
-        if self.host_memory_mode == "buffer_only" and self.pp_size > 1:
+        if (
+            envs.SGLANG_HICACHE_GATHER_READY_COUNTS.get()
+            and self.pp_size == 1
+            and get_parallel().nnodes == 1
+        ):
+            self._all_reduce_attn_groups(
+                ready_counts, torch.distributed.ReduceOp.MIN, gather_ready_counts=True
+            )
+        elif self.host_memory_mode == "buffer_only" and self.pp_size > 1:
             self._all_reduce_attn_groups(ready_counts, torch.distributed.ReduceOp.MIN)
         else:
             self._all_reduce(ready_counts, torch.distributed.ReduceOp.MIN)

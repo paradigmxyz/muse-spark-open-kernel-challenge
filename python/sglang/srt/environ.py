@@ -820,6 +820,9 @@ class Envs:
     # HiCache host<->device transfers use the TMA staging kernel when the GPU
     # (sm_90+), row size and page size allow; set to 0 to force the register kernel.
     SGLANG_HICACHE_TMA_TRANSFER = EnvBool(True)
+    # Gather HiCache's Gloo readiness counters to one rank and broadcast their minimum,
+    # which chains fewer transfers than the ring all-reduce; all ranks must agree.
+    SGLANG_HICACHE_GATHER_READY_COUNTS = EnvBool(True)
     # Base token count for each MLA/DSA dedup broadcast chunk.
     SGLANG_MLA_DEDUP_CHUNK_TOKENS = EnvInt(2048)
     SGLANG_HICACHE_HF3FS_CONFIG_PATH = EnvStr(None)
@@ -1349,6 +1352,9 @@ class Envs:
     # Enable the allowlisted low-M BF16 Split-K GEMM path on Blackwell. Shapes
     # outside the measured allowlist continue to use CuTe DSL/cuBLAS.
     SGLANG_ENABLE_BF16_SPLITK_GEMM = EnvBool(True)
+    # Enable the SM90 stream-K Triton kernel for GEMMs in streamk_gemm_sm90's table.
+    # Unsupported calls keep the existing dispatcher fallback.
+    SGLANG_ENABLE_SM90_STREAMK_GEMM = EnvBool(True)
     SGLANG_DEEPGEMM_STANDARD_LAYOUT = EnvStr("auto")
     SGLANG_DEEPGEMM_MASKED_MEMORY_BUDGET_FRACTION = EnvFloat(0.25)
     # Cap the DeepGEMM masked grouped-GEMM per-expert padded capacity at
@@ -1676,6 +1682,16 @@ class Envs:
     # Shorter prompts use the single-call encode; below this the gain is eaten
     # by rayon dispatch and the id merge.
     SGLANG_PARALLEL_PROMPT_ENCODE_MIN_CHARS = EnvInt(32768)
+    # Cache the token ids of prompt pieces split at added tokens, so a later chat turn
+    # encodes only its new pieces; the ids are those of one encode of the whole prompt.
+    # Prompts shorter than SGLANG_PARALLEL_PROMPT_ENCODE_MIN_CHARS skip it.
+    SGLANG_INCREMENTAL_PROMPT_ENCODE = EnvBool(True)
+    # Skip decoding a chat prompt's token ids back to text unless the request needs it.
+    SGLANG_LAZY_DECODE_PROMPT = EnvBool(True)
+    # Also serve the tokenizer manager's encode of a single-text generate prompt from
+    # that cache, when the tokenizer adds a fixed special-token prefix and suffix.
+    # Off whenever SGLANG_INCREMENTAL_PROMPT_ENCODE is off.
+    SGLANG_INCREMENTAL_PROMPT_ENCODE_SPECIALS = EnvBool(True)
     SGLANG_REQUEST_STATE_WAIT_TIMEOUT = EnvInt(4)
     SGLANG_DEFAULT_THINKING = EnvBool(False)
 
@@ -2026,6 +2042,13 @@ class Envs:
     SGLANG_ENABLE_MUSE_SPARK_FINALIZE_AR = EnvBool(True)
     # Fuse the unpooler all-gather into the FFN-boundary norm-residual kernel.
     SGLANG_ENABLE_MUSE_SPARK_AG_NORM_FUSION = EnvBool(True)
+    # On SM90, the Marlin backend's NVFP4 routed experts run the fused kernels of
+    # kernels/ops/moe/muse_spark_fused_moe_sm90.py: Marlin's math, fewer launches.
+    SGLANG_ENABLE_MUSE_SPARK_FUSED_MOE_SM90 = EnvBool(True)
+    # Off Blackwell, from this many tokens Muse Spark's sequence-parallel attention and
+    # dense-MLP projections overlap their all-gather / reduce-scatter with the GEMM
+    # (Torch symmetric-memory fused ops); 0 keeps the plain collectives.
+    SGLANG_MUSE_SPARK_SP_FUSED_MATMUL_MIN_TOKENS = EnvInt(4096)
     SGLANG_USE_CUSTOM_ROUTER_SUM = EnvBoolWithAlias(
         False, deprecated_name="SGLANG_USE_TRITON_ROUTER_SUM"
     )

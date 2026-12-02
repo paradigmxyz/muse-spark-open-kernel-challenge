@@ -159,15 +159,19 @@ def validate_layernorm_sp(
                     "Muse MegaMoE prefill requires --moe-a2a-backend none or flashinfer; "
                     "MegaMoE performs its own dispatch/combine and decode uses all-reduce."
                 )
-        elif moe_a2a_backend != "flashinfer":
+        elif moe_a2a_backend not in ("none", "flashinfer"):
             raise ValueError(
                 "Muse Spark --enable-layernorm-sp requires "
-                "--moe-a2a-backend flashinfer."
+                "--moe-a2a-backend flashinfer, or none to all-gather the expert "
+                "inputs and reduce-scatter the expert outputs."
             )
-        if moe_runner_backend != "flashinfer_trtllm":
+        # Without A2A or MegaMoE, any expert runner computes the gathered rows.
+        if moe_runner_backend != "flashinfer_trtllm" and (
+            enable_megamoe_for_layernorm_sp or moe_a2a_backend != "none"
+        ):
             raise ValueError(
-                "Muse Spark --enable-layernorm-sp requires "
-                "--moe-runner-backend flashinfer_trtllm."
+                "Muse Spark --enable-layernorm-sp with MegaMoE or FlashInfer A2A "
+                "requires --moe-runner-backend flashinfer_trtllm."
             )
     if attn_dp_enabled:
         raise ValueError(

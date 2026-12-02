@@ -182,6 +182,11 @@ def _build_plan(tokenizer):
         cfg = json.loads(backend.to_str())
     except Exception:
         return None
+    return _build_backend_plan(backend, cfg)
+
+
+def _build_backend_plan(backend, cfg):
+    """Check the backend pipeline and identify exact added-token boundaries."""
     if not _pre_tokenizer_safe(cfg.get("pre_tokenizer")):
         return None
     if not _post_processor_safe(cfg.get("post_processor")):
@@ -264,6 +269,13 @@ def parallel_prompt_encode(tokenizer, text, encode_kwargs=None):
         _parallel_pid = pid
         _parallel_ok = None
     encode_kwargs = encode_kwargs or {}
+    from sglang.srt.entrypoints.openai.incremental_prompt_encode import (
+        try_incremental_prompt_encode,
+    )
+
+    cached_ids = try_incremental_prompt_encode(tokenizer, text, encode_kwargs)
+    if cached_ids is not None:
+        return cached_ids
     if (
         _parallel_ok is False
         or not envs.SGLANG_PARALLEL_PROMPT_ENCODE.get()
