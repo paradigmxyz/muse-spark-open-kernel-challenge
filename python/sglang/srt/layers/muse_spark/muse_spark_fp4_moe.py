@@ -53,6 +53,19 @@ _MARLIN_SHAPE_ALIGNMENT = 64
 _MARLIN_BLOCK_SIZE_M_CANDIDATES = (8, 16, 32, 48, 64)
 
 
+def _marlin_block_size_m(num_tokens: int, topk: int, global_num_experts: int) -> int:
+    """Smallest candidate block that the average expert's routes do not fill.
+
+    Routes spread over every expert, so under EP a local expert receives
+    ``num_tokens * topk / global_num_experts`` of them on average.
+    """
+    routes_per_expert = num_tokens * topk / global_num_experts
+    for block_size_m in _MARLIN_BLOCK_SIZE_M_CANDIDATES:
+        if routes_per_expert / block_size_m < 0.9:
+            break
+    return block_size_m
+
+
 def _resolve_moe_runner_backend():
     backend = get_moe_runner_backend()
     if not backend.is_auto():
@@ -407,9 +420,7 @@ class MuseSpark1xFp4Experts(nn.Module):
         local_topk_ids = local_topk_ids.contiguous()
         topk_weights = topk_scores.to(torch.float32).contiguous()
 
-        for block_size_m in _MARLIN_BLOCK_SIZE_M_CANDIDATES:
-            if num_tokens * topk / self.num_local_experts / block_size_m < 0.9:
-                break
+        block_size_m = _marlin_block_size_m(num_tokens, topk, self.global_num_experts)
 
         if num_tokens == 1 and topk <= 32 and expert_map is None:
             from sglang.kernels.ops.moe.moe_align_single_token import (
