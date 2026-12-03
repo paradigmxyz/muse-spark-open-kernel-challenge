@@ -14,7 +14,7 @@ as the no-post-norm fallback and reference.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, NamedTuple, Optional
 
 import torch
 from torch import nn
@@ -51,6 +51,15 @@ _NVFP4_PER_TOKEN_SCALE_INV = 1.0 / (448.0 * 6.0)
 
 _MARLIN_SHAPE_ALIGNMENT = 64
 _MARLIN_BLOCK_SIZE_M_CANDIDATES = (8, 16, 32, 48, 64)
+# Token count from which Marlin experts run as dequantized BF16 grouped GEMMs on
+# Hopper. Estimated from the dequant cost (one BF16 copy of every local expert
+# per layer) against Marlin's mma.sync throughput; re-tune when either changes.
+_BF16_GROUPED_MIN_TOKENS = 8192
+# Experts dequantized at a time: bounds the BF16 weight scratch to about
+# 100 MB per expert at Muse's shapes.
+_BF16_GROUPED_EXPERTS_PER_STEP = 8
+# Rows per expert are padded to this multiple for torch._grouped_mm.
+_BF16_GROUPED_ROW_ALIGN = 16
 
 
 def _resolve_moe_runner_backend():
@@ -517,6 +526,116 @@ class MuseSpark1xFp4Experts(nn.Module):
             has_inactive_prefix_count=expert_map is None,
         ).view(num_tokens, topk, size_k), local_topk_ids
 
+    def _use_bf16_grouped_experts(self, hidden_states: torch.Tensor) -> bool:
+        from sglang.srt.layers.quantization.marlin_nvfp4_dequant import (
+            bf16_grouped_mm_supported,
+        )
+
+        # The path reads expert counts back to the host, so never under capture.
+        return (
+            hidden_states.shape[0] >= _BF16_GROUPED_MIN_TOKENS
+            and hidden_states.dtype == torch.bfloat16
+            and self._sm_major == 9
+            and not torch.cuda.is_current_stream_capturing()
+            and bf16_grouped_mm_supported(hidden_states.device)
+        )
+
+    def _bf16_grouped_expert_outputs(
+        self,
+        hidden_states: torch.Tensor,
+        topk_ids: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Large-batch twin of ``_marlin_expert_outputs`` with the same outputs.
+
+        Routes are sorted by local expert, each step of experts is dequantized
+        exactly from the Marlin layout to BF16, and both projections run as
+        dense grouped GEMMs. Global scales are applied to the GEMM outputs,
+        as in Marlin.
+        """
+        from sglang.kernels.ops.activation.activation import silu_and_mul
+        from sglang.srt.layers.moe.token_dispatcher.standard import (
+            _map_topk_ids_to_local_experts,
+        )
+
+        num_tokens, size_k = hidden_states.shape
+        topk = topk_ids.shape[1]
+        local_topk_ids = topk_ids.to(torch.int32)
+        if self._expert_map is not None:
+            local_topk_ids = _map_topk_ids_to_local_experts(
+                local_topk_ids, self._expert_map
+            )
+        local_topk_ids = local_topk_ids.contiguous()
+
+        plan = _plan_grouped_routes(
+            local_topk_ids.view(-1),
+            num_experts=self.num_local_experts,
+            row_align=_BF16_GROUPED_ROW_ALIGN,
+        )
+        expert_input = hidden_states.new_empty((plan.num_padded_rows, size_k))
+        expert_input[plan.padded_rows] = hidden_states[plan.routes // topk]
+        expert_output = hidden_states.new_empty((plan.num_padded_rows, size_k))
+        step = _BF16_GROUPED_EXPERTS_PER_STEP
+        for first in range(0, self.num_local_experts, step):
+            last = min(first + step, self.num_local_experts)
+            self._run_bf16_grouped_step(
+                plan,
+                first=first,
+                last=last,
+                expert_input=expert_input,
+                expert_output=expert_output,
+                silu_and_mul=silu_and_mul,
+            )
+        expert_outputs = hidden_states.new_empty((num_tokens * topk, size_k))
+        expert_outputs[plan.routes] = expert_output[plan.padded_rows]
+        return expert_outputs.view(num_tokens, topk, size_k), local_topk_ids
+
+    def _run_bf16_grouped_step(
+        self,
+        plan: "_GroupedRoutePlan",
+        *,
+        first: int,
+        last: int,
+        expert_input: torch.Tensor,
+        expert_output: torch.Tensor,
+        silu_and_mul,
+    ) -> None:
+        from sglang.srt.layers.quantization.marlin_nvfp4_dequant import (
+            dequant_marlin_nvfp4_experts,
+            marlin_nvfp4_global_scale,
+        )
+
+        row_start = plan.padded_starts[first]
+        row_end = plan.padded_ends[last - 1]
+        if row_end == row_start:
+            return
+        size_k = expert_input.shape[1]
+        size_n = self.intermediate_size_per_partition
+        offsets = (plan.padded_ends_device[first:last] - row_start).to(torch.int32)
+        row_expert = plan.padded_row_expert[row_start:row_end]
+
+        w13 = dequant_marlin_nvfp4_experts(
+            self.w13_weight, self.w13_weight_scale, first, last, size_k, 2 * size_n
+        )
+        gate_up = torch._grouped_mm(
+            expert_input[row_start:row_end], w13.transpose(1, 2), offs=offsets
+        )
+        del w13
+        gate_up_scale = marlin_nvfp4_global_scale(self.w13_weight_scale_2)[row_expert]
+        gate_up = (gate_up.float() * gate_up_scale[:, None]).to(expert_input.dtype)
+        intermediate = expert_input.new_empty((row_end - row_start, size_n))
+        silu_and_mul(gate_up, intermediate)
+        del gate_up
+
+        w2 = dequant_marlin_nvfp4_experts(
+            self.w2_weight, self.w2_weight_scale, first, last, size_n, size_k
+        )
+        down = torch._grouped_mm(intermediate, w2.transpose(1, 2), offs=offsets)
+        del w2, intermediate
+        down_scale = marlin_nvfp4_global_scale(self.w2_weight_scale_2)[row_expert]
+        expert_output[row_start:row_end] = (
+            down.float() * down_scale[:, None]
+        ).to(expert_output.dtype)
+
     def _forward_marlin(
         self,
         hidden_states: torch.Tensor,
@@ -538,9 +657,14 @@ class MuseSpark1xFp4Experts(nn.Module):
             )
         if pre_expert_norm is not None:
             hidden_states = pre_expert_norm(hidden_states)
-        expert_outputs, local_topk_ids = self._marlin_expert_outputs(
-            hidden_states, topk_scores, topk_ids
-        )
+        if self._use_bf16_grouped_experts(hidden_states):
+            expert_outputs, local_topk_ids = self._bf16_grouped_expert_outputs(
+                hidden_states, topk_ids
+            )
+        else:
+            expert_outputs, local_topk_ids = self._marlin_expert_outputs(
+                hidden_states, topk_scores, topk_ids
+            )
         if self._post_expert_norm is not post_expert_norm:
             self.set_post_expert_norm(post_expert_norm)
         if self._post_expert_norm_weight is not None:
@@ -790,3 +914,52 @@ __all__ = [
     "finalize_with_post_expert_norm",
     "finalize_identity_with_post_expert_norm",
 ]
+
+
+class _GroupedRoutePlan(NamedTuple):
+    """Routes sorted by local expert, each expert's rows padded to an aligned block."""
+
+    routes: torch.Tensor  # [R] flat (token * topk + slot) indices, by expert
+    padded_rows: torch.Tensor  # [R] each route's row in the padded layout
+    padded_row_expert: torch.Tensor  # [R_padded] local expert of each padded row
+    padded_ends_device: torch.Tensor  # [E] cumulative padded rows
+    padded_starts: list[int]
+    padded_ends: list[int]
+    num_padded_rows: int
+
+
+def _plan_grouped_routes(
+    flat_local_ids: torch.Tensor, *, num_experts: int, row_align: int
+) -> _GroupedRoutePlan:
+    """Sort routes by local expert (-1: not on this rank) with one host readback."""
+    sort_key = torch.where(flat_local_ids >= 0, flat_local_ids, num_experts)
+    order = torch.argsort(sort_key, stable=True)
+    counts = torch.bincount(sort_key, minlength=num_experts + 1)[:num_experts]
+    padded_counts = (counts + row_align - 1) // row_align * row_align
+    ends = counts.cumsum(0)
+    padded_ends = padded_counts.cumsum(0)
+    host = torch.cat((ends, padded_ends)).tolist()
+    num_routes = host[num_experts - 1]
+    padded_ends_host = host[num_experts:]
+    padded_starts_host = [0] + padded_ends_host[:-1]
+
+    routes = order[:num_routes]
+    route_expert = sort_key[routes].long()
+    rank_in_expert = (
+        torch.arange(num_routes, device=routes.device) - (ends - counts)[route_expert]
+    )
+    padded_rows = (padded_ends - padded_counts)[route_expert] + rank_in_expert
+    padded_row_expert = torch.repeat_interleave(
+        torch.arange(num_experts, device=routes.device),
+        padded_counts,
+        output_size=padded_ends_host[-1],
+    )
+    return _GroupedRoutePlan(
+        routes=routes,
+        padded_rows=padded_rows,
+        padded_row_expert=padded_row_expert,
+        padded_ends_device=padded_ends,
+        padded_starts=padded_starts_host,
+        padded_ends=padded_ends_host,
+        num_padded_rows=padded_ends_host[-1],
+    )
