@@ -50,6 +50,7 @@ if TYPE_CHECKING:
 _NVFP4_PER_TOKEN_SCALE_INV = 1.0 / (448.0 * 6.0)
 
 _MARLIN_SHAPE_ALIGNMENT = 64
+# Rows per Marlin MoE block, tried in ascending order.
 _MARLIN_BLOCK_SIZE_M_CANDIDATES = (8, 16, 32, 48, 64)
 
 
