@@ -709,6 +709,11 @@ class MuseSpark1xMoE(nn.Module):
             hidden_states,
             router_input,
             ar_workspace=ar_workspace,
+            decode_or_verify=forward_batch is not None
+            and (
+                forward_batch.forward_mode.is_decode()
+                or forward_batch.forward_mode.is_target_verify()
+            ),
         )
         return self._reduce_and_unpool(output, already_reduced=ar_workspace is not None)
 
@@ -774,6 +779,7 @@ class MuseSpark1xMoE(nn.Module):
         router_input: Optional[torch.Tensor] = None,
         *,
         ar_workspace=None,
+        decode_or_verify: bool = False,
     ) -> torch.Tensor:
         if hidden_states.shape[0] == 0:
             return hidden_states.new_zeros((0, self.expert_hidden_size))
@@ -833,9 +839,22 @@ class MuseSpark1xMoE(nn.Module):
                 if use_split2
                 else self.gate(router_input)
             )
-            topk_scores, topk_ids, packed_topk_ids = self._routing_op()(
-                None, router_logits, self.top_k, True, want_packed=True
+            router = self._routing_op()
+            prepared_routes = (
+                self.experts.prepare_marlin_routing(
+                    router, router_logits, self.top_k, decode_or_verify
+                )
+                if self.nvfp4_checkpoint and not sp_active
+                else None
             )
+            marlin_routing = None
+            if prepared_routes is None:
+                topk_scores, topk_ids, packed_topk_ids = router(
+                    None, router_logits, self.top_k, True, want_packed=True
+                )
+            else:
+                topk_scores, topk_ids, marlin_routing = prepared_routes
+                packed_topk_ids = None
         if use_side_stream:
             main_stream.wait_stream(side_stream)
         if use_side_stream and not torch.cuda.is_current_stream_capturing():
@@ -844,6 +863,8 @@ class MuseSpark1xMoE(nn.Module):
                 if getattr(get_forward(), "sp_active", False)
                 else (topk_scores, topk_ids, packed_topk_ids)
             )
+            if marlin_routing is not None:
+                cross_stream_tensors += marlin_routing
             for tensor in cross_stream_tensors:
                 if tensor is not None:
                     tensor.record_stream(main_stream)
@@ -871,6 +892,8 @@ class MuseSpark1xMoE(nn.Module):
                 prepared_input=prepared_input,
                 packed_topk_ids=packed_topk_ids,
                 ar_workspace=ar_workspace,
+                decode_or_verify=decode_or_verify,
+                marlin_routing=marlin_routing,
             )
         else:
             if self.pre_expert_norm is not None:

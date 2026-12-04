@@ -769,6 +769,10 @@ class FusedMuseSparkRouting(BaseFusedOp):
         topk: int,
         renormalize: bool,
         want_packed: bool = False,
+        *,
+        marlin_expert_map=None,
+        marlin_routing=None,
+        marlin_block_size: int = 0,
     ):
         """Fused JIT CUDA kernel implementation."""
         assert renormalize, "MuseSpark routing requires renormalize=True"
@@ -800,6 +804,9 @@ class FusedMuseSparkRouting(BaseFusedOp):
             local_expert_mapping=self.local_expert_mapping,
             num_valid_tokens=self.num_valid_tokens,
             packed_topk_ids=packed,
+            marlin_expert_map=marlin_expert_map,
+            marlin_routing=marlin_routing,
+            marlin_block_size=marlin_block_size,
         )
         if want_packed:
             return topk_weights, topk_ids, packed
