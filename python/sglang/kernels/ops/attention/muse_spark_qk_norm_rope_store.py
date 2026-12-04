@@ -51,12 +51,14 @@ def _qk_rms_norm_fwd_kernel(
     FP8_KV_STORE: tl.constexpr,
     USE_PDL: tl.constexpr = False,
     FP8_MAX: tl.constexpr = FP8_E4M3_MAX,
+    PDL_EARLY_TRIGGER: tl.constexpr = True,
 ):
     # One (token, head) row per lane of the block; fp32 RMS reduction over D.
     if USE_PDL:
         tl.extra.cuda.gdc_wait()
-        # ---- PDL: Trigger next kernel here to increase overlap
-        tl.extra.cuda.gdc_launch_dependents()
+        if PDL_EARLY_TRIGGER:
+            # ---- PDL: Trigger next kernel here to increase overlap
+            tl.extra.cuda.gdc_launch_dependents()
     pid = tl.program_id(0)
     rows = pid * BLOCK_M + tl.arange(0, BLOCK_M)
     row_mask = rows < n_rows
@@ -336,6 +338,10 @@ class FusedQKNorm(BaseFusedOp):
         block_m, num_warps = _triton_config(n_rows)
         has_rope = positions is not None
         pdl = {"USE_PDL": True, "launch_pdl": True} if is_arch_support_pdl() else {}
+        if pdl and has_kv and torch.cuda.get_device_capability(qkv.device)[0] == 9:
+            # FA3 reads this kernel's cache stores next: let it launch on exit, as
+            # it did after the separate store, without assuming FA3 waits first.
+            pdl["PDL_EARLY_TRIGGER"] = False
         if has_rope:
             assert cos_sin_cache.is_contiguous() and positions.is_contiguous()
         if has_kv:

@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Optional
 
 import torch
 
+from sglang.kernels.ops.attention import muse_spark_verify_attention as verify_attention
 from sglang.kernels.ops.attention.metadata import (
     draft_extend_set_metadata,
     normal_decode_set_metadata,
@@ -20,6 +22,7 @@ from sglang.kernels.ops.attention.trtllm_mha_page_table import (
 )
 from sglang.kernels.ops.attention.utils import assert_buffer_fits
 from sglang.srt.configs.model_config import AttentionArch
+from sglang.srt.environ import envs
 from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
 from sglang.srt.layers.attention.kv_shard_hooks import (
     get_kv_shard_pool,
@@ -39,6 +42,7 @@ from sglang.srt.mem_cache.memory_pool import KVWriteLoc
 from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, ForwardMode
 from sglang.srt.runtime_context import (
+    get_disagg,
     get_exec,
     get_memory,
     get_model,
@@ -47,7 +51,11 @@ from sglang.srt.runtime_context import (
     get_spec,
 )
 from sglang.srt.speculative.eagle_utils import per_step_draft_out_cache_loc
-from sglang.srt.speculative.ragged_verify import build_ragged_target_verify_geometry
+from sglang.srt.speculative.ragged_verify import (
+    RaggedVerifyMode,
+    build_ragged_target_verify_geometry,
+    read_ragged_verify_mode,
+)
 from sglang.srt.speculative.spec_info import SpecInput, SpeculativeAlgorithm
 from sglang.srt.speculative.spec_utils import resolve_num_tokens_per_req
 from sglang.srt.utils import get_compiler_backend
@@ -67,8 +75,26 @@ from sglang.kernels.ops.attention.flash_attention import (
 )
 
 
+logger = logging.getLogger(__name__)
+
+
 def _should_disable_scheduler_metadata_precompute() -> bool:
     return bool(get_parallel().enable_prefill_cp or get_parallel().attn_dp_enabled)
+
+
+def _all_ranks_pass(passed: bool) -> bool:
+    """Whether all ranks of the tensor parallel group passed (a CPU all-reduce)."""
+    dist = torch.distributed
+    if not (dist.is_available() and dist.is_initialized()):
+        return passed
+    from sglang.srt.distributed import get_tp_group
+
+    group = get_tp_group()
+    if group.world_size == 1:
+        return passed
+    flag = torch.tensor([int(passed)], dtype=torch.int32)
+    dist.all_reduce(flag, op=dist.ReduceOp.MIN, group=group.cpu_group)
+    return bool(flag.item())
 
 
 @dataclass
@@ -153,6 +179,11 @@ class FlashAttentionBackend(AttentionBackend):
     # Set from the pool type in __init__; the class default keeps the extend
     # metadata guard readable on instances built with __new__ (test stubs).
     _kv_shard_pool: Optional[PageInterleaveKVPoolMixin] = None
+
+    # Target-verify token counts that run the SM90 verify attention kernel instead
+    # of FlashAttention 3: set once by init_cuda_graph_state, empty everywhere else.
+    _verify_attention_tokens: frozenset = frozenset()
+    _verify_attention_checked: bool = False
 
     # Chunked-prefix attention reads the stable ForwardBatch cu-seqlens and
     # KV-index buffers directly, so it needs no backend-private replay state.
@@ -434,6 +465,125 @@ class FlashAttentionBackend(AttentionBackend):
             has_softcap=self.has_softcap,
             num_splits=self.num_splits,
         )
+
+    def _init_verify_attention(self) -> None:
+        """Turn the SM90 verify attention kernel on for this backend's target verify.
+
+        The static gate reads configuration every rank shares: Muse Spark's heads on
+        FlashAttention 3 over a page-size-1 FP8 cache, DFlash blocks of 8 tokens, a
+        target (not a draft) backend, no deterministic inference (the kernel adds a
+        row's partial sums in FP32 in arrival order) and no PD multiplexing (one
+        workspace per GPU). Past it, each rank compiles the kernel and runs it,
+        FlashAttention and FP32 torch attention on the same inputs: the kernel passes
+        where its distance from the FP32 result is no larger than FlashAttention's.
+        Every rank of the tensor parallel group keeps the kernel only if all of them
+        passed, else FlashAttention stays and the reason is logged.
+        """
+        kernel = verify_attention
+        max_tokens = min(
+            envs.SGLANG_MUSE_SPARK_VERIFY_ATTENTION_MAX_TOKENS.get(), kernel.MAX_TOKENS
+        )
+        if self._verify_attention_checked or not (
+            max_tokens >= kernel.BLOCK_TOKENS
+            and self.fa_impl_ver == 3
+            and not self.is_draft_runner
+            and get_device_capability()[0] == 9
+            and self.kv_cache_dtype == torch.float8_e4m3fn
+            and self.page_size == 1
+            and not self.use_mla
+            and self.topk <= 1
+            and self.speculative_num_draft_tokens == kernel.BLOCK_TOKENS
+            and (self.num_attention_heads, self.num_kv_heads, self.head_dim)
+            == (kernel.QUERY_HEADS, kernel.KV_HEADS, kernel.HEAD_DIM)
+            and read_ragged_verify_mode() is RaggedVerifyMode.STATIC
+            and not get_exec().deterministic.enable_deterministic_inference
+            and not get_disagg().enable_pdmux
+        ):
+            return
+        self._verify_attention_checked = True
+        reason, worst, worst_flash = None, 0.0, 0.0
+        try:
+            kernel.allocate(self.device)
+            worst, worst_flash, reason = kernel.startup_check(
+                self.device,
+                self.sliding_window_size + 1 if self.has_swa else 0,
+                num_splits=self.num_splits,
+            )
+        except Exception as exc:  # reported, and every rank keeps FlashAttention
+            logger.warning(
+                "Muse Spark verify attention kernel check failed", exc_info=True
+            )
+            reason = f"the startup check raised {type(exc).__name__}"
+        if _all_ranks_pass(reason is None):
+            self._verify_attention_tokens = frozenset(
+                range(kernel.BLOCK_TOKENS, max_tokens + 1, kernel.BLOCK_TOKENS)
+            )
+            logger.info(
+                "Muse Spark verify attention kernel on for target verify of %d to %d "
+                "tokens (startup check: worst %.4f relative L2 from FP32 attention; "
+                "FlashAttention: %.4f).",
+                kernel.BLOCK_TOKENS,
+                max(self._verify_attention_tokens),
+                worst,
+                worst_flash,
+            )
+            return
+        logger.warning(
+            "Muse Spark verify attention kernel off; target verify keeps "
+            "FlashAttention: %s.",
+            reason or "the check failed on another rank",
+        )
+
+    def _verify_attention(
+        self,
+        *,
+        q: torch.Tensor,
+        key_cache: torch.Tensor,
+        value_cache: torch.Tensor,
+        page_table: torch.Tensor,
+        cache_seqlens: torch.Tensor,
+        max_seqlen_q: int,
+        window_size: tuple,
+        layer: RadixAttention,
+        forward_batch: ForwardBatch,
+    ) -> Optional[torch.Tensor]:
+        """The verify kernel's output, or None where FlashAttention serves this call."""
+        kernel = verify_attention
+        num_tokens = q.shape[0]
+        if (
+            num_tokens not in self._verify_attention_tokens
+            # Blocks of BLOCK_TOKENS per request, no softcap, FP8 pages of one slot.
+            or num_tokens != kernel.BLOCK_TOKENS * cache_seqlens.shape[0]
+            or max_seqlen_q != kernel.BLOCK_TOKENS
+            or layer.logit_cap
+            or q.dtype != torch.float8_e4m3fn
+            or not forward_batch.forward_mode.is_target_verify()
+            or getattr(forward_batch.spec_info, "ragged_verify_layout", None) is not None
+            or not kernel.supported_cache(key_cache)
+            or not kernel.supported_cache(value_cache)
+        ):
+            return None
+        try:
+            return kernel.verify_attention(
+                q=q,
+                k_cache=key_cache,
+                v_cache=value_cache,
+                page_table=page_table,
+                cache_seqlens=cache_seqlens,
+                window=window_size[0] + 1 if window_size[0] >= 0 else 0,
+                softmax_scale=layer.scaling,
+            )
+        except Exception:
+            # A launch error (a shape or alignment the launcher refuses, a CUDA
+            # error): this token count goes back to FlashAttention on this rank.
+            logger.warning(
+                "Muse Spark verify attention kernel failed at %d tokens; "
+                "FlashAttention serves them from now on.",
+                num_tokens,
+                exc_info=True,
+            )
+            self._verify_attention_tokens -= {num_tokens}
+            return None
 
     def validate_elastic_cuda_graph_recapture(self) -> None:
         if self.use_mla and self.fa_impl_ver != 3:
@@ -1423,12 +1573,7 @@ class FlashAttentionBackend(AttentionBackend):
         Optional[torch.Tensor],
     ]:
         k_descale = v_descale = None
-        if (
-            self.kv_cache_dtype_str != "auto"
-            and layer.head_dim <= 256
-            and not self.kv_cache_is_mxfp8
-            and (not is_prefill or self.fa_impl_ver != 4)
-        ):
+        if self._casts_query_to_kv_dtype(layer, is_prefill=is_prefill):
             if layer.k_scale is not None:
                 descale_shape = (logical_batch_size, kv_head_num)
                 k_descale = layer.k_scale.expand(descale_shape)
@@ -1438,9 +1583,33 @@ class FlashAttentionBackend(AttentionBackend):
             k_rope = k_rope.to(self.kv_cache_dtype) if k_rope is not None else None
         return q, q_rope, k_rope, k_descale, v_descale
 
-    def get_fused_kv_write_buffers(self, layer, forward_batch):
+    def _casts_query_to_kv_dtype(self, layer, *, is_prefill: bool) -> bool:
+        # Whether prepare_paged_mha_query casts the query to the KV cache dtype.
+        return (
+            self.kv_cache_dtype_str != "auto"
+            and layer.head_dim <= 256
+            and not self.kv_cache_is_mxfp8
+            and (not is_prefill or self.fa_impl_ver != 4)
+        )
+
+    def get_fused_kv_write_buffers(
+        self, layer, forward_batch, *, supports_fp8_cache=False
+    ):
+        # An FP8 cache only for a writer that casts to E4M3 with unit scales, and
+        # only when this forward would cast the query to FP8 as well: such a
+        # writer also returns the query in the cache dtype. forward() runs
+        # forward_decode for decode and forward_extend (is_prefill) otherwise.
+        cache_is_fp8 = (
+            supports_fp8_cache
+            and self.kv_cache_dtype == torch.float8_e4m3fn
+            and layer.k_scale is None
+            and layer.v_scale is None
+            and self._casts_query_to_kv_dtype(
+                layer, is_prefill=not forward_batch.forward_mode.is_decode()
+            )
+        )
         if (
-            self.kv_cache_dtype != torch.bfloat16
+            (self.kv_cache_dtype != torch.bfloat16 and not cache_is_fp8)
             or self.use_mla
             or layer.is_cross_attention
             or self.kv_index_translator.is_translating
@@ -1696,6 +1865,33 @@ class FlashAttentionBackend(AttentionBackend):
                 cu_seqlens_k = metadata.encoder_cu_seqlens_k
                 window_size = (-1, -1)
 
+            verify_result = None
+            # The verify kernel is plain causal attention over FP8 pages: no sinks,
+            # KV scales, score or mask mods, local or cascade attention, LSE output,
+            # context parallelism or caller-owned output buffer.
+            if (
+                self._verify_attention_tokens
+                and _fa_out is None
+                and causal
+                and not kwargs
+                and not use_local_attn
+                and not use_cascade_attn
+                and not return_lse
+                and not cp_active
+                and not self.fa_skip_kv_cache
+            ):
+                verify_result = self._verify_attention(
+                    q=q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim),
+                    key_cache=key_cache,
+                    value_cache=value_cache,
+                    page_table=page_table,
+                    cache_seqlens=cache_seqlens,
+                    max_seqlen_q=max_seqlen_q,
+                    window_size=window_size,
+                    layer=layer,
+                    forward_batch=forward_batch,
+                )
+
             if cp_active:
 
                 def _fa_cp_attn(
@@ -1785,6 +1981,8 @@ class FlashAttentionBackend(AttentionBackend):
                     out=_fa_out,
                     **kwargs,
                 )
+            elif verify_result is not None:
+                result = verify_result
             else:
                 result = flash_attn_with_kvcache(
                     q=q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim),
@@ -2429,6 +2627,7 @@ class FlashAttentionBackend(AttentionBackend):
         This creates fixed-size tensors that will be reused during CUDA graph replay
         to avoid memory allocations.
         """
+        self._init_verify_attention()
         max_num_pages = (self.max_context_len + self.page_size - 1) // self.page_size
 
         # This is being used by normal decode and draft decode when topk == 1

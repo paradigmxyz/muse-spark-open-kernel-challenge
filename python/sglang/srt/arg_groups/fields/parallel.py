@@ -245,11 +245,20 @@ class Parallel(msgspec.Struct):
         "LayerNorm/residual regions under pure tensor parallelism: the row-parallel "
         "all-reduce becomes reduce-scatter + all-gather, so LayerNorm runs on "
         "sequence-sharded activations with no extra communication volume. "
-        "Prefill only; supports Qwen3 dense and Muse Spark ModelOpt NVFP4 with "
-        "TP4/EP4 or TP8/EP8 with FlashInfer A2A or MegaMoE. "
-        "Muse Spark requires the FlashInfer TRT-LLM MoE runner and "
-        "NVLink/NVSwitch.",
+        "Prefill only; supports Qwen3 dense and Muse Spark ModelOpt NVFP4 at "
+        "TP4/EP4 or TP8/EP8, with the FlashInfer TRT-LLM MoE runner and FlashInfer "
+        "A2A, with MegaMoE, or with the Marlin runner and --moe-a2a-backend none "
+        "(Hopper; on by default at TP8/EP8). Muse Spark requires NVLink/NVSwitch.",
     ] = False
+    layernorm_sp_min_tokens: A[
+        Optional[int],
+        Arg(
+            help="Resolved by a model default: the smallest prefill that runs "
+            "LayerNorm SP when SGLANG_LAYERNORM_SP_MIN_TOKENS is unset (None: 0).",
+            no_cli=True,
+            resolvable=True,
+        ),
+    ] = None
     enable_megamoe_for_layernorm_sp: A[
         bool,
         "Use fused MegaMoE for Muse Spark NVFP4 TP4/EP4 or TP8/EP8 LayerNorm-SP prefill, "

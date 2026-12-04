@@ -462,6 +462,16 @@ register_kernel(
 )
 register_kernel(
     KernelSpec(
+        op="attention.muse_spark_verify_attention",
+        backend=KernelBackend.JIT,
+        target="sglang.kernels.ops.attention.muse_spark_verify_attention:verify_attention",
+        capabilities=frozenset(
+            {CapabilityRequirement.cuda(min_sm=(9, 0), max_sm=(9, 0))}
+        ),
+    )
+)
+register_kernel(
+    KernelSpec(
         op="attention.topk_index_reduce",
         backend=KernelBackend.TORCH,
         target="sglang.kernels.ops.attention.minimax_sparse.common.index:topk_index_reduce",
