@@ -48,6 +48,7 @@ from sglang.srt.configs.muse_spark import (
 from sglang.srt.distributed import tensor_model_parallel_all_reduce
 from sglang.srt.environ import envs
 from sglang.srt.layers import layernorm_sp
+from sglang.srt.layers.attention.flashattention_backend import FlashAttentionBackend
 from sglang.srt.layers.attention.trtllm_mha_backend import TRTLLMHAAttnBackend
 from sglang.srt.layers.aux_hidden_states import pack_aux_hidden_states
 from sglang.srt.layers.communication.muse_spark_gemm_ag import (
@@ -368,7 +369,10 @@ class MuseSpark1xAttention(nn.Module):
         )
 
     def _fused_kv_store(
-        self, forward_batch: ForwardBatch
+        self,
+        forward_batch: ForwardBatch,
+        qkv: torch.Tensor,
+        positions: Optional[torch.Tensor],
     ) -> Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
         # Unified pools interleave layers in each token row. Reuse the prefill
         # path, whose attention-backend cache writer supports these strides.
@@ -377,11 +381,7 @@ class MuseSpark1xAttention(nn.Module):
         backend = get_attn_backend()
         pool = get_token_to_kv_pool()
         if not (
-            isinstance(backend, TRTLLMHAAttnBackend)
-            and backend.data_type in (torch.bfloat16, torch.float8_e4m3fn)
-            and pool.dtype == backend.data_type
-            and (pool.dtype == torch.bfloat16 or not backend.is_xqa_impl)
-            and self.attn.k_scale is None
+            self.attn.k_scale is None
             and self.attn.v_scale is None
             and forward_batch.dcp_kv_mask is None
             # Prefill excluded: the fused store segfaults at breakable prefill replay.
@@ -392,14 +392,62 @@ class MuseSpark1xAttention(nn.Module):
             and not is_cp_active(forward_batch)
         ):
             return None
-        cache_loc = backend._get_layer_cache_loc(self.attn, forward_batch)
-        k_cache = pool.get_key_buffer(self.layer_idx)
-        v_cache = pool.get_value_buffer(self.layer_idx)
-        return (
+        if isinstance(backend, TRTLLMHAAttnBackend):
+            if not (
+                backend.data_type in (torch.bfloat16, torch.float8_e4m3fn)
+                and pool.dtype == backend.data_type
+                and (pool.dtype == torch.bfloat16 or not backend.is_xqa_impl)
+            ):
+                return None
+            cache_loc = backend._get_layer_cache_loc(self.attn, forward_batch)
+            k_cache = pool.get_key_buffer(self.layer_idx)
+            v_cache = pool.get_value_buffer(self.layer_idx)
+        elif isinstance(backend, FlashAttentionBackend):
+            # FlashAttention stores K/V through set_kv_buffer (two dtype casts
+            # and a scatter per layer) and rounds the query to the cache dtype
+            # in a fourth kernel. The backend names the rows a fused writer
+            # owns instead -- the sliding-window sub-pool's for a windowed
+            # layer -- and the QK-norm kernel writes the same bytes there.
+            # FA3 only: FA4 leaves the query of an extend batch (target verify)
+            # in BF16, so the FP8 query the fused store emits would differ.
+            if not (
+                backend.fa_impl_ver == 3
+                and pool.dtype == backend.kv_cache_dtype
+                # An FP8 store also emits an FP8 query; the backend rounds its
+                # own query to the cache dtype under this condition.
+                and (
+                    pool.dtype == torch.bfloat16
+                    or (backend.kv_cache_dtype_str != "auto" and self.head_dim <= 256)
+                )
+            ):
+                return None
+            buffers = backend.get_fused_kv_write_buffers(
+                self.attn,
+                forward_batch,
+                kv_dtypes=(torch.bfloat16, torch.float8_e4m3fn),
+            )
+            if buffers is None:
+                return None
+            k_cache, v_cache, cache_loc = buffers
+        else:
+            return None
+        kv_store = (
             k_cache.view(k_cache.shape[0], -1),
             v_cache.view(v_cache.shape[0], -1),
             cache_loc,
         )
+        # FlashAttention can keep the store, and has to when the op would not
+        # write it in its kernel (torch.compile, a forced backend, operands the
+        # kernel does not take): the op's reference store checks the slots on
+        # the host, which a CUDA graph capture cannot record. ``qkv`` and
+        # ``positions`` (None without RoPE) are what the op is called with.
+        if isinstance(backend, FlashAttentionBackend):
+            cos_sin_cache = None if positions is None else self.rotary_emb.cos_sin_cache
+            if not self._fused_qk_norm.kernel_stores_kv(
+                qkv, positions, cos_sin_cache, kv_store
+            ):
+                return None
+        return kv_store
 
     def forward(
         self,
@@ -418,7 +466,7 @@ class MuseSpark1xAttention(nn.Module):
             o_gate = None
         fuse_rope = self._fused_qk_norm is not None and self.rotary_emb is not None
         kv_store = (
-            self._fused_kv_store(forward_batch)
+            self._fused_kv_store(forward_batch, qkv, positions if fuse_rope else None)
             if self._fused_qk_norm is not None
             and (self.rotary_emb is None or fuse_rope)
             else None

@@ -91,9 +91,13 @@ class AttentionBackend(ABC):
     kv_index_translator = None
 
     def get_fused_kv_write_buffers(
-        self, layer: RadixAttention, forward_batch: ForwardBatch
+        self,
+        layer: RadixAttention,
+        forward_batch: ForwardBatch,
+        kv_dtypes: tuple[torch.dtype, ...] = (torch.bfloat16,),
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
-        """Return token-major K/V buffers and physical slots for a fused writer."""
+        """Return token-major K/V buffers and physical slots for a fused writer
+        that stores one of ``kv_dtypes``."""
         return None
 
     def init_forward_metadata(self, forward_batch: ForwardBatch):

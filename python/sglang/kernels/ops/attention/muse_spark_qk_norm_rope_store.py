@@ -20,7 +20,7 @@ import torch
 import triton
 import triton.language as tl
 
-from sglang.kernels.fused_op import BaseFusedOp
+from sglang.kernels.fused_op import BaseFusedOp, get_fused_op_backend
 from sglang.kernels.jit.utils import is_arch_support_pdl
 from sglang.kernels.spec import CapabilityRequirement, KernelBackend
 
@@ -221,6 +221,31 @@ class FusedQKNorm(BaseFusedOp):
         v_cache[slots[live]] = cast(self._v_slice(qkv)[live])
         if fp8:
             normed[0] = cast(normed[0])
+
+    def kernel_stores_kv(
+        self,
+        qkv: torch.Tensor,
+        positions: Optional[torch.Tensor],
+        cos_sin_cache: Optional[torch.Tensor],
+        kv_store: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+    ) -> bool:
+        """Whether ``forward`` would write ``kv_store`` inside the Triton kernel.
+
+        Otherwise the write can fall to ``_store_kv``. That reference checks
+        the slots on the host and indexes through a mask, so it runs eagerly
+        but cannot be recorded into a CUDA graph; a caller whose attention
+        backend can store K/V itself should leave the store to the backend
+        when this is False. ``forward`` leaves the kernel under torch.compile,
+        when a backend is forced, on a device the kernel does not support and
+        for operands it does not take.
+        """
+        return (
+            not self.is_torch_compile
+            and get_fused_op_backend() is None
+            and self.backend_eligible(
+                KernelBackend.TRITON, qkv, positions, cos_sin_cache, kv_store
+            )
+        )
 
     def _v_slice(self, qkv: torch.Tensor) -> torch.Tensor:
         q_size = self._num_q_heads * self._head_dim
