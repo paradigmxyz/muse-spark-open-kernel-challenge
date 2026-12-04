@@ -61,6 +61,7 @@ if TYPE_CHECKING:
 
 from sgl_kernel import merge_state_v2
 
+from sglang.kernels.ops.attention import swa_verify_fp8
 from sglang.kernels.ops.attention.flash_attention import (
     flash_attn_varlen_func,
     flash_attn_with_kvcache,
@@ -319,6 +320,7 @@ class FlashAttentionBackend(AttentionBackend):
 
         self.flash_attn_varlen_func = flash_attn_varlen_func
         self.flash_attn_with_kvcache = flash_attn_with_kvcache
+        self._swa_verify = swa_verify_fp8.SwaVerifyQualifier()
 
         # Store head info for precomputing FA3 scheduler metadata
         self.head_dim = model_runner.model_config.head_dim
@@ -1438,6 +1440,106 @@ class FlashAttentionBackend(AttentionBackend):
             k_rope = k_rope.to(self.kv_cache_dtype) if k_rope is not None else None
         return q, q_rope, k_rope, k_descale, v_descale
 
+    def _swa_verify_applies(
+        self,
+        q: torch.Tensor,
+        key_cache: torch.Tensor,
+        layer: RadixAttention,
+        forward_batch: ForwardBatch,
+        page_table: torch.Tensor,
+        cache_seqlens: torch.Tensor,
+    ) -> bool:
+        """Whether the sliding-window verify kernel serves this call: one uniform
+        8-token block per request over a page-size-one FP8 cache, and a kernel
+        that qualified against FA3 for this batch size."""
+        requests = cache_seqlens.shape[0]
+        if not (
+            forward_batch.forward_mode.is_target_verify()
+            and self.topk <= 1
+            and self.fa_impl_ver == 3
+            and not self.use_mla
+            and self.page_size == 1
+            and self.speculative_num_draft_tokens == swa_verify_fp8.QUERY_LEN
+            and self.kv_cache_dtype == torch.float8_e4m3fn
+            and not self.kv_cache_is_mxfp8
+            and q.dtype == torch.float8_e4m3fn
+            and q.numel()
+            == requests
+            * swa_verify_fp8.QUERY_LEN
+            * layer.tp_q_head_num
+            * swa_verify_fp8.HEAD_DIM
+            and layer.head_dim == swa_verify_fp8.HEAD_DIM
+            and layer.v_head_dim == swa_verify_fp8.HEAD_DIM
+            and layer.tp_q_head_num == layer.tp_k_head_num * swa_verify_fp8.GROUP
+            and layer.tp_k_head_num == layer.tp_v_head_num
+            and layer.k_scale is None
+            and layer.v_scale is None
+            and not layer.logit_cap
+            and 0 <= layer.sliding_window_size <= swa_verify_fp8.MAX_WINDOW
+            and getattr(forward_batch.spec_info, "ragged_verify_layout", None) is None
+            and key_cache.is_contiguous()
+            and page_table.dtype == torch.int32
+            and page_table.dim() == 2
+            and page_table.shape[0] >= requests
+            and cache_seqlens.dtype == torch.int32
+        ):
+            return False
+        # Qualifying reads results back, so it waits for an eager call.
+        if (
+            not self._swa_verify.qualified
+            and not torch.cuda.is_current_stream_capturing()
+        ):
+            value_cache = self.get_paged_mha_kv_cache(layer)[1]
+            if value_cache.is_contiguous():
+                self._swa_verify.qualify(
+                    lambda q, table, lens, window: self._fa3_verify_reference(
+                        q, layer, table, lens, window
+                    ),
+                    key_cache.view(-1, layer.tp_k_head_num, layer.head_dim),
+                    value_cache.view(-1, layer.tp_v_head_num, layer.v_head_dim),
+                    q_heads=layer.tp_q_head_num,
+                    window=layer.sliding_window_size,
+                    scale=layer.scaling,
+                )
+        return self._swa_verify.accepts(requests)
+
+    def _fa3_verify_reference(
+        self,
+        q: torch.Tensor,
+        layer: RadixAttention,
+        page_table: torch.Tensor,
+        cache_seqlens: torch.Tensor,
+        window: int,
+    ) -> torch.Tensor:
+        """forward_extend's sliding-window verify call on the given block."""
+        key_cache, value_cache = self.get_paged_mha_kv_cache(layer)
+        num_tokens = self.speculative_num_draft_tokens
+        return flash_attn_with_kvcache(
+            q=q,
+            k_cache=key_cache,
+            v_cache=value_cache,
+            page_table=page_table,
+            cache_seqlens=cache_seqlens,
+            cu_seqlens_q=torch.arange(
+                0,
+                cache_seqlens.shape[0] * num_tokens + 1,
+                num_tokens,
+                dtype=torch.int32,
+                device=q.device,
+            ),
+            cu_seqlens_k_new=torch.nn.functional.pad(
+                torch.cumsum(cache_seqlens, dim=0, dtype=torch.int32), (1, 0)
+            ),
+            max_seqlen_q=num_tokens,
+            softmax_scale=layer.scaling,
+            causal=True,
+            window_size=(window, 0),
+            softcap=layer.logit_cap,
+            return_softmax_lse=False,
+            num_splits=self.num_splits,
+            ver=self.fa_impl_ver,
+        )
+
     def get_fused_kv_write_buffers(self, layer, forward_batch):
         if (
             self.kv_cache_dtype != torch.bfloat16
@@ -1784,6 +1886,25 @@ class FlashAttentionBackend(AttentionBackend):
                     num_splits=self.num_splits,
                     out=_fa_out,
                     **kwargs,
+                )
+            elif (
+                is_swa_layer
+                and causal
+                and not (use_local_attn or use_cascade_attn or return_lse or kwargs)
+                and _fa_out is None
+                and metadata.swa_spec_metadata is None
+                and self._swa_verify_applies(
+                    q, key_cache, layer, forward_batch, page_table, cache_seqlens
+                )
+            ):
+                result = swa_verify_fp8.swa_verify_fp8_attention(
+                    q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim),
+                    key_cache.view(-1, layer.tp_k_head_num, layer.head_dim),
+                    value_cache.view(-1, layer.tp_v_head_num, layer.v_head_dim),
+                    page_table,
+                    cache_seqlens,
+                    window=window_size[0],
+                    scale=layer.scaling,
                 )
             else:
                 result = flash_attn_with_kvcache(
