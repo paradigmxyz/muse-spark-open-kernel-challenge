@@ -1244,6 +1244,12 @@ class Envs:
     # Use BF16 activations with FlashInfer CuTe DSL NVFP4 dense and MoE weights,
     # including the flashinfer_megamoe runner (BF16 combine).
     SGLANG_FLASHINFER_CUTEDSL_NVFP4_W4A16 = EnvBool(False)
+    # Local tokens needed for grouped WGS prefill; 0 retains the sliced WGS path.
+    # Read once during expert preparation, before compilation and graph capture.
+    SGLANG_MUSE_WGS_PREFILL_MIN_TOKENS = EnvInt(2048)
+    # Kernel A in one launch for 385..768 tokens (768-token slices instead of 384): the FP32 summation order of the
+    # stream-K partials changes, nothing else. Read once during expert preparation; 0 keeps the 384-token slices.
+    SGLANG_MUSE_A_ONE_LAUNCH = EnvBool(True)
     # Launch the TRT-LLM MoE grouped GEMMs with PDL only at or below this
     # token count.
     SGLANG_TRTLLM_MOE_PDL_MAX_TOKENS = EnvInt(8192)
@@ -2026,6 +2032,43 @@ class Envs:
     SGLANG_ENABLE_MUSE_SPARK_FINALIZE_AR = EnvBool(True)
     # Fuse the unpooler all-gather into the FFN-boundary norm-residual kernel.
     SGLANG_ENABLE_MUSE_SPARK_AG_NORM_FUSION = EnvBool(True)
+    # FA3 + FP8 KV pool: the QK-norm kernel stores K/V and returns FP8 q (verify, eager prefill)
+    SGLANG_ENABLE_MUSE_SPARK_FA3_KV_STORE = EnvBool(True)
+    # FA3 verify: decode-style scheduler metadata; changes the split-KV schedule.
+    SGLANG_ENABLE_FA3_VERIFY_SCHEDULER_METADATA = EnvBool(False)
+    # SM90 CuTe DSL split-KV attention for FA3's FP8 verify calls (page size 1, 2 KV heads of 64, 8 query tokens per
+    # request): one wave of CTAs reading whole 128-byte KV rows. Read at every call; False keeps FA3.
+    SGLANG_MUSE_SPARK_CUTE_VERIFY_ATTN = EnvBool(True)
+    # ... only from this many requests per call (the captured batch size). Measured on an H200, full layer at 80k keys:
+    # FA3 -> ours 33 -> 47 us at 1 request, 48 -> 46 at 2, 60 -> 52 at 3, 69 -> 58 at 4, 368 -> 288 at 32.
+    SGLANG_MUSE_SPARK_CUTE_VERIFY_ATTN_MIN_BS = EnvInt(3)
+    # ... also on sliding-window layers (measured slower than FA3 there: off)
+    SGLANG_MUSE_SPARK_CUTE_VERIFY_ATTN_WINDOW = EnvBool(False)
+    # SM90 CuTe DSL kernels for the dense BF16 projections (qkv_gate, o_proj, pooler, unpooler) at m <= 128.
+    SGLANG_ENABLE_MUSE_SPARK_DENSE_PROJ = EnvBool(True)
+    # Pooler GEMV (4096 x 8192) geometry, read at call time; the per-output reduction order is unchanged:
+    # 8 k-steps of loads in flight per warp instead of 4 (128 CTAs) ...
+    SGLANG_MUSE_SPARK_POOLER_GEMV_DEPTH8 = EnvBool(False)
+    # ... or 8 steps and one weight tile per warp (256 CTAs, 2 per SM); this one wins when both are set.
+    SGLANG_MUSE_SPARK_POOLER_GEMV_WIDE = EnvBool(True)
+    # SM90 CuTe router (hi/lo BF16 split, fixed reduction order) for m <= 256 instead of cuBLAS.
+    SGLANG_ENABLE_MUSE_SPARK_ROUTER_SM90 = EnvBool(True)
+    # Router above 8 tokens when the CuTe router does not serve: the hi and lo BF16 weights stacked into one
+    # GEMM with N = 512 and one FP32 add of the two halves, instead of two GEMMs and an in-place add. Read at call time.
+    SGLANG_MUSE_SPARK_ROUTER_ONE_GEMM = EnvBool(True)
+    # ... its shared buffers padded to rows of 20 floats (no bank conflicts; same sums, same order). Read at call time.
+    SGLANG_MUSE_SPARK_ROUTER_SM90_PAD_SMEM = EnvBool(True)
+    # SM90: the pre-expert RMSNorm runs through the JIT CUDA RMSNorm kernel (one CTA per row, PDL) instead of
+    # F.rms_norm. Read at call time; False keeps F.rms_norm.
+    SGLANG_MUSE_SPARK_FAST_PRE_EXPERT_NORM = EnvBool(True)
+    # SM90 only: largest token count for which the pooler / unpooler run as 1/world
+    # row slices of the weight + all-gather instead of the full GEMM on every rank
+    # (multicast gather up to 256 tokens, NCCL above). 0 = never. Same value on all ranks.
+    SGLANG_MUSE_SPARK_POOLER_AG_MAX_TOKENS = EnvInt(0)
+    SGLANG_MUSE_SPARK_UNPOOLER_AG_MAX_TOKENS = EnvInt(8)
+    # SM90, any TP size: smallest token count (prefill) for which the pooler runs as 1/tp row slices of the
+    # weight + NCCL all-gather instead of the full GEMM on every rank. Read at call (capture) time. 0 = never.
+    SGLANG_MUSE_SPARK_POOLER_AG_MIN_TOKENS = EnvInt(8192)
     SGLANG_USE_CUSTOM_ROUTER_SUM = EnvBoolWithAlias(
         False, deprecated_name="SGLANG_USE_TRITON_ROUTER_SUM"
     )

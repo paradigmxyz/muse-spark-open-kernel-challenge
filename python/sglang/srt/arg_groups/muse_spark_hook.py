@@ -16,12 +16,16 @@ MUSE_SPARK_ARCHITECTURES = ("MuseSparkForConditionalGeneration",)
 MUSE_SPARK_CHAT_TEMPLATE_FILE = "chat_template.jinja"
 
 # Graph-pool and KV-sizing switches the reference launcher (sglang_meta) sets.
+# Unlike that launcher, out-of-window slot freeing is on: each prefill chunk entering the radix cache frees the
+# slots outside the sliding window, as for the other hybrid-SWA models. The FA3 verify scheduler metadata is
+# computed once per step for the full-attention layers (same bytes, one prepare kernel less per layer).
 MUSE_SPARK_ENV_DEFAULTS = (
     (envs.SGLANG_ENABLE_CUDA_GRAPH_DEDUP, True),
     (envs.SGLANG_ENABLE_GRAPH_POOL_BORROW, True),
     (envs.SGLANG_ENABLE_GRAPH_POOL_PRECARVE, True),
     (envs.SGLANG_ENABLE_POST_CAPTURE_KV_SIZING, True),
-    (envs.SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS, False),
+    (envs.SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS, True),
+    (envs.SGLANG_ENABLE_FA3_VERIFY_SCHEDULER_METADATA, True),
 )
 
 

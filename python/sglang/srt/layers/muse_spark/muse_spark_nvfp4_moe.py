@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections import Counter
+import logging
 from typing import cast
 
 import torch
@@ -11,6 +13,57 @@ from sglang.srt.layers.quantization.modelopt_quant import (
     _compute_gemm1_alphas,
 )
 from sglang.srt.layers.utils import copy_or_rebind_param
+
+
+logger = logging.getLogger(__name__)
+
+
+class _WgsLoadReport:
+    """One report per model instance, completed after its last expert is prepared."""
+
+    def __init__(self, names):
+        self.pending = set(names)
+        self.backends = Counter()
+        self.reasons = Counter()
+
+    def record(self, name, backend, reason):
+        if name not in self.pending:
+            return
+        self.pending.remove(name)
+        self.backends[backend] += 1
+        if reason is not None:
+            self.reasons[reason] += 1
+            logger.info(
+                "NVFP4 WGS disabled for %s: %s (backend=%s)", name, reason, backend
+            )
+        if not self.pending:
+            other = {
+                key: value
+                for key, value in sorted(self.backends.items())
+                if key not in ("wgs", "marlin")
+            }
+            logger.info(
+                "NVFP4 expert preparation complete: WGS=%d Marlin=%d other=%s; refusals=%s",
+                self.backends["wgs"],
+                self.backends["marlin"],
+                other,
+                dict(sorted(self.reasons.items())),
+            )
+
+
+def _record_wgs_result(layer, backend, reason):
+    if layer._wgs_load_recorded:
+        return
+    layer._wgs_load_recorded = True
+    if layer._wgs_load_report is not None:
+        layer._wgs_load_report.record(layer._wgs_load_name, backend, reason)
+    elif reason is not None:
+        logger.info(
+            "NVFP4 WGS disabled for %s: %s (backend=%s)",
+            layer._wgs_load_name,
+            reason,
+            backend,
+        )
 
 
 def _align_fp4_moe_weights_for_flashinfer_trtllm(layer) -> None:
@@ -138,11 +191,110 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
                 delattr(layer, native)
         return result
 
+    def _try_prepare_wgs(self, layer):
+        from sglang.kernels.ops.moe.muse_spark_w4a16_layout import (
+            Geometry,
+            eligibility_reason,
+            norm_source,
+            scales_in_domain,
+        )
+        from sglang.srt.layers.moe import get_moe_runner_backend
+        from sglang.srt.layers.muse_spark.muse_spark_layers import (
+            MuseSpark1xRMSNormWithInputScale,
+        )
+        from sglang.srt.runtime_context import (
+            cutedsl_moe_max_num_tokens,
+            get_parallel,
+            max_prefill_buffer_tokens,
+        )
+
+        weight = layer.gate_up_proj
+        if not weight.is_cuda:
+            return "device is not CUDA"
+        capability = torch.cuda.get_device_capability(weight.device)
+        backend = get_moe_runner_backend().value
+        if capability != (9, 0):
+            return "architecture"
+        if backend not in ("auto", "marlin"):
+            return "backend"
+        geometry = Geometry(
+            layer.hidden_size,
+            layer.intermediate_size_per_partition,
+            layer.num_local_experts,
+            layer.top_k,
+            layer.local_expert_offset,
+        )
+        capacity = max(cutedsl_moe_max_num_tokens(), max_prefill_buffer_tokens())
+        norm = layer.post_expert_norm
+        if not isinstance(norm, MuseSpark1xRMSNormWithInputScale):
+            return "post-expert norm type"
+        norm_weight, _, _ = norm_source(norm)
+        if norm_weight is not None:
+            if norm_weight.dtype != torch.bfloat16:
+                return "norm weight dtype"
+            if norm_weight.device != weight.device:
+                return "norm weight device"
+            if (
+                norm_weight.shape != (geometry.hidden,)
+                or not norm_weight.is_contiguous()
+            ):
+                return "norm weight shape"
+        reason = eligibility_reason(
+            geometry,
+            capability=capability,
+            dtype=layer.params_dtype,
+            group_size=self.quant_config.group_size,
+            moe_tp_size=get_parallel().moe_tp_size,
+            has_norm=True,
+            weight_first=True,
+            backend=backend,
+            capacity=capacity,
+        )
+        if reason is not None:
+            return reason
+        if not (
+            scales_in_domain(layer.gate_up_proj_weight_scale)
+            and scales_in_domain(layer.down_proj_weight_scale)
+        ):
+            return "scales outside SC6 domain"
+        try:
+            from sglang.kernels.ops.moe.muse_spark_w4a16_cutedsl import prepare
+
+            state = prepare(layer, geometry, capacity)
+        except ValueError as error:
+            return (
+                " ".join(str(error).split())[:160] or "preparation failed (ValueError)"
+            )
+        except Exception as error:
+            return f"preparation failed ({type(error).__name__})"
+        # Only successful compilation and warmup authorize releasing the native tensors.
+        layer._wgs_state = state
+        for name in (
+            "gate_up_proj",
+            "down_proj",
+            "gate_up_proj_weight_scale",
+            "down_proj_weight_scale",
+            "gate_up_proj_weight_scale_2",
+            "down_proj_weight_scale_2",
+        ):
+            del layer._parameters[name]
+        return None
+
     def process_weights_after_loading(self, layer):
         """Prepare the TRT-LLM layout from native HF parameters in place."""
         backend = getattr(self, "_moe_runner_backend", None)
         if backend is not None and backend.is_marlin():
-            return self._process_weights_for_marlin(layer)
+            # The WGS copies (560/280 MiB) do not fit the freed native blocks (512/256 MiB) of the
+            # previous layer: they would split them and strand the rest. Those blocks are free only
+            # once the loader has released that layer, so return them before this layer allocates.
+            torch.cuda.empty_cache()
+            reason = self._try_prepare_wgs(layer)
+            if reason is None:
+                _record_wgs_result(layer, "wgs", None)
+                return
+            result = self._process_weights_for_marlin(layer)
+            _record_wgs_result(layer, "marlin", reason)
+            return result
         input_scale = layer.gate_up_proj_input_scale.max().float()
         output_scale = layer.down_proj_input_scale.max().float()
         if self.quant_config.use_per_token_activation:
@@ -170,6 +322,7 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
                     "Muse NVFP4 requires one FP8 scale per 16 weight elements"
                 )
         self._align_fp4_moe_weights_for_flashinfer_trtllm(layer)
+        _record_wgs_result(layer, backend.value, "backend")
 
     def _align_fp4_moe_weights_for_flashinfer_trtllm(self, layer) -> None:
         if getattr(layer, "use_megamoe", False):

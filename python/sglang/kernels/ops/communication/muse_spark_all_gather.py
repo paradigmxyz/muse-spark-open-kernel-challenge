@@ -47,8 +47,21 @@ def _jit_module(n: int, world_size: int) -> Module:
     )
 
 
+def _max_tokens(
+    capability: tuple, world_size: int, n: int, sm90_max_tokens: int
+) -> int:
+    if capability[0] == 9:
+        return sm90_max_tokens
+    if capability == (10, 3) and world_size in (4, 8) and n in (4096, 8192):
+        return MAX_TOKENS
+    return SMALL_PROJECTION_MAX_TOKENS
+
+
 def gemm_ag_supported(
-    comm: Optional[CustomAllReduceV2], x: torch.Tensor, weight: torch.Tensor
+    comm: Optional[CustomAllReduceV2],
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    sm90_max_tokens: int = SMALL_PROJECTION_MAX_TOKENS,
 ) -> bool:
     from sglang.srt.distributed.device_communicators.custom_all_reduce_v2 import (
         CustomAllReduceV2,
@@ -65,16 +78,10 @@ def gemm_ag_supported(
         return False
     m, k = x.shape
     n = weight.shape[0]
+    capability = torch.cuda.get_device_capability(x.device)
+    max_m = _max_tokens(capability, comm.world_size, n, sm90_max_tokens)
     return (
-        1 <= m <= MAX_TOKENS
-        and (
-            m <= SMALL_PROJECTION_MAX_TOKENS
-            or (
-                comm.world_size in (4, 8)
-                and n in (4096, 8192)
-                and torch.cuda.get_device_capability(x.device) == (10, 3)
-            )
-        )
+        1 <= m <= min(MAX_TOKENS, max_m)
         and weight.shape[1] == k
         and n % (comm.world_size * _VEC) == 0
         and m * n * 2 <= comm.max_push_size
