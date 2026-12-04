@@ -29,6 +29,7 @@ from sglang.kernels.ops.layernorm.muse_spark_rmsnorm_nvfp4_quant import (
 from sglang.kernels.ops.moe.muse_spark_post_expert_finalize_triton import (
     fused_post_expert_norm_weighted_sum,
 )
+from sglang.srt.environ import envs
 from sglang.srt.layers.moe import MoeRunnerBackend, get_moe_runner_backend
 from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
 from sglang.srt.layers.muse_spark.muse_spark_nvfp4_moe import (
@@ -195,6 +196,27 @@ class MuseSpark1xFp4Experts(nn.Module):
         if self.use_marlin:
             self.w13_blockscale_swizzled = None
             self.w2_blockscale_swizzled = None
+        # The Hopper W4A16 kernels hold one EP rank's 32 experts of the released
+        # shape; process_weights_after_loading builds their layout instead of
+        # Marlin's, and _forward_marlin runs them.
+        self.use_w4a16_kernels = (
+            self.use_marlin
+            and envs.SGLANG_MUSE_SPARK_W4A16_MOE.get()
+            and capability == (9, 0)
+            and num_local_experts == 32
+            and hidden_size == 4096
+            and intermediate_size == 4096
+            and top_k == 8
+        )
+        self.w4a16_state = None
+        self.use_wgs_kernel = (
+            self.use_w4a16_kernels and envs.SGLANG_MUSE_SPARK_WGS_MOE.get()
+        )
+        self.wgs_state = None
+        # The rank's first expert id when _expert_map is one contiguous block (set at load with the map it was
+        # checked against): the WGS kernels then take the router's global ids directly, no map lookup kernels
+        self._wgs_expert_base = None
+        self._wgs_expert_map_ref = None
 
     @torch.no_grad()
     def set_post_expert_norm(self, post_expert_norm: Optional[nn.Module]) -> None:
@@ -537,7 +559,11 @@ class MuseSpark1xFp4Experts(nn.Module):
                 "SM100+ with --moe-runner-backend flashinfer_trtllm instead."
             )
         if pre_expert_norm is not None:
-            hidden_states = pre_expert_norm(hidden_states)
+            hidden_states = self._pre_expert_norm(pre_expert_norm, hidden_states)
+        if self.w4a16_state is not None or self.wgs_state is not None:
+            return self._forward_w4a16(
+                hidden_states, topk_scores, topk_ids, post_expert_norm
+            )
         expert_outputs, local_topk_ids = self._marlin_expert_outputs(
             hidden_states, topk_scores, topk_ids
         )
@@ -558,6 +584,110 @@ class MuseSpark1xFp4Experts(nn.Module):
             post_expert_norm=post_expert_norm,
             out_dtype=hidden_states.dtype,
             slot_expert_ids=local_topk_ids,
+        )
+
+    def _pre_expert_norm(self, norm: nn.Module, x: torch.Tensor) -> torch.Tensor:
+        """The stock RMSNorm module's F.rms_norm through an exact single-pass replica of ATen's kernel
+        (muse_spark_prenorm) where ATen itself runs that kernel; the module otherwise."""
+        if self.wgs_state is not None and getattr(self, "_use_prenorm_replica", False):
+            from sglang.kernels.ops.moe import muse_spark_prenorm
+            from sglang.srt.layers.muse_spark.muse_spark_layers import (
+                MuseSpark1xRMSNorm,
+            )
+
+            if type(norm) is MuseSpark1xRMSNorm and x.numel() > 0:
+                weight = norm._get_effective_weight()
+                if muse_spark_prenorm.fits(x, weight):
+                    return muse_spark_prenorm.rms_norm(x, weight, norm.eps)
+        return norm(x)
+
+    def _wgs_forward(self, x, ids, scores, expert_base=0):
+        """The WGS kernels, or the prefill MoE kernel for prefill-sized calls (same
+        contract and state; built at load when SGLANG_MUSE_SPARK_PREFILL_MOE is on)."""
+        if getattr(self, "_use_prefill_moe", False):
+            from sglang.kernels.ops.moe import muse_spark_prefill_moe
+
+            if x.shape[0] >= muse_spark_prefill_moe.MIN_T:
+                return muse_spark_prefill_moe.forward(
+                    x, ids, scores, self.wgs_state, expert_base=expert_base
+                )
+        from sglang.kernels.ops.moe import muse_spark_wgs_moe
+
+        return muse_spark_wgs_moe.forward(
+            x, ids, scores, self.wgs_state, expert_base=expert_base
+        )
+
+    def _forward_w4a16(
+        self,
+        hidden_states: torch.Tensor,
+        topk_scores: torch.Tensor,
+        topk_ids: torch.Tensor,
+        post_expert_norm: nn.Module,
+    ) -> torch.Tensor:
+        """Both expert GEMMs, the post-expert norm and the top-k sum in the
+        W4A16 kernels; ids of other ranks' experts map to -1 and add nothing."""
+        from sglang.kernels.ops.moe import muse_spark_w4a16_moe
+        from sglang.srt.layers.moe.token_dispatcher.standard import (
+            _map_topk_ids_to_local_experts,
+        )
+
+        norm_module, norm_weight, norm_eps = self.w4a16_norm
+        if post_expert_norm is not norm_module:
+            raise ValueError("post-expert norm differs from the one bound at load")
+        if (
+            self.wgs_state is not None
+            and self._wgs_expert_base is not None
+            and self._expert_map is self._wgs_expert_map_ref
+        ):
+            # Global ids straight into the kernels (id - base in [0, 32) is the local
+            # expert): the same local ids as the map lookup below, without its kernels.
+            return self._wgs_forward(
+                hidden_states,
+                topk_ids,
+                topk_scores,
+                expert_base=self._wgs_expert_base,
+            )
+        local_topk_ids = topk_ids.to(torch.int32)
+        if self._expert_map is not None:
+            local_topk_ids = _map_topk_ids_to_local_experts(
+                local_topk_ids, self._expert_map
+            )
+        if self.wgs_state is not None:
+            return self._wgs_forward(hidden_states, local_topk_ids, topk_scores)
+        return muse_spark_w4a16_moe.forward(
+            hidden_states,
+            local_topk_ids,
+            topk_scores,
+            self.w4a16_state,
+            norm_weight,
+            norm_eps,
+        )
+
+    @torch.no_grad()
+    def bind_w4a16_norm(self, post_expert_norm: Optional[nn.Module]) -> None:
+        from sglang.srt.layers.muse_spark.muse_spark_layers import (
+            MuseSpark1xRMSNormWithInputScale,
+        )
+
+        # The kernels fuse the weight-first form rms_norm(x * (1 + w)) only.
+        if not (
+            post_expert_norm is not None
+            and isinstance(post_expert_norm, MuseSpark1xRMSNormWithInputScale)
+            and post_expert_norm.weight is not None
+            and post_expert_norm.zero_centered_gamma
+        ):
+            raise ValueError(
+                "The W4A16 MoE kernels need the weight-first zero-centered "
+                "post-expert norm; set SGLANG_MUSE_SPARK_W4A16_MOE=0 for Marlin."
+            )
+        # The effective weight as stock's finalize reads it: (w + 1) in BF16.
+        weight = (post_expert_norm.weight.float() + post_expert_norm.gain_center).to(
+            torch.bfloat16
+        )
+        self.w4a16_norm = (
+            post_expert_norm,
+            weight.float().contiguous(),
+            float(post_expert_norm.eps),
         )
 
     def prepare_input(

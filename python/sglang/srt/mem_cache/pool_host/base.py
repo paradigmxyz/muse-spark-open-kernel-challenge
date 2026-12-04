@@ -11,6 +11,7 @@ from typing import Optional, TypeGuard
 
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.mem_cache.host_memory import available_host_memory_bytes
 from sglang.srt.mem_cache.pool_host.common import (
     _cuda_host_unregister,
@@ -27,7 +28,9 @@ _is_hip = is_hip()
 # Host RAM to leave free when sizing HiCache pools (OS, other processes).
 HICACHE_HOST_MEMORY_RESERVE_BYTES: int = 10 * (1024**3)
 
-_WRITE_BACK_STAGING_PAGE_CHUNK = 64
+# Pages per staged write-back pass (device staging rows per host pool). 64 left the scheduler thread issuing one
+# relayout launch per 64 pages; the copies themselves are coalesced per run of consecutive host pages.
+_WRITE_BACK_STAGING_PAGE_CHUNK = max(1, envs.SGLANG_HICACHE_WRITE_BACK_STAGING_PAGES.get())
 
 
 _host_memory_budget: ContextVar[Optional[int]] = ContextVar(

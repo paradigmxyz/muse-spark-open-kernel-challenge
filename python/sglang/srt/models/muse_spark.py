@@ -462,6 +462,34 @@ class MuseSpark1xMLP(nn.Module):
         return output
 
 
+@functools.lru_cache(maxsize=None)
+def _log_shard_path(multicast: bool) -> None:
+    logger.info(
+        "Muse pooler/unpooler sharding requested: %s",
+        (
+            "column-sharded with the multicast gather"
+            if multicast
+            else "no multicast gather on this TP group, staying replicated"
+        ),
+    )
+
+
+def _sharded_projection_path(comm) -> bool:
+    """Whether the requested pooler / unpooler sharding can use the multicast
+    gather (logged once per process)."""
+    from sglang.srt.distributed.device_communicators.custom_all_reduce_v2 import (
+        CustomAllReduceV2,
+    )
+
+    multicast = (
+        isinstance(comm, CustomAllReduceV2)
+        and not comm.disabled
+        and comm.has_multicast
+    )
+    _log_shard_path(multicast)
+    return multicast
+
+
 class MuseSpark1xMoE(nn.Module):
     def __init__(
         self,
@@ -543,11 +571,23 @@ class MuseSpark1xMoE(nn.Module):
         else:
             self.pre_expert_proj = None
             self.post_expert_proj = None
+        # Hopper shards the pooler / unpooler only on request (see environ), and
+        # only with the multicast gather; otherwise they stay replicated.
+        self.shard_pooler = (
+            self.pre_expert_proj is not None
+            and self.tp_size in (4, 8)
+            and torch.cuda.is_available()
+            and torch.cuda.get_device_capability() == (9, 0)
+            and envs.SGLANG_MUSE_SPARK_SHARD_POOLER.get()
+            and _sharded_projection_path(get_parallel().tp_group.ca_comm)
+        )
         if (
             self.pre_expert_proj is not None
             and self.tp_size in (4, 8)
             and torch.cuda.is_available()
-            and torch.cuda.get_device_capability() == (10, 3)
+            and (
+                torch.cuda.get_device_capability() == (10, 3) or self.shard_pooler
+            )
         ):
             ca_comm = get_parallel().tp_group.ca_comm
             reserve_projection_workspace(
@@ -811,7 +851,10 @@ class MuseSpark1xMoE(nn.Module):
             if (
                 self.tp_size in (4, 8)
                 and not sp_active
-                and torch.cuda.get_device_capability(hidden_states.device) == (10, 3)
+                and (
+                    torch.cuda.get_device_capability(hidden_states.device) == (10, 3)
+                    or self.shard_pooler
+                )
                 and gemm_ag_supported(comm, hidden_states, self.pre_expert_proj.weight)
             ):
                 expert_input = gemm_ag(comm, hidden_states, self.pre_expert_proj.weight)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from typing import cast
 
 import torch
@@ -11,6 +12,8 @@ from sglang.srt.layers.quantization.modelopt_quant import (
     _compute_gemm1_alphas,
 )
 from sglang.srt.layers.utils import copy_or_rebind_param
+
+logger = logging.getLogger(__name__)
 
 
 def _align_fp4_moe_weights_for_flashinfer_trtllm(layer) -> None:
@@ -138,10 +141,133 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
                 delattr(layer, native)
         return result
 
+    def _process_weights_for_wgs(self, layer):
+        """Build the WGS kernel's layout instead of Marlin's; if that fails, say so and
+        build the W4A16 kernels' layout (or, failing that too, Marlin's) instead."""
+        torch.cuda.empty_cache()  # the previous layer's natives (see _process_weights_for_w4a16)
+        try:
+            from sglang.kernels.ops.moe import muse_spark_wgs_moe
+
+            layer.bind_w4a16_norm(getattr(layer, "post_expert_norm", None))
+            norm = layer.post_expert_norm
+            if float(norm.eps) != 1e-8:
+                raise ValueError(
+                    f"the WGS kernel's post-expert norm eps is 1e-8, got {norm.eps}"
+                )
+            state = muse_spark_wgs_moe.build_state(
+                layer.gate_up_proj,
+                layer.gate_up_proj_weight_scale,
+                layer.gate_up_proj_weight_scale_2[:, 0],
+                layer.down_proj,
+                layer.down_proj_weight_scale,
+                layer.down_proj_weight_scale_2,
+                norm.weight,
+                norm.gain_center,
+            )
+        except Exception as exc:
+            logger.error(
+                "Muse WGS MoE unavailable for this layer, falling back to the W4A16 "
+                "kernels: %s: %s",
+                type(exc).__name__,
+                exc,
+            )
+            return self._process_weights_for_w4a16(layer)
+        layer.wgs_state = state
+        try:
+            from sglang.kernels.ops.moe import muse_spark_prenorm
+
+            # the pre-expert norm replica, built at load (before any capture)
+            layer._use_prenorm_replica = muse_spark_prenorm._ext() is not None
+        except Exception as exc:
+            logger.warning(
+                "Muse pre-expert norm replica off: %s: %s", type(exc).__name__, exc
+            )
+        try:
+            # Global-id routing when the EP map is one contiguous block (checked
+            # here, once); otherwise the forward keeps the map lookup.
+            base = muse_spark_wgs_moe.expert_base_of(layer._expert_map)
+            if base is not None:
+                muse_spark_wgs_moe.bind_expert_base(base)
+                layer._wgs_expert_base = base
+                layer._wgs_expert_map_ref = layer._expert_map
+        except Exception as exc:
+            logger.warning(
+                "Muse WGS MoE: expert-map lookup kept for this layer: %s: %s",
+                type(exc).__name__,
+                exc,
+            )
+        for _, native in self._MARLIN_PARAM_ALIASES:
+            if native in layer._parameters:
+                del layer._parameters[native]
+            elif hasattr(layer, native):
+                delattr(layer, native)
+        from sglang.srt.environ import envs
+
+        layer._use_prefill_moe = False
+        if envs.SGLANG_MUSE_SPARK_PREFILL_MOE.get():
+            try:
+                from sglang.kernels.ops.moe import muse_spark_prefill_moe
+
+                muse_spark_prefill_moe.ext()  # built here, at load, before any capture
+                layer._use_prefill_moe = True
+            except Exception as exc:
+                logger.error(
+                    "Muse prefill MoE unavailable, prefill keeps the WGS kernels: %s: %s",
+                    type(exc).__name__,
+                    exc,
+                )
+        muse_spark_wgs_moe.note_layer_built()
+
+    def _process_weights_for_w4a16(self, layer):
+        """Build the Hopper W4A16 kernels' one resident layout instead of Marlin's.
+        If that fails for any reason, say so and prepare Marlin's layout instead:
+        the layer then runs stock's path."""
+        # The loader's post-load staging holds the native tensors until each
+        # hook returns, so the previous layer's are freed only now: return
+        # them to the device before this layer's images are allocated, or the
+        # images split the cached native blocks (~13 GiB per rank over 60
+        # layers, invisible to the KV pool).
+        torch.cuda.empty_cache()
+        try:
+            from sglang.kernels.ops.moe import muse_spark_w4a16_moe
+
+            # Checks the post-expert norm form before anything is freed.
+            layer.bind_w4a16_norm(getattr(layer, "post_expert_norm", None))
+            state = muse_spark_w4a16_moe.build_state(
+                layer.gate_up_proj,
+                layer.gate_up_proj_weight_scale,
+                # Gate column only, as Marlin: the post-expert norm cancels the up gain.
+                layer.gate_up_proj_weight_scale_2[:, 0],
+                layer.down_proj,
+                layer.down_proj_weight_scale,
+                layer.down_proj_weight_scale_2,
+            )
+        except Exception as exc:
+            logger.error(
+                "Muse W4A16 MoE unavailable for this layer, falling back to Marlin: "
+                "%s: %s",
+                type(exc).__name__,
+                exc,
+            )
+            layer.w4a16_state = None
+            torch.cuda.empty_cache()
+            return self._process_weights_for_marlin(layer)
+        layer.w4a16_state = state
+        for _, native in self._MARLIN_PARAM_ALIASES:
+            if native in layer._parameters:
+                del layer._parameters[native]
+            elif hasattr(layer, native):
+                delattr(layer, native)
+        muse_spark_w4a16_moe.note_layer_built()
+
     def process_weights_after_loading(self, layer):
         """Prepare the TRT-LLM layout from native HF parameters in place."""
         backend = getattr(self, "_moe_runner_backend", None)
         if backend is not None and backend.is_marlin():
+            if getattr(layer, "use_wgs_kernel", False):
+                return self._process_weights_for_wgs(layer)
+            if getattr(layer, "use_w4a16_kernels", False):
+                return self._process_weights_for_w4a16(layer)
             return self._process_weights_for_marlin(layer)
         input_scale = layer.gate_up_proj_input_scale.max().float()
         output_scale = layer.down_proj_input_scale.max().float()

@@ -72,7 +72,7 @@ def gemm_ag_supported(
             or (
                 comm.world_size in (4, 8)
                 and n in (4096, 8192)
-                and torch.cuda.get_device_capability(x.device) == (10, 3)
+                and sharded_projection_capable(x.device)
             )
         )
         and weight.shape[1] == k
@@ -80,6 +80,16 @@ def gemm_ag_supported(
         and m * n * 2 <= comm.max_push_size
         and comm.config.num_push_blocks >= 2
         and weight.is_contiguous()
+    )
+
+
+def sharded_projection_capable(device) -> bool:
+    """Where the replicated pooler / unpooler run column-sharded at any decode M."""
+    from sglang.srt.environ import envs
+
+    capability = torch.cuda.get_device_capability(device)
+    return capability == (10, 3) or (
+        capability == (9, 0) and envs.SGLANG_MUSE_SPARK_SHARD_POOLER.get()
     )
 
 

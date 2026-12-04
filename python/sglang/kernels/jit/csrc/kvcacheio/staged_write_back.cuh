@@ -81,12 +81,24 @@ inline void copy_page_first_pages_fallback(
     const size_t src_page_bytes = static_cast<size_t>(page_size * src_stride0 * elem_size);
     const size_t dst_page_bytes = static_cast<size_t>(page_size * dst_stride0 * elem_size);
     RuntimeCheck(src_page_bytes == dst_page_bytes, "Source and destination page spans must match");
-    for (const auto page_offset : irange(num_pages)) {
+    // Staging pages are packed in page order and both sides have the same page span, so a run of pages whose
+    // destinations are consecutive pages is one contiguous byte range on each side: copy it with one call (the bytes
+    // equal the per-page copies'). Any other destination ends the run, so fragmented slots fall back to one copy per
+    // page. At page size 1 this replaces one call per token (and per K / V) with one per run.
+    int64_t run_begin = 0;
+    while (run_begin < num_pages) {
+      const int64_t dst_first = dst_indices_ptr[run_begin * page_size];
+      int64_t run_end = run_begin + 1;
+      while (run_end < num_pages && dst_indices_ptr[run_end * page_size] == dst_first + (run_end - run_begin) * page_size) {
+        ++run_end;
+      }
       const char* src_ptr = static_cast<const char*>(src_ptrs[tensor_id].data_ptr()) +
-                            static_cast<size_t>(page_offset * page_size * src_stride0 * elem_size);
+                            static_cast<size_t>(run_begin * page_size * src_stride0 * elem_size);
       char* dst_ptr = static_cast<char*>(dst_ptrs[tensor_id].data_ptr()) +
-                      static_cast<size_t>(dst_indices_ptr[page_offset * page_size] * dst_stride0 * elem_size);
-      RuntimeDeviceCheck(cudaMemcpyAsync(dst_ptr, src_ptr, src_page_bytes, cudaMemcpyDeviceToHost, stream));
+                      static_cast<size_t>(dst_first * dst_stride0 * elem_size);
+      RuntimeDeviceCheck(cudaMemcpyAsync(
+          dst_ptr, src_ptr, static_cast<size_t>(run_end - run_begin) * src_page_bytes, cudaMemcpyDeviceToHost, stream));
+      run_begin = run_end;
     }
   }
 }
