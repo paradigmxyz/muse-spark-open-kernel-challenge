@@ -51,6 +51,42 @@ _NVFP4_PER_TOKEN_SCALE_INV = 1.0 / (448.0 * 6.0)
 
 _MARLIN_SHAPE_ALIGNMENT = 64
 _MARLIN_BLOCK_SIZE_M_CANDIDATES = (8, 16, 32, 48, 64)
+# SM90 wgmma path (_wgmma_expert_outputs), by mean routes per local expert m.
+# Timed on H200 with 32 of 256 experts local. 128-route tiles start at m = 56,
+# where they beat the 64-route tiles below them under uniform and skewed
+# routing; at m = 48 they are 8% slower under uniform routing and 8% faster
+# under skewed routing. 128-route tiles serve while a mean expert fills at
+# most three quarters of one; above that, 256-route tiles pad no more and
+# decode each weight once per 256 routes.
+_WGMMA_MOE_MIN_ROUTES_PER_EXPERT = 56
+_WGMMA_MOE_SMALL_TILE_MAX_ROUTES_PER_EXPERT = 96
+# Below m = 56, from just above the decode path's range, 64-route tiles: Marlin
+# serves those m with 64-route tiles of its own, and these beat it by 10-17%
+# on H200 from m = 20 to 56 under uniform and skewed routing.
+
+# routes per tile -> (k per pipeline step, pipeline stages), tuned on H200
+# within the 227 KB of shared memory a CTA can hold.
+_WGMMA_MOE_TILES = {64: (128, 5), 128: (128, 4), 256: (64, 5)}
+# Decode and verify batches (nvfp4_marlin_grouped_gemm_decode), by the same m:
+# the touched experts' weights are streamed once per 8- or 16-route block.
+# Measured on H200 with 32 of 256 experts local (align through the second
+# GEMM, CUDA-graph replay, uniform and skewed routing): the kernel beats
+# Marlin at every m timed from 0.25 to 24; 8-route blocks beat 16-route blocks
+# up to m = 4 but not under skew at m = 5; from m = 28 the wgmma path with
+# 64-route tiles beats both the 16-route blocks and Marlin.
+_DECODE_MOE_MAX_ROUTES_PER_EXPERT = 24
+_DECODE_MOE_SMALL_TILE_MAX_ROUTES_PER_EXPERT = 4
+
+
+def _wgmma_moe_available() -> bool:
+    """Whether this Triton has the Gluon features the wgmma MoE kernel uses."""
+    try:
+        from triton.experimental.gluon.language import warp_specialize  # noqa: F401
+
+        import sglang.kernels.ops.moe.nvfp4_marlin_grouped_gemm  # noqa: F401
+    except ImportError:
+        return False
+    return True
 
 
 def _resolve_moe_runner_backend():
@@ -84,6 +120,10 @@ class MuseSpark1xFp4Experts(nn.Module):
     gated aligner; only the forward is hand-written, because of the
     post-expert norm.
     """
+
+    # The SM90 kernels stay off for a layer assembled without __init__.
+    _use_wgmma_moe = False
+    _use_decode_moe = False
 
     def __init__(
         self,
@@ -152,6 +192,23 @@ class MuseSpark1xFp4Experts(nn.Module):
                 "Marlin preparation asserts on the unpadded shape instead of "
                 "padding."
             )
+        self._use_wgmma_moe = (
+            self.use_marlin
+            and self._sm_major == 9
+            and hidden_size % 128 == 0
+            and intermediate_size % 128 == 0
+            and _wgmma_moe_available()
+        )
+        if self._use_wgmma_moe:
+            from sglang.kernels.ops.moe.nvfp4_marlin_grouped_gemm import (
+                nvfp4_marlin_grouped_gemm_decode_supported as decode_supported,
+            )
+
+            self._use_decode_moe = decode_supported(
+                2 * intermediate_size, hidden_size
+            ) and decode_supported(hidden_size, intermediate_size)
+        else:
+            self._use_decode_moe = False
 
         # post_expert_norm is unknown until set_post_expert_norm; start with the
         # OSS default (standard, eps=1e-8) and rebuild when the real module arrives.
@@ -377,11 +434,18 @@ class MuseSpark1xFp4Experts(nn.Module):
         )
         return output.to(out_dtype)
 
+    def router_local_expert_map(self) -> Optional[torch.Tensor]:
+        """Global-to-local expert ids for the router to apply, or None to keep
+        global ids. Only the Marlin path consumes local ids."""
+        return self._expert_map if self.use_marlin else None
+
     def _marlin_expert_outputs(
         self,
         hidden_states: torch.Tensor,
         topk_scores: torch.Tensor,
         topk_ids: torch.Tensor,
+        *,
+        topk_ids_are_local: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Project local routes; finalization skips undefined inactive slots."""
         from sgl_kernel.scalar_type import scalar_types
@@ -402,9 +466,41 @@ class MuseSpark1xFp4Experts(nn.Module):
         expert_map = self._expert_map
 
         local_topk_ids = topk_ids.to(torch.int32)
-        if expert_map is not None:
+        if expert_map is not None and not topk_ids_are_local:
             local_topk_ids = _map_topk_ids_to_local_experts(local_topk_ids, expert_map)
         local_topk_ids = local_topk_ids.contiguous()
+        mean_routes_per_expert = num_tokens * topk / self.global_num_experts
+        block_t = None
+        if (
+            self._use_wgmma_moe
+            and hidden_states.dtype == torch.bfloat16
+            # The kernels' row offsets are int32.
+            and num_tokens * topk * max(size_k, size_n) < 2**31
+        ):
+            if mean_routes_per_expert >= _WGMMA_MOE_MIN_ROUTES_PER_EXPERT:
+                block_t = (
+                    128
+                    if mean_routes_per_expert
+                    <= _WGMMA_MOE_SMALL_TILE_MAX_ROUTES_PER_EXPERT
+                    else 256
+                )
+            elif (
+                self._use_decode_moe
+                and mean_routes_per_expert <= _DECODE_MOE_MAX_ROUTES_PER_EXPERT
+            ):
+                block_t = (
+                    8
+                    if mean_routes_per_expert
+                    <= _DECODE_MOE_SMALL_TILE_MAX_ROUTES_PER_EXPERT
+                    else 16
+                )
+            elif mean_routes_per_expert > _DECODE_MOE_MAX_ROUTES_PER_EXPERT:
+                block_t = 64
+        if block_t is not None:
+            return (
+                self._wgmma_expert_outputs(hidden_states, local_topk_ids, block_t),
+                local_topk_ids,
+            )
         topk_weights = topk_scores.to(torch.float32).contiguous()
 
         for block_size_m in _MARLIN_BLOCK_SIZE_M_CANDIDATES:
@@ -517,6 +613,112 @@ class MuseSpark1xFp4Experts(nn.Module):
             has_inactive_prefix_count=expert_map is None,
         ).view(num_tokens, topk, size_k), local_topk_ids
 
+    def _wgmma_expert_outputs(
+        self, hidden_states: torch.Tensor, local_topk_ids: torch.Tensor, block_t: int
+    ) -> torch.Tensor:
+        """The Marlin path's contract and arithmetic on Hopper: wgmma tiles of
+        64, 128 or 256 routes, or for 8- and 16-route blocks the decode kernel.
+
+        Reads the same Marlin-packed weights and builds a bit-identical BF16
+        operand and epilogue; only the FP32 summation order differs. SiLU-and-mul
+        is fused into the first GEMM with the same fast-math arithmetic as
+        silu_and_mul, so the [routes, 2 * I] intermediate is never stored.
+        """
+        from sglang.kernels.ops.moe.nvfp4_marlin_grouped_gemm import (
+            nvfp4_marlin_grouped_gemm,
+            nvfp4_marlin_grouped_gemm_decode,
+            nvfp4_marlin_grouped_gemm_decode_align,
+            nvfp4_marlin_grouped_gemm_decode_align_supported,
+        )
+        from sglang.srt.layers.moe.fused_moe_triton import moe_align_block_size
+
+        num_tokens, size_k = hidden_states.shape
+        topk = local_topk_ids.shape[1]
+        num_routes = num_tokens * topk
+        size_n = self.intermediate_size_per_partition
+        decode = block_t not in _WGMMA_MOE_TILES
+        # Non-local routes (-1) are dropped, so every block is a local expert's.
+        if decode and nvfp4_marlin_grouped_gemm_decode_align_supported(
+            num_experts=self.num_local_experts, num_routes=num_routes
+        ):
+            # One launch sorts the routes and zeroes the per-route-block
+            # counters that let the second GEMM start each tile once its
+            # activations are complete; the first GEMM follows it directly.
+            sorted_route_ids, block_expert_ids, num_padded_routes, block_flags = (
+                nvfp4_marlin_grouped_gemm_decode_align(
+                    local_topk_ids, self.num_local_experts, block_t
+                )
+            )
+        else:
+            if decode:
+                # Zeroed before the alignment so the first GEMM directly follows
+                # the kernels that build its routing tables.
+                block_flags = torch.zeros(
+                    (num_routes + block_t - 1) // block_t + self.num_local_experts + 2,
+                    dtype=torch.int32,
+                    device=hidden_states.device,
+                )
+            sorted_route_ids, _, num_padded_routes = moe_align_block_size(
+                local_topk_ids,
+                block_t,
+                self.num_local_experts,
+                ignore_invalid_expert=True,
+            )
+            # Workaround for sglang-kernel 0.4.10: moe_align_block_size_kernel can
+            # label a block with another expert (prefix search without a barrier);
+            # drop once the required release has the JIT aligner's barrier.
+            # A block below num_padded_routes starts with a live route of its expert;
+            # the rest start with the padding id (clamped), and no kernel reads them.
+            block_expert_ids = local_topk_ids.view(-1).index_select(
+                0, sorted_route_ids[::block_t].clamp(max=num_routes - 1)
+            )
+        intermediate = torch.empty(
+            (num_routes, size_n),
+            device=hidden_states.device,
+            dtype=hidden_states.dtype,
+        )
+        expert_outputs = torch.empty(
+            (num_routes, size_k),
+            device=hidden_states.device,
+            dtype=hidden_states.dtype,
+        )
+        tables = dict(
+            sorted_route_ids=sorted_route_ids,
+            block_expert_ids=block_expert_ids,
+            num_padded_routes=num_padded_routes,
+            num_routes=num_routes,
+            block_t=block_t,
+        )
+        if decode:
+            gemm = nvfp4_marlin_grouped_gemm_decode
+            tables.update(block_flags=block_flags)
+        else:
+            gemm = nvfp4_marlin_grouped_gemm
+            tables.update(
+                block_k=_WGMMA_MOE_TILES[block_t][0],
+                stages=_WGMMA_MOE_TILES[block_t][1],
+            )
+        gemm(
+            hidden_states,
+            intermediate,
+            self.w13_weight,
+            self.w13_weight_scale,
+            self.w13_weight_scale_2,
+            routes_per_a_row=topk,
+            swiglu=True,
+            **tables,
+        )
+        gemm(
+            intermediate,
+            expert_outputs,
+            self.w2_weight,
+            self.w2_weight_scale,
+            self.w2_weight_scale_2,
+            routes_per_a_row=1,
+            **tables,
+        )
+        return expert_outputs.view(num_tokens, topk, size_k)
+
     def _forward_marlin(
         self,
         hidden_states: torch.Tensor,
@@ -524,6 +726,8 @@ class MuseSpark1xFp4Experts(nn.Module):
         topk_ids: torch.Tensor,
         post_expert_norm: Optional[nn.Module],
         pre_expert_norm: Optional[nn.Module] = None,
+        *,
+        topk_ids_are_local: bool = False,
     ) -> torch.Tensor:
         if post_expert_norm is None:
             raise ValueError(
@@ -539,7 +743,10 @@ class MuseSpark1xFp4Experts(nn.Module):
         if pre_expert_norm is not None:
             hidden_states = pre_expert_norm(hidden_states)
         expert_outputs, local_topk_ids = self._marlin_expert_outputs(
-            hidden_states, topk_scores, topk_ids
+            hidden_states,
+            topk_scores,
+            topk_ids,
+            topk_ids_are_local=topk_ids_are_local,
         )
         if self._post_expert_norm is not post_expert_norm:
             self.set_post_expert_norm(post_expert_norm)
@@ -644,6 +851,7 @@ class MuseSpark1xFp4Experts(nn.Module):
         ] = None,
         *,
         ar_workspace: FinalizePushWorkspace | None = None,
+        topk_ids_are_local: bool = False,
     ) -> torch.Tensor:
         if self.use_marlin:
             return self._forward_marlin(
@@ -652,6 +860,7 @@ class MuseSpark1xFp4Experts(nn.Module):
                 topk_ids,
                 post_expert_norm,
                 pre_expert_norm=pre_expert_norm,
+                topk_ids_are_local=topk_ids_are_local,
             )
 
         from flashinfer.fused_moe import trtllm_fp4_block_scale_routed_moe

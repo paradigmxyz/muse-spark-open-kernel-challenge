@@ -394,8 +394,12 @@ class StageBoundary:
                 plan.paths.get(BatchVariant.SEQUENCE_PARALLEL) is not None
                 and plan.enters_stack
             ):
+                # Adapted from #48947.
                 get_forward().set(
-                    "sp_active", layernorm_sp.runs_sp(forward_batch.forward_mode)
+                    "sp_active",
+                    layernorm_sp.runs_sp(
+                        forward_batch.forward_mode, hidden_states.shape[0]
+                    ),
                 )
                 if get_forward().sp_active:
                     hidden_states = layernorm_sp.sp_entry_scatter(hidden_states)

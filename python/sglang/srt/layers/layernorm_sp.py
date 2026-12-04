@@ -73,8 +73,19 @@ def layernorm_sp_enabled() -> bool:
     return get_flags().sp.enabled
 
 
-def runs_sp(forward_mode) -> bool:
-    """Whether this forward runs SP: an enabled model, prefill only.
+# Adapted from #48947.
+def runs_sp(forward_mode, num_tokens: Optional[int] = None) -> bool:
+    """Whether this forward runs SP: an enabled model, prefill only, and more
+    than --layernorm-sp-min-tokens tokens (0, the default, admits every pass).
+
+    ``num_tokens`` is the pass's token count, before the entry scatter. Every
+    in-tree caller passes it, so the entry scatter, the layer-boundary entry and
+    the exit gathers take the same decision for one pass. In a captured prefill
+    graph the entry decides on the bucket size while the exit gather outside
+    the graph sees the real count; they agree because the threshold is a
+    captured bucket (checked at resolution, ``handle_layernorm_sp``). A caller
+    that asks only about decode / verify passes may omit the count: those
+    never run SP. An extend pass without it raises.
 
     Code outside the CUDA-graph-captured region must use this and not
     ``get_forward().sp_active``: Python writes made inside that region do not
@@ -82,7 +93,15 @@ def runs_sp(forward_mode) -> bool:
     """
     from sglang.srt.model_executor.forward_batch_info import ForwardMode
 
-    return layernorm_sp_enabled() and forward_mode == ForwardMode.EXTEND
+    if not (layernorm_sp_enabled() and forward_mode == ForwardMode.EXTEND):
+        return False
+    if num_tokens is None:
+        raise ValueError(
+            "runs_sp needs num_tokens (the pass's token count) for an extend pass: "
+            "without it the caller skips --layernorm-sp-min-tokens and, on a pass "
+            "at or under the threshold, disagrees with the entry and exit gathers."
+        )
+    return num_tokens > get_parallel().layernorm_sp_min_tokens
 
 
 class _SPForwardState:
@@ -128,19 +147,36 @@ def sp_entry_scatter(hidden_states: torch.Tensor) -> torch.Tensor:
     return hidden_states.tensor_split(tp_size)[tp_group.rank_in_group].contiguous()
 
 
-def sp_exit_gather(hidden_states: torch.Tensor, num_tokens: int) -> torch.Tensor:
-    """g: all-gather the per-rank shards back to the full sequence along dim 0,
-    then narrow to ``num_tokens`` (dropping the entry-scatter padding)."""
+def sp_gather_rows(shard: torch.Tensor) -> torch.Tensor:
+    """All-gather the per-rank ``[M_pad/tp, ...]`` shards into the padded
+    ``[M_pad, ...]`` sequence along dim 0, keeping the entry-scatter padding."""
     tp_group = get_parallel().tp_group
     tp_size = tp_group.world_size
     if tp_size == 1:
-        return hidden_states[:num_tokens]
-    hidden_states = hidden_states.contiguous()
-    output = hidden_states.new_empty(
-        (hidden_states.shape[0] * tp_size, *hidden_states.shape[1:])
-    )
-    tp_group.all_gather_into_tensor(output, hidden_states)
-    return output[:num_tokens]
+        return shard
+    shard = shard.contiguous()
+    output = shard.new_empty((shard.shape[0] * tp_size, *shard.shape[1:]))
+    tp_group.all_gather_into_tensor(output, shard)
+    return output
+
+
+def sp_reduce_scatter_rows(full: torch.Tensor) -> torch.Tensor:
+    """g-bar: sum the per-rank ``[M_pad, ...]`` partials across the TP group and
+    keep this rank's ``[M_pad/tp, ...]`` sequence shard."""
+    tp_group = get_parallel().tp_group
+    tp_size = tp_group.world_size
+    if tp_size == 1:
+        return full
+    full = full.contiguous()
+    output = full.new_empty((full.shape[0] // tp_size, *full.shape[1:]))
+    tp_group.reduce_scatter_tensor(output, full)
+    return output
+
+
+def sp_exit_gather(hidden_states: torch.Tensor, num_tokens: int) -> torch.Tensor:
+    """g: all-gather the per-rank shards back to the full sequence along dim 0,
+    then narrow to ``num_tokens`` (dropping the entry-scatter padding)."""
+    return sp_gather_rows(hidden_states)[:num_tokens]
 
 
 def maybe_exit_gather(
@@ -156,7 +192,7 @@ def maybe_exit_gather(
     and the predicate from ``runs_sp``, so this stays correct on CUDA graph
     replay, where the writes made inside the captured region do not re-execute.
     """
-    if not runs_sp(forward_mode) or input_ids is None:
+    if input_ids is None or not runs_sp(forward_mode, input_ids.shape[0]):
         return hidden_states, hidden_states_before_norm
     num_tokens = input_ids.shape[0]
     hidden_states = sp_exit_gather(hidden_states, num_tokens=num_tokens)
@@ -184,12 +220,27 @@ except Exception:
     _HAS_TORCH_SYMM_MEM_FUSED = False
 
 
+def sp_torch_fused_matmul_selected(architecture: Optional[str]) -> bool:
+    """Whether ``architecture``'s eligible participant linears take the Torch
+    symmetric-memory path, for config validation that runs before they exist."""
+    if not _HAS_TORCH_SYMM_MEM_FUSED:
+        return False
+    if not is_muse_spark_architecture(architecture):
+        return True
+    from sglang.kernels.ops.communication.sp_collective_gemm import (
+        sp_collective_gemm_supported,
+    )
+
+    return not sp_collective_gemm_supported()
+
+
 def sp_fused_matmul_eligible(linear) -> bool:
     """Whether the selected fused matmul+collective path applies.
 
-    Muse Spark selects CUTLASS; other models keep the Torch symmetric-memory
-    path. Both require an unquantized, bias-free bf16/fp16 linear. The decision
-    depends only on static layer properties and is identical across TP ranks.
+    Muse Spark selects CUTLASS where the device supports it; other models and
+    other devices keep the Torch symmetric-memory path. Both require an
+    unquantized, bias-free bf16/fp16 linear. The decision depends only on
+    static layer properties and is identical across TP ranks.
     """
     if (
         not (_HAS_TORCH_SYMM_MEM_FUSED or getattr(linear, "_sp_use_cutlass", False))
@@ -210,8 +261,8 @@ def column_parallel_g_matmul(
 
     The input is this rank's sequence shard ``[M_pad/tp, K]``; all-gather it back
     to the full sequence, matmul, and narrow to the real token count (recorded at
-    the entry scatter). Eligible Muse Spark layers use one CUTLASS GEMM with
-    tile-gated all-gather; other models retain their existing implementation.
+    the entry scatter). Eligible layers fuse the gather into the GEMM: CUTLASS for
+    Muse Spark where the device supports it, else Torch symmetric memory.
     """
     num_tokens = sp_num_tokens()
     if sp_fused_matmul_eligible(linear):
@@ -247,8 +298,8 @@ def row_parallel_gbar_matmul(linear, input_: torch.Tensor, bias) -> torch.Tensor
     Computes ``input_ @ weight.T`` and reduce-scatters (sum) the result across the
     TP group along dim 0, leaving this rank's ``[M_pad/tp, h]`` shard. The token
     dim is padded to a multiple of tp_size (padding rows are zeros, dropped by the
-    exit gather). Eligible Muse Spark layers use one CUTLASS GEMM with a
-    multicast reduce-scatter epilogue; other models retain their existing path.
+    exit gather). Eligible layers fuse the reduce-scatter into the GEMM: CUTLASS
+    for Muse Spark where the device supports it, else Torch symmetric memory.
     """
     tp_size = linear.tp_group.world_size if linear.tp_group is not None else 1
     x = input_.contiguous()

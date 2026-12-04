@@ -32,6 +32,10 @@ if TYPE_CHECKING:
 
 SMALL_PROJECTION_MAX_TOKENS = 8
 MAX_TOKENS = 512
+# Adapted from #45015; the measurement below is that PR's.
+# SM90 pays the [M, N] gather inline (no cluster boundary to defer it into);
+# measured on H200 TP8, the 8192-wide gather outgrows the GEMM saving past 64 rows.
+_SM90_MAX_TOKENS = {4096: MAX_TOKENS, 8192: 64}
 _VEC = 8
 
 
@@ -47,9 +51,27 @@ def _jit_module(n: int, world_size: int) -> Module:
     )
 
 
+# Adapted from #45015.
+def projection_max_tokens(world_size: int, n: int, device: torch.device) -> int:
+    """Largest M that runs as slice GEMM + all-gather instead of a replicated GEMM."""
+    if world_size in (4, 8) and n in (4096, 8192):
+        capability = torch.cuda.get_device_capability(device)
+        if capability == (10, 3):
+            return MAX_TOKENS
+        if capability == (9, 0):
+            return _SM90_MAX_TOKENS[n]
+    return SMALL_PROJECTION_MAX_TOKENS
+
+
 def gemm_ag_supported(
-    comm: Optional[CustomAllReduceV2], x: torch.Tensor, weight: torch.Tensor
+    comm: Optional[CustomAllReduceV2],
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    max_tokens: Optional[int] = None,
 ) -> bool:
+    """``max_tokens`` replaces the per-width row bound of ``projection_max_tokens``
+    for a projection that was measured on its own; the push workspace bounds the
+    rows either way."""
     from sglang.srt.distributed.device_communicators.custom_all_reduce_v2 import (
         CustomAllReduceV2,
     )
@@ -65,16 +87,10 @@ def gemm_ag_supported(
         return False
     m, k = x.shape
     n = weight.shape[0]
+    if max_tokens is None:
+        max_tokens = projection_max_tokens(comm.world_size, n, x.device)
     return (
-        1 <= m <= MAX_TOKENS
-        and (
-            m <= SMALL_PROJECTION_MAX_TOKENS
-            or (
-                comm.world_size in (4, 8)
-                and n in (4096, 8192)
-                and torch.cuda.get_device_capability(x.device) == (10, 3)
-            )
-        )
+        1 <= m <= max_tokens
         and weight.shape[1] == k
         and n % (comm.world_size * _VEC) == 0
         and m * n * 2 <= comm.max_push_size

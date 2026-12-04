@@ -81,12 +81,33 @@ inline void copy_page_first_pages_fallback(
     const size_t src_page_bytes = static_cast<size_t>(page_size * src_stride0 * elem_size);
     const size_t dst_page_bytes = static_cast<size_t>(page_size * dst_stride0 * elem_size);
     RuntimeCheck(src_page_bytes == dst_page_bytes, "Source and destination page spans must match");
-    for (const auto page_offset : irange(num_pages)) {
+    const auto copy_pages = [&](int64_t page_begin, int64_t page_end) {
       const char* src_ptr = static_cast<const char*>(src_ptrs[tensor_id].data_ptr()) +
-                            static_cast<size_t>(page_offset * page_size * src_stride0 * elem_size);
+                            static_cast<size_t>(page_begin * page_size * src_stride0 * elem_size);
       char* dst_ptr = static_cast<char*>(dst_ptrs[tensor_id].data_ptr()) +
-                      static_cast<size_t>(dst_indices_ptr[page_offset * page_size] * dst_stride0 * elem_size);
-      RuntimeDeviceCheck(cudaMemcpyAsync(dst_ptr, src_ptr, src_page_bytes, cudaMemcpyDeviceToHost, stream));
+                      static_cast<size_t>(dst_indices_ptr[page_begin * page_size] * dst_stride0 * elem_size);
+      const size_t num_bytes = static_cast<size_t>(page_end - page_begin) * src_page_bytes;
+      return cudaMemcpyAsync(dst_ptr, src_ptr, num_bytes, cudaMemcpyDeviceToHost, stream);
+    };
+    // Staged pages are packed, so a run of pages bound for adjacent host pages is contiguous on both sides,
+    // and one copy moves the whole run instead of one copy per page.
+    for (int64_t page_begin = 0, page_end = 0; page_begin < num_pages; page_begin = page_end) {
+      page_end = page_begin + 1;
+      while (page_end < num_pages &&
+             dst_indices_ptr[page_end * page_size] == dst_indices_ptr[(page_end - 1) * page_size] + page_size) {
+        ++page_end;
+      }
+      if (page_end - page_begin > 1) {
+        if (copy_pages(page_begin, page_end) == cudaSuccess) {
+          continue;
+        }
+        // A run can cross two cudaHostRegister ranges of a host pool registered in chunks,
+        // which CUDA 13 refuses with cudaErrorInvalidValue; any refused run is retried as one checked copy per page.
+        (void)cudaGetLastError();
+      }
+      for (int64_t page = page_begin; page < page_end; ++page) {
+        RuntimeDeviceCheck(copy_pages(page, page + 1));
+      }
     }
   }
 }
