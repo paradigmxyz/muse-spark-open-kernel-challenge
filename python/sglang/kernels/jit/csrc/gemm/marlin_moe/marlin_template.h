@@ -183,6 +183,29 @@ __device__ inline void mma_trans(
   }
 }
 
+// The values dequant<nv_bfloat162, kFE2M1f, true> gives for frag_b0 and frag_b1, from one word in the bit order of
+// scatter_marlin_words (kernels/ops/moe/muse_spark_expert_stream.py): 7 ALU + 2 IMAD.SHL per word. Built with
+// SGL_MARLIN_SCATTERED_WORDS for NVFP4 banks that the expert stream kernel (muse_spark/expert_stream.cuh) also reads.
+// Decode from muse_moe_w4a16.py of https://github.com/vjeux/okc-2026 (Apache-2.0); see the notice in that kernel.
+#ifdef SGL_MARLIN_SCATTERED_WORDS
+inline constexpr bool kScatteredWords = true;
+#else
+inline constexpr bool kScatteredWords = false;
+#endif
+
+template <typename FragB>
+__device__ inline void dequant_scattered_nvfp4(uint32_t q, FragB& frag_b0, FragB& frag_b1) {
+  constexpr uint32_t kMask = 0x81C081C0u;
+  const uint32_t r0 = q & kMask;
+  const uint32_t r1 = (q * 16u) & kMask;
+  const uint32_t r2 = __funnelshift_l(q, q, 10) & kMask;
+  const uint32_t r3 = ((q * 64u) & 0x80C080C0u) | (__funnelshift_l(q, q, 14) & 0x01000100u);
+  frag_b0[0] = *reinterpret_cast<const nv_bfloat162*>(&r0);
+  frag_b1[0] = *reinterpret_cast<const nv_bfloat162*>(&r1);
+  frag_b0[1] = *reinterpret_cast<const nv_bfloat162*>(&r2);
+  frag_b1[1] = *reinterpret_cast<const nv_bfloat162*>(&r3);
+}
+
 // Instruction for loading a full 16x16 matrix fragment of operand A from shared
 // memory, directly in tensor core layout.
 template <int count, typename scalar_t>
@@ -1343,7 +1366,7 @@ __global__ void Marlin(
 
       if constexpr (w_type_id == host::kFE2M1f.id()) {
         b_quant_1 = frag_b_quant[k2][0][j];
-        b_quant_0 = b_quant_1 << 8;
+        b_quant_0 = kScatteredWords ? 0 : b_quant_1 << 8;
       } else if constexpr (w_type.size_bits() == 4) {
         b_quant_0 = frag_b_quant[k2][0][j];
         b_quant_1 = b_quant_0 >> 8;
@@ -1354,8 +1377,12 @@ __global__ void Marlin(
         b_quant_1 = frag_b_quant_ptr[j * 2 + 1];
       }
 
-      dequant_data(b_quant_0, reinterpret_cast<scalar_t2*>(&frag_b0));
-      dequant_data(b_quant_1, reinterpret_cast<scalar_t2*>(&frag_b1));
+      if constexpr (kScatteredWords && w_type_id == host::kFE2M1f.id() && std::is_same<scalar_t, nv_bfloat16>::value) {
+        dequant_scattered_nvfp4(static_cast<uint32_t>(b_quant_1), frag_b0, frag_b1);
+      } else {
+        dequant_data(b_quant_0, reinterpret_cast<scalar_t2*>(&frag_b0));
+        dequant_data(b_quant_1, reinterpret_cast<scalar_t2*>(&frag_b1));
+      }
 
       if constexpr (dequant_skip_flop && has_zp && !is_zp_float) {
         sub_zp<scalar_t>(frag_b0, frag_zp[j], 0);

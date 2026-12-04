@@ -2026,9 +2026,76 @@ class Envs:
     SGLANG_ENABLE_MUSE_SPARK_FINALIZE_AR = EnvBool(True)
     # Fuse the unpooler all-gather into the FFN-boundary norm-residual kernel.
     SGLANG_ENABLE_MUSE_SPARK_AG_NORM_FUSION = EnvBool(True)
+    # FA3 on Hopper, decode and target verify: the QK-norm kernel also stores K
+    # and V in the KV cache. The TRT-LLM (Blackwell) fused store ignores this.
+    SGLANG_MUSE_SPARK_FA3_FUSED_KV_STORE = EnvBool(True)
+    # FA3 on Hopper over a page-size-1 FP8 KV cache: target verify of at most this
+    # many tokens (DFlash blocks of 8 per request, 16 query and 2 KV heads of 64 per
+    # GPU) runs the verify attention kernel (muse_spark/verify_attention.cuh) instead
+    # of FlashAttention, at most 256. 0 keeps FlashAttention; Muse Spark's
+    # environment defaults set 256.
+    SGLANG_MUSE_SPARK_VERIFY_ATTENTION_MAX_TOKENS = EnvInt(0)
+    # SM90 Marlin NVFP4 experts: batches of at least this many tokens run the grouped
+    # prompt kernel (muse_spark/prefill_experts.cuh, 864 MiB of weight blocks per GPU);
+    # 0 keeps Marlin. The crossover measured on H200 is about 2048 tokens; 3072 keeps a
+    # margin.
+    SGLANG_MUSE_SPARK_PREFILL_MOE_MIN_TOKENS = EnvInt(3072)
+    # Largest batch (tokens) that runs on the SM90 decode expert kernel instead of
+    # Marlin, from 8 tokens; at most 256, what the kernel's route table holds (2048
+    # routes at top-8). 0 keeps Marlin, and the Marlin bank in Marlin's own word order.
+    SGLANG_MUSE_SPARK_EXPERT_STREAM_MAX_TOKENS = EnvInt(256)
+    # EP8: the NVFP4 layers' routed experts sit on the ranks of
+    # muse_spark_expert_map's table; False keeps checkpoint order.
+    SGLANG_ENABLE_MUSE_SPARK_EXPERT_MAP = EnvBool(True)
+    # SM90 EP8: copies per rank and NVFP4 layer of other ranks' routed experts (0 to
+    # 7, 27 MiB each, which the KV pool pays), whose host the decode expert kernel
+    # picks per batch from 24 tokens (assign_hosts in muse_spark/expert_stream.cuh);
+    # 0 keeps one copy.
+    SGLANG_MUSE_SPARK_EXPERT_REPLICAS = EnvInt(6)
+    # EP8: each rank's first slots, the copied ones, hold its hottest experts of
+    # muse_spark_expert_map's _LAYER_HOT; False keeps ascending id order.
+    SGLANG_ENABLE_MUSE_SPARK_HOT_EXPERT_COPIES = EnvBool(True)
     SGLANG_USE_CUSTOM_ROUTER_SUM = EnvBoolWithAlias(
         False, deprecated_name="SGLANG_USE_TRITON_ROUTER_SUM"
     )
+    # SM90: the split-BF16 router logits (above 8 tokens) run on one stream kernel
+    # (muse_spark/router_stream.cuh) at the token counts of its table, once a startup
+    # check on the router's weights passes on every rank with the same output bits;
+    # False keeps the split kernel and the two cuBLAS GEMMs.
+    SGLANG_ENABLE_MUSE_SPARK_ROUTER_STREAM = EnvBool(True)
+    # Token counts replacing that table's default (16 to 128 in steps of 8), e.g.
+    # "16,32,64,128": multiples of 8 from 16 to 128.
+    SGLANG_MUSE_SPARK_ROUTER_STREAM_TOKENS = EnvTuple(tuple())
+    # Batches on that kernel, not under SP: the routing kernel sums its split partials
+    # once a startup check on every layer and rank gives the sum kernel's routes bit for
+    # bit; False keeps the sum kernel.
+    SGLANG_ENABLE_MUSE_SPARK_ROUTER_FUSED_SUM = EnvBool(True)
+    # LayerNorm SP prefill on Hopper with Marlin experts at TP8/EP8 when
+    # --enable-layernorm-sp is not given; 0 keeps the replicated prefill.
+    SGLANG_MUSE_SPARK_HOPPER_LAYERNORM_SP = EnvBool(True)
+    # Prefill batches below this many tokens run without LayerNorm SP, on the
+    # all-reduce path; 0 shards every prefill batch. Unset, a model default may
+    # resolve it with the arguments (Muse Spark on Hopper with Marlin experts at
+    # TP8/EP8: 1024, whether SP is on by default or by flag); never written here.
+    SGLANG_LAYERNORM_SP_MIN_TOKENS = EnvInt(0)
+    # Hopper: byte budget (KiB) of the pooler/unpooler output that runs as a
+    # column-split GEMM + multicast all-gather instead of a replicated GEMM, above
+    # the stock 8-token split; 0 keeps the stock bound. 2048 KiB is the crossover
+    # measured on H200 for the 8192-wide unpooler: its split still won at 128 rows
+    # (128 x 8192 x 2 B), by less than at 96 or 112 rows. A byte budget, not a
+    # batch size: every projection width gets the same gather, so the 4096-wide
+    # pooler splits up to 256 rows. It also sizes the push workspace the model
+    # reserves (16 slots x 2 MiB = 32 MiB per rank).
+    SGLANG_MUSE_SPARK_SM90_PROJECTION_SPLIT_MAX_KB = EnvInt(2048)
+    # SM90: a TP8 rank's bias-free BF16 QKV + gate projection, pooler and unpooler
+    # slices and the DFlash draft's QKV run on one cluster kernel
+    # (muse_spark/dense_cluster.cuh) at the row counts where it beat cuBLAS on H200,
+    # each after a startup check against cuBLAS; False keeps cuBLAS everywhere.
+    SGLANG_ENABLE_MUSE_SPARK_DENSE_CLUSTER = EnvBool(True)
+    # CUDA graphs: o_proj and the decode expert kernel write their all-reduce input
+    # into the TP custom all-reduce's workspace when its multicast 2-shot pull takes
+    # the batch, which then skips its two staging copies; False keeps the copies.
+    SGLANG_ENABLE_MUSE_SPARK_STAGED_ALL_REDUCE = EnvBool(True)
 
     # ===================================================================
     # MiniMax M3

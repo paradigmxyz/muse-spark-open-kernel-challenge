@@ -7,6 +7,7 @@ from typing import Sequence
 import torch
 
 from sglang.kernels.ops.kvcache.hicache import (
+    STAGED_WRITE_BACK_BATCH_MIN_PAGE_BYTES,
     can_use_hicache_jit_kernel,
     can_use_write_back_jit_kernel,
 )
@@ -109,6 +110,20 @@ def prepare_mha_write_back_staging(
             element_size=head_num * dim * buffer_info.dtype.itemsize
         )
         for dim in (buffer_info.head_dim, buffer_info.v_head_dim)
+    ):
+        return None
+    k_page_bytes = (
+        page_size
+        * layer_num
+        * head_num
+        * buffer_info.head_dim
+        * buffer_info.dtype.itemsize
+    )
+    if (
+        _is_cuda
+        and page_size == 1
+        and k_page_bytes < STAGED_WRITE_BACK_BATCH_MIN_PAGE_BYTES
+        and buffer_info.scales is None
     ):
         return None
     token_capacity = min(page_capacity, _WRITE_BACK_STAGING_PAGE_CHUNK) * page_size

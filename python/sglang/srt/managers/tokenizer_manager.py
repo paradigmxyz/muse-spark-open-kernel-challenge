@@ -116,6 +116,10 @@ from sglang.srt.managers.io_struct import (
 from sglang.srt.managers.load_snapshot import create_load_snapshot_reader
 from sglang.srt.managers.mm_utils import wrap_shm_features
 from sglang.srt.managers.multimodal_processor import get_mm_processor, import_processors
+from sglang.srt.managers.off_loop_tokenizer import (
+    can_tokenize_off_loop,
+    tokenize_off_loop,
+)
 from sglang.srt.managers.positional_embeds_transport import PositionalEmbedsTransport
 from sglang.srt.managers.schedule_batch import (
     MultimodalDataItem,
@@ -1018,7 +1022,11 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         return input_ids, token_type_ids
 
     async def _tokenize_texts(
-        self, texts: Union[str, List[str]], is_cross_encoder: bool = False
+        self,
+        texts: Union[str, List[str]],
+        is_cross_encoder: bool = False,
+        *,
+        allow_off_loop: bool = False,
     ) -> Union[
         Tuple[List[int], Optional[List[int]]],
         Tuple[List[List[int]], Optional[List[List[int]]]],
@@ -1065,7 +1073,20 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 input_ids = [self.tokenizer.encode(t) for t in tokenizer_input]
                 token_type_ids = None
             else:
-                encoded = self.tokenizer(tokenizer_input, **tokenizer_kwargs)
+                encoded = None
+                if (
+                    allow_off_loop
+                    and input_format == InputFormat.SINGLE_STRING
+                    and can_tokenize_off_loop(tokenizer=self.tokenizer, text=texts)
+                    and get_serving().tokenizer_worker_num == 1
+                ):
+                    encoded = await tokenize_off_loop(
+                        tokenizer=self.tokenizer,
+                        tokenizer_input=tokenizer_input,
+                        tokenizer_kwargs=tokenizer_kwargs,
+                    )
+                if encoded is None:
+                    encoded = self.tokenizer(tokenizer_input, **tokenizer_kwargs)
                 input_ids = encoded["input_ids"]
                 token_type_ids = (
                     encoded.get("token_type_ids") if is_cross_encoder else None
@@ -1144,7 +1165,14 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 input_ids = []
             else:
                 input_ids, token_type_ids = await self._tokenize_texts(
-                    input_text, is_cross_encoder_request
+                    input_text,
+                    is_cross_encoder_request,
+                    allow_off_loop=(
+                        isinstance(obj, GenerateReqInput)
+                        and obj.session_id is None
+                        and obj.session_params is None
+                        and not contains_mm_input
+                    ),
                 )
 
         if contains_mm_input and get_disagg().language_model_only:
@@ -1803,11 +1831,19 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         """Record that *rid* reached the scheduler.
 
         Only dispatched requests are aborted (not discarded) by the
-        handler-failure cleanup; see _release_req_states_on_failure.
+        handler-failure cleanup; see _release_req_states_on_failure. An abort
+        sent before this point found no such request on the scheduler, so it
+        is sent again here.
         """
         state = self.rid_to_state.get(rid)
         if state is not None:
             state.dispatched = True
+            if state.abort_sent:
+                state.abort_sent = False
+                try:
+                    self.abort_request(rid)
+                except Exception:
+                    logger.exception("Failed to resend the abort of request %s", rid)
 
     async def _send_batch_request(
         self,

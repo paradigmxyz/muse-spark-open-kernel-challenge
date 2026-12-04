@@ -23,6 +23,7 @@ def _jit_moe_wna16_marlin_module(
     expert_ids_are_sorted: bool = False,
     zero_inactive_output: bool = False,
     has_inactive_prefix_count: bool = False,
+    scattered_words: bool = False,
 ) -> Module:
     args = make_cpp_args(
         dtype,
@@ -35,7 +36,9 @@ def _jit_moe_wna16_marlin_module(
     return load_jit(
         "moe_wna16_marlin",
         *args,
+        *(["scattered_words"] if scattered_words else []),
         cuda_files=["gemm/marlin_moe/moe_wna16_marlin.cuh"],
+        extra_cuda_cflags=["-DSGL_MARLIN_SCATTERED_WORDS"] if scattered_words else None,
         cuda_wrappers=[
             (
                 "moe_wna16_marlin_gemm",
@@ -82,6 +85,7 @@ def moe_wna16_marlin_gemm(
     expert_ids_are_sorted: bool = False,
     zero_inactive_output: bool = False,
     has_inactive_prefix_count: bool = False,
+    scattered_words: bool = False,
 ) -> torch.Tensor:
     """Project routes, preserving inactive rows in a caller-provided output.
 
@@ -95,7 +99,11 @@ def moe_wna16_marlin_gemm(
     ``has_inactive_prefix_count`` additionally certifies that a supporting
     producer wrote an aligned int32 pair ``[padded_tokens, inactive_blocks]``
     for these tables and this block size. It is ignored outside sorted non-EP.
+    ``scattered_words`` runs the build that reads an NVFP4 bank permuted in place
+    by ``scatter_marlin_words`` (muse_spark_expert_stream.py); BF16 activations only.
     """
+    if scattered_words and a.dtype != torch.bfloat16:
+        raise ValueError("the scattered-word Marlin build takes BF16 activations")
     device = a.device
 
     # Allocate output if not provided
@@ -171,6 +179,7 @@ def moe_wna16_marlin_gemm(
         expert_ids_are_sorted and not is_ep,
         zero_inactive_output,
         has_inactive_prefix_count and expert_ids_are_sorted and not is_ep,
+        scattered_words,
     )
     module.moe_wna16_marlin_gemm(
         a,
