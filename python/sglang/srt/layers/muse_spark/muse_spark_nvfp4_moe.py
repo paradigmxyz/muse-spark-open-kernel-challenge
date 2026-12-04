@@ -84,6 +84,9 @@ def _align_fp4_moe_weights_for_flashinfer_trtllm(layer) -> None:
 class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
     """Prepare Muse FP4 experts without process-global mutation or duplication."""
 
+    # Set by MuseSpark1xFp4Experts: try the OKC repack before Marlin's.
+    _use_okc_moe = False
+
     def create_weights(
         self,
         layer,
@@ -142,6 +145,8 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
         """Prepare the TRT-LLM layout from native HF parameters in place."""
         backend = getattr(self, "_moe_runner_backend", None)
         if backend is not None and backend.is_marlin():
+            if self._use_okc_moe and layer.process_weights_for_okc():
+                return None
             return self._process_weights_for_marlin(layer)
         input_scale = layer.gate_up_proj_input_scale.max().float()
         output_scale = layer.down_proj_input_scale.max().float()

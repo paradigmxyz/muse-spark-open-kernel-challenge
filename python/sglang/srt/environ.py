@@ -1550,7 +1550,7 @@ class Envs:
     # ===================================================================
     # Speculative decoding
     # ===================================================================
-    SGLANG_ENABLE_OVERLAP_PLAN_STREAM = EnvBool(False)
+    SGLANG_ENABLE_OVERLAP_PLAN_STREAM = EnvBool(True)
     # Experimental: allow pipeline parallelism x speculative decoding
     # (EAGLE/MTP). Off by default; see the PP+spec RFC for constraints
     # (non-overlap schedule, no DP attention).
@@ -1567,6 +1567,20 @@ class Envs:
     SGLANG_OPT_FUSED_KDA_VERIFY = EnvBool(False)
     # A/B: keep the DFLASH draft greedy head eager (not folded in-graph).
     SGLANG_DFLASH_EAGER_DRAFT_SAMPLER = EnvBool(False)
+    # Splice prompt-lookup n-gram drafts from each request's own tokens into
+    # DFLASH blocks (speculative/dflash_ngram.py). A match of at least MIN_MATCH
+    # tokens (longest up to MAX_MATCH, then most recent) replaces the drafts;
+    # MIN_MATCH_AGREE (<= MIN_MATCH) suffices when the continuation's first token
+    # equals the draft model's first draft. Defaults from an offline replay of
+    # agentic-coding logs, not from a GPU run.
+    SGLANG_ENABLE_DFLASH_NGRAM_SPLICE = EnvBool(True)
+    SGLANG_DFLASH_NGRAM_MIN_MATCH = EnvInt(8)
+    SGLANG_DFLASH_NGRAM_MIN_MATCH_AGREE = EnvInt(8)
+    SGLANG_DFLASH_NGRAM_MAX_MATCH = EnvInt(16)
+    # Also splice rows that sample (top_k > 1); off keeps sampled rows on pure DFlash drafts.
+    SGLANG_ENABLE_DFLASH_NGRAM_SPLICE_SAMPLING = EnvBool(False)
+    # Log splice stats every N decode steps (host sync when it fires); 0 is off.
+    SGLANG_LOG_DFLASH_NGRAM_SPLICE_INTERVAL = EnvInt(0)
     SGLANG_ENABLE_LILICORR_SAMPLING = EnvBool(False)
     SGLANG_LILICORR_REQUIRE_SAMPLING = EnvBool(False)
     SGLANG_RAGGED_VERIFY_MODE = EnvStr("static")
@@ -2026,9 +2040,28 @@ class Envs:
     SGLANG_ENABLE_MUSE_SPARK_FINALIZE_AR = EnvBool(True)
     # Fuse the unpooler all-gather into the FFN-boundary norm-residual kernel.
     SGLANG_ENABLE_MUSE_SPARK_AG_NORM_FUSION = EnvBool(True)
+    # Run the NVFP4 routed experts on SM90 with the fused OKC MoE kernel instead of
+    # Marlin W4A16 (falls back to Marlin if its build or load-time self-test fails).
+    SGLANG_ENABLE_MUSE_SPARK_OKC_MOE = EnvBool(True)
+    # Prefill extends of 385+ tokens run the OKC MoE in launches of up to 2048 tokens (a second build of the
+    # kernel) instead of 384; falls back to the 384-token loop if its build or self-test fails.
+    SGLANG_ENABLE_MUSE_SPARK_OKC_WIDE_MOE = EnvBool(True)
+    # From this many tokens per MoE call, the OKC MoE dequantizes its NVFP4 copy per round of experts into a
+    # BF16 slab and runs grouped BF16 GEMMs (falls back to the 384-token loop if its self-test fails).
+    SGLANG_ENABLE_MUSE_SPARK_OKC_PREFILL_MOE = EnvBool(True)
+    SGLANG_MUSE_SPARK_OKC_PREFILL_MOE_MIN_TOKENS = EnvInt(12288)
+    # Local experts per dequant round; the slab holds this many (100.7 MB each).
+    SGLANG_MUSE_SPARK_OKC_PREFILL_MOE_GROUP = EnvInt(16)
+    # From this many tokens per MoE call, the OKC MoE runs vjeux's fused prefill MoE kernel reading its NVFP4 copy
+    # directly (patch 07c; patch 07's per-call repack is the fallback); off, or failed self-tests, keep the paths above.
+    SGLANG_ENABLE_MUSE_SPARK_OKC_VJ_MOE = EnvBool(True)
+    SGLANG_MUSE_SPARK_OKC_VJ_MOE_MIN_TOKENS = EnvInt(3012)
     SGLANG_USE_CUSTOM_ROUTER_SUM = EnvBoolWithAlias(
         False, deprecated_name="SGLANG_USE_TRITON_ROUTER_SUM"
     )
+    # Column-split the replicated pre/post expert projections across TP ranks on
+    # Hopper, then all-gather, instead of every rank running the whole GEMM.
+    SGLANG_MUSE_SPARK_SPLIT_PROJECTIONS = EnvBool(True)
 
     # ===================================================================
     # MiniMax M3

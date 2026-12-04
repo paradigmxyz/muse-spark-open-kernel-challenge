@@ -21,7 +21,11 @@ from torch import nn
 
 from sglang.kernels.ops.attention.muse_spark_qk_norm_rope_store import FusedQKNorm
 from sglang.kernels.ops.communication.muse_spark_all_gather import (
+    MAX_TOKENS as GEMM_AG_MAX_TOKENS,
+)
+from sglang.kernels.ops.communication.muse_spark_all_gather import (
     gemm_ag_supported,
+    large_m_projection_split_supported,
 )
 from sglang.kernels.ops.communication.muse_spark_all_gather_norm_residual import (
     all_gather_norm_residual,
@@ -45,7 +49,10 @@ from sglang.srt.configs.muse_spark import (
     MuseSparkTextConfig,
     should_skip_weight_loading,
 )
-from sglang.srt.distributed import tensor_model_parallel_all_reduce
+from sglang.srt.distributed import (
+    tensor_model_parallel_all_gather,
+    tensor_model_parallel_all_reduce,
+)
 from sglang.srt.environ import envs
 from sglang.srt.layers import layernorm_sp
 from sglang.srt.layers.attention.trtllm_mha_backend import TRTLLMHAAttnBackend
@@ -185,6 +192,32 @@ def _uses_gptq_int4_experts(
 @functools.lru_cache(maxsize=1)
 def _split_bf16_router_supported() -> bool:
     return is_cuda() and get_device_capability()[0] == 9
+
+
+def _splits_prefill_projection(
+    x: torch.Tensor, weight: torch.Tensor, tp_size: int
+) -> bool:
+    """Above the multicast gather's capacity, column-split over TP with an NCCL gather."""
+    return (
+        tp_size > 1
+        and x.shape[0] > GEMM_AG_MAX_TOKENS
+        and x.dim() == 2
+        and x.dtype == torch.bfloat16
+        and weight.dtype == torch.bfloat16
+        and weight.shape[0] % tp_size == 0
+        and is_cuda()
+        and get_device_capability() == (9, 0)
+        and envs.SGLANG_MUSE_SPARK_SPLIT_PROJECTIONS.get()
+    )
+
+
+def _gemm_split_all_gather(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    """``x @ weight.T`` for a replicated [N, K] weight: this rank's N / tp rows, gathered."""
+    tp_group = get_parallel().tp_group
+    n_local = weight.shape[0] // tp_group.world_size
+    start = tp_group.rank_in_group * n_local
+    local = bf16_gemm_dispatch(x.contiguous(), weight[start : start + n_local], None)
+    return tensor_model_parallel_all_gather(local, dim=-1)
 
 
 def _use_split_bf16_router(num_tokens: int) -> bool:
@@ -547,7 +580,7 @@ class MuseSpark1xMoE(nn.Module):
             self.pre_expert_proj is not None
             and self.tp_size in (4, 8)
             and torch.cuda.is_available()
-            and torch.cuda.get_device_capability() == (10, 3)
+            and large_m_projection_split_supported(torch.cuda.current_device())
         ):
             ca_comm = get_parallel().tp_group.ca_comm
             reserve_projection_workspace(
@@ -735,6 +768,12 @@ class MuseSpark1xMoE(nn.Module):
                 if self._defers_unpool_gather(comm, output.shape[0]):
                     return gemm_local(comm, output, self.post_expert_proj.weight)
                 return gemm_ag(comm, output, self.post_expert_proj.weight)
+            if not getattr(
+                get_forward(), "sp_active", False
+            ) and _splits_prefill_projection(
+                output, self.post_expert_proj.weight, self.tp_size
+            ):
+                return _gemm_split_all_gather(output, self.post_expert_proj.weight)
             output = bf16_gemm_dispatch(output, self.post_expert_proj.weight, None)
         return output
 
@@ -811,10 +850,16 @@ class MuseSpark1xMoE(nn.Module):
             if (
                 self.tp_size in (4, 8)
                 and not sp_active
-                and torch.cuda.get_device_capability(hidden_states.device) == (10, 3)
+                and large_m_projection_split_supported(hidden_states.device)
                 and gemm_ag_supported(comm, hidden_states, self.pre_expert_proj.weight)
             ):
                 expert_input = gemm_ag(comm, hidden_states, self.pre_expert_proj.weight)
+            elif not sp_active and _splits_prefill_projection(
+                hidden_states, self.pre_expert_proj.weight, self.tp_size
+            ):
+                expert_input = _gemm_split_all_gather(
+                    hidden_states, self.pre_expert_proj.weight
+                )
             else:
                 expert_input = bf16_gemm_dispatch(
                     hidden_states, self.pre_expert_proj.weight, None

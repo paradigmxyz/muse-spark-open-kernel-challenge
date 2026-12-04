@@ -35,6 +35,25 @@ MAX_TOKENS = 512
 _VEC = 8
 
 
+# SM90 gathers the 8192-wide unpooler inline (the fused FFN-boundary gather is SM10x
+# only); past 64 rows that gather costs more than the slice GEMM saves.
+SM90_WIDE_PROJECTION_MAX_TOKENS = 64
+
+
+def large_m_projection_split_supported(
+    device: torch.device, m: int = 0, n: int = 0
+) -> bool:
+    """Whether the multicast gather beats a replicated GEMM for an [m, n] output."""
+    from sglang.srt.environ import envs
+
+    capability = torch.cuda.get_device_capability(device)
+    return capability == (10, 3) or (
+        capability == (9, 0)
+        and envs.SGLANG_MUSE_SPARK_SPLIT_PROJECTIONS.get()
+        and (n <= 4096 or m <= SM90_WIDE_PROJECTION_MAX_TOKENS)
+    )
+
+
 @cache_once
 def _jit_module(n: int, world_size: int) -> Module:
     args = make_cpp_args(n, world_size, is_arch_support_pdl())
@@ -72,7 +91,7 @@ def gemm_ag_supported(
             or (
                 comm.world_size in (4, 8)
                 and n in (4096, 8192)
-                and torch.cuda.get_device_capability(x.device) == (10, 3)
+                and large_m_projection_split_supported(x.device, m, n)
             )
         )
         and weight.shape[1] == k

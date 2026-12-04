@@ -29,6 +29,8 @@ from sglang.kernels.ops.layernorm.muse_spark_rmsnorm_nvfp4_quant import (
 from sglang.kernels.ops.moe.muse_spark_post_expert_finalize_triton import (
     fused_post_expert_norm_weighted_sum,
 )
+from sglang.kernels.ops.muse_spark_okc import moe_fused as okc_moe
+from sglang.srt.environ import envs
 from sglang.srt.layers.moe import MoeRunnerBackend, get_moe_runner_backend
 from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
 from sglang.srt.layers.muse_spark.muse_spark_nvfp4_moe import (
@@ -50,6 +52,15 @@ if TYPE_CHECKING:
 _NVFP4_PER_TOKEN_SCALE_INV = 1.0 / (448.0 * 6.0)
 
 _MARLIN_SHAPE_ALIGNMENT = 64
+# Loader-format expert tensors; the Marlin and OKC preparations both replace them.
+_NATIVE_EXPERT_PARAMS = (
+    "gate_up_proj",
+    "down_proj",
+    "gate_up_proj_weight_scale",
+    "down_proj_weight_scale",
+    "gate_up_proj_weight_scale_2",
+    "down_proj_weight_scale_2",
+)
 _MARLIN_BLOCK_SIZE_M_CANDIDATES = (8, 16, 32, 48, 64)
 
 
@@ -152,6 +163,24 @@ class MuseSpark1xFp4Experts(nn.Module):
                 "Marlin preparation asserts on the unpadded shape instead of "
                 "padding."
             )
+        # A Marlin sub-mode: Marlin's preparation and forward stay the fallback.
+        self.use_okc_moe = (
+            self.use_marlin
+            and capability == (9, 0)
+            and envs.SGLANG_ENABLE_MUSE_SPARK_OKC_MOE.get()
+            and okc_moe.supports(
+                hidden_size=hidden_size,
+                intermediate_size=intermediate_size,
+                num_experts=num_experts,
+                num_local_experts=num_local_experts,
+                top_k=top_k,
+            )
+        )
+        if self.use_okc_moe:
+            # Compiles in the background while the checkpoint loads.
+            okc_moe.start_builds()
+        elif self.use_marlin:
+            okc_moe.note_layer("ineligible")
 
         # post_expert_norm is unknown until set_post_expert_norm; start with the
         # OSS default (standard, eps=1e-8) and rebuild when the real module arrives.
@@ -184,6 +213,7 @@ class MuseSpark1xFp4Experts(nn.Module):
                 "Launch with --moe-runner-backend flashinfer_trtllm."
             )
         self.quant_method._moe_runner_backend = self.moe_runner_backend
+        self.quant_method._use_okc_moe = self.use_okc_moe
         self.quant_method.create_weights(
             layer=self,
             num_experts=num_local_experts,
@@ -249,6 +279,39 @@ class MuseSpark1xFp4Experts(nn.Module):
                 eps=eps,
                 weight_first=weight_first,
             )
+
+    @torch.no_grad()
+    def process_weights_for_okc(self) -> bool:
+        """Repack the native NVFP4 experts for the OKC kernel; False keeps Marlin."""
+        self.set_post_expert_norm(self.post_expert_norm)
+        okc_moe.mem_probe("pre")
+        weights = okc_moe.prepare_weights(
+            w13=self.gate_up_proj.data,
+            w13_scale=self.gate_up_proj_weight_scale.data,
+            w13_global_scale=self.gate_up_proj_weight_scale_2.data,
+            w2=self.down_proj.data,
+            w2_scale=self.down_proj_weight_scale.data,
+            w2_global_scale=self.down_proj_weight_scale_2.data,
+            norm_weight=self._post_expert_norm_weight,
+            norm_eps=self._post_expert_norm_eps,
+            norm_weight_first=self._post_expert_norm_weight_first,
+            local_expert_offset=self.local_expert_offset,
+            num_experts=self.global_num_experts,
+        )
+        self.use_okc_moe = weights is not None
+        okc_moe.note_layer("okc" if self.use_okc_moe else "marlin")
+        if weights is None:
+            return False
+        for name, tensor in weights.items():
+            self.register_parameter(name, nn.Parameter(tensor, requires_grad=False))
+        # Only the repacked copy stays resident.
+        okc_moe.mem_probe("watch", [self._parameters[n] for n in _NATIVE_EXPERT_PARAMS])
+        for name in _NATIVE_EXPERT_PARAMS:
+            del self._parameters[name]
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        okc_moe.mem_probe("post")
+        return True
 
     def _pre_norm_weight(self, pre_expert_norm: nn.Module) -> Optional[torch.Tensor]:
         weight = pre_expert_norm._get_effective_weight()
@@ -560,6 +623,33 @@ class MuseSpark1xFp4Experts(nn.Module):
             slot_expert_ids=local_topk_ids,
         )
 
+    def _forward_okc(
+        self,
+        hidden_states: torch.Tensor,
+        topk_scores: torch.Tensor,
+        topk_ids: torch.Tensor,
+        post_expert_norm: Optional[nn.Module],
+        pre_expert_norm: Optional[nn.Module] = None,
+    ) -> torch.Tensor:
+        # The kernel fuses the post-expert norm whose weight was bound at load.
+        if post_expert_norm is None or post_expert_norm is not self._post_expert_norm:
+            raise ValueError(
+                "The OKC MoE path needs the post-expert norm it was prepared with."
+            )
+        if pre_expert_norm is not None:
+            hidden_states = pre_expert_norm(hidden_states)
+        return okc_moe.run(
+            x=hidden_states,
+            topk_ids=topk_ids,
+            topk_weights=topk_scores,
+            okc_w13=self.okc_w13,
+            okc_w2=self.okc_w2,
+            okc_gs13=self.okc_gs13,
+            okc_gs2=self.okc_gs2,
+            okc_norm_weight=self.okc_norm_weight,
+            okc_local_start=self.okc_local_start,
+        )
+
     def prepare_input(
         self,
         hidden_states: torch.Tensor,
@@ -645,6 +735,14 @@ class MuseSpark1xFp4Experts(nn.Module):
         *,
         ar_workspace: FinalizePushWorkspace | None = None,
     ) -> torch.Tensor:
+        if self.use_okc_moe:
+            return self._forward_okc(
+                hidden_states,
+                topk_scores,
+                topk_ids,
+                post_expert_norm,
+                pre_expert_norm=pre_expert_norm,
+            )
         if self.use_marlin:
             return self._forward_marlin(
                 hidden_states,
