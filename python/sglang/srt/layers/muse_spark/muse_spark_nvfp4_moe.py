@@ -2,15 +2,19 @@
 
 from __future__ import annotations
 
+import logging
 from typing import cast
 
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.layers.quantization.modelopt_quant import (
     ModelOptNvFp4FusedMoEMethod,
     _compute_gemm1_alphas,
 )
 from sglang.srt.layers.utils import copy_or_rebind_param
+
+logger = logging.getLogger(__name__)
 
 
 def _align_fp4_moe_weights_for_flashinfer_trtllm(layer) -> None:
@@ -125,6 +129,33 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
     )
 
     def _process_weights_for_marlin(self, layer):
+        group_size = self.quant_config.group_size
+        # The online-update policy: the switch and the model configuration only, the same on every rank
+        # (no device, build or admission fact); decided before any optional preparation, never changed.
+        eligible = _fast_moe_eligible(layer, group_size=group_size)
+        # Large calls of an eligible layer run as one graph node on every rank, fast or not.
+        layer._fast_moe_eligible = eligible
+        if eligible:
+            layer._derived_weight_cache_error = _FAST_MOE_UPDATE_ERROR
+        if _fast_moe_may_run():
+            # Must run before the Marlin repack: it reads the checkpoint layout.
+            fast_moe = _prepare_fast_moe(layer, group_size=group_size)
+            if fast_moe is not None:
+                if not eligible:  # admission's preconditions imply eligibility; never serve it unmarked
+                    raise RuntimeError(
+                        "[fast-moe] admission took a layer the update policy calls ineligible"
+                    )
+                layer.fast_moe = fast_moe
+                # The layer owns the packed banks now; free the checkpoint layout.
+                for _, native in self._MARLIN_PARAM_ALIASES:
+                    del layer._parameters[native]
+                # Return the freed checkpoint blocks and this layer's temporaries to the device, so that no
+                # later allocation is carved out of them (SGLang counts cached memory as weight memory).
+                torch.cuda.empty_cache()
+                return None
+            # The same for a layer that keeps stock Marlin: its banks and temporaries are cached now, and
+            # the stock repack below would otherwise take part of a larger block.
+            torch.cuda.empty_cache()
         for alias, native in self._MARLIN_PARAM_ALIASES:
             setattr(layer, alias, getattr(layer, native))
         result = super().process_weights_after_loading(layer)
@@ -137,6 +168,13 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
             elif hasattr(layer, native):
                 delattr(layer, native)
         return result
+
+    def restore_weights_before_loading(self, layer):
+        # Also guards update sessions: begin_weight_update restores without asking the update guard.
+        reason = getattr(layer, "_derived_weight_cache_error", None)
+        if reason is not None:
+            raise RuntimeError(reason)
+        super().restore_weights_before_loading(layer)
 
     def process_weights_after_loading(self, layer):
         """Prepare the TRT-LLM layout from native HF parameters in place."""
@@ -192,3 +230,68 @@ __all__ = [
     "MuseSparkNvFp4FusedMoEMethod",
     "_align_fp4_moe_weights_for_flashinfer_trtllm",
 ]
+
+
+_FAST_MOE_UPDATE_ERROR = (
+    "Online weight updates are not supported while SGLANG_ENABLE_MUSE_SPARK_FAST_MOE is on for these "
+    "Muse Spark NVFP4 Marlin experts (the fast MoE may take them on SM90): fast-MoE banks are derived "
+    "at load and not refreshed, and every rank refuses alike, on any GPU and also where a layer runs "
+    "Marlin. Restart with SGLANG_ENABLE_MUSE_SPARK_FAST_MOE=0 to allow online updates."
+)
+# The kernel's build contract (runner.LOCAL_EXPERTS, HIDDEN, packing._INTER, runner.TOP_K; NVFP4 group 16).
+_FAST_MOE_GEOMETRY = {
+    "num_local_experts": 32,
+    "hidden_size": 4096,
+    "intermediate_size_per_partition": 4096,
+    "top_k": 8,
+}
+_FAST_MOE_GROUP_SIZE = 16
+
+
+def _fast_moe_may_run() -> bool:
+    """Whether this process may try the fast MoE: the switch, a CUDA build (ROCm reports gfx90a as
+    compute capability 9.0 too) and an SM90 device. It gates admission only; the update policy
+    (_fast_moe_eligible) reads none of these device facts."""
+    return (
+        envs.SGLANG_ENABLE_MUSE_SPARK_FAST_MOE.get()
+        and torch.version.hip is None
+        and torch.cuda.is_available()
+        and torch.cuda.get_device_capability() == (9, 0)
+    )
+
+
+def _fast_moe_eligible(layer, *, group_size: int) -> bool:
+    """The online-update policy: whether the fast MoE could take this layer. Only what every rank shares by
+    construction: the switch and the layer's model configuration (quantization group, gating, dtype, geometry,
+    EP size). No device, build, tensor, runtime-context or admission fact, so it is the same on every rank of
+    one server; admission checks the device and more, and its local result never changes the policy."""
+    config = getattr(layer, "moe_runner_config", None)
+    n_global = getattr(layer, "global_num_experts", None)
+    n_local = _FAST_MOE_GEOMETRY["num_local_experts"]
+    return (
+        envs.SGLANG_ENABLE_MUSE_SPARK_FAST_MOE.get()
+        and group_size == _FAST_MOE_GROUP_SIZE
+        and bool(getattr(config, "is_gated", False))
+        and getattr(layer, "params_dtype", None) == torch.bfloat16
+        and all(getattr(layer, k, None) == v for k, v in _FAST_MOE_GEOMETRY.items())
+        # EP over two or more ranks: the self-test needs experts outside the rank
+        and isinstance(n_global, int)
+        and n_global >= 2 * n_local
+        and n_global % n_local == 0
+    )
+
+
+def _prepare_fast_moe(layer, *, group_size: int):
+    """The fast MoE state for this layer, or None to keep stock Marlin; only detected damage is raised."""
+    try:
+        from sglang.srt.layers.moe.muse_spark_wgs import admission
+    except Exception:  # noqa: BLE001 - a broken optional backend must not stop stock serving
+        logger.warning("[fast-moe] import failed; stock Marlin", exc_info=True)
+        return None
+    try:
+        return admission.prepare_layer(layer, group_size=group_size)
+    except admission.FastMoeIntegrityError:
+        raise
+    except Exception:  # noqa: BLE001 - same: any other preparation failure keeps stock
+        logger.warning("[fast-moe] preparation failed; stock Marlin", exc_info=True)
+        return None

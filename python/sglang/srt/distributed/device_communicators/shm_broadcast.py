@@ -5,6 +5,8 @@
 import logging
 import os
 import pickle
+import platform
+import struct
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -172,6 +174,14 @@ class Handle:
 
 
 class MessageQueue:
+    # This ring publishes slots using ordered byte stores. Other host
+    # architectures retain the process group's length broadcast.
+    _ordered_stores = platform.machine().lower() in ("x86_64", "amd64")
+
+    @property
+    def supports_size_exchange(self) -> bool:
+        return self._ordered_stores and self.handle.remote_subscribe_port is None
+
     def __init__(
         self,
         n_reader,  # number of all readers
@@ -346,7 +356,7 @@ class MessageQueue:
             assert recv == b"READY"
 
     @contextmanager
-    def acquire_write(self):
+    def acquire_write(self, timeout: Optional[float] = None):
         assert self._is_writer, "Only writers can acquire write"
         start_time = time.monotonic()
         n_warning = 1
@@ -359,6 +369,11 @@ class MessageQueue:
                     # for writers, `self.current_idx` is the next block to write
                     # if this block is not ready to write,
                     # we need to wait until it is read by all readers
+
+                    if timeout is not None and time.monotonic() - start_time >= timeout:
+                        raise TimeoutError(
+                            "Timed out waiting for a shared-memory broadcast slot"
+                        )
 
                     # Release the processor to other threads
                     os.sched_yield()
@@ -399,7 +414,7 @@ class MessageQueue:
                 break
 
     @contextmanager
-    def acquire_read(self):
+    def acquire_read(self, timeout: Optional[float] = None):
         assert self._is_local_reader, "Only readers can acquire read"
         start_time = time.monotonic()
         n_warning = 1
@@ -415,6 +430,11 @@ class MessageQueue:
                     # for readers, `self.current_idx` is the next block to read
                     # if this block is not ready,
                     # we need to wait until it is written
+
+                    if timeout is not None and time.monotonic() - start_time >= timeout:
+                        raise TimeoutError(
+                            "Timed out waiting for a shared-memory broadcast slot"
+                        )
 
                     # Release the processor to other threads
                     os.sched_yield()
@@ -475,6 +495,15 @@ class MessageQueue:
         else:
             raise RuntimeError("Only readers can dequeue")
         return obj
+
+    def broadcast_size(self, size: int, timeout: float) -> int:
+        """Broadcast a payload length in an all-local ring slot."""
+        if self._is_writer:
+            with self.acquire_write(timeout) as buf:
+                struct.pack_into("=Q", buf, 0, size)
+            return size
+        with self.acquire_read(timeout) as buf:
+            return struct.unpack_from("=Q", buf)[0]
 
     def broadcast_object(self, obj=None):
         if self._is_writer:

@@ -2696,6 +2696,7 @@ def broadcast_pyobj(
     dist_group: Optional[torch.distributed.ProcessGroup] = None,
     src: int = 0,
     force_cpu_device: bool = True,
+    size_exchange: Optional[Callable[[int], int]] = None,
 ):
     """Broadcast inputs from src rank to all other ranks with torch.dist backend.
     The `rank` here refer to the source rank on global process group (regardless
@@ -2703,16 +2704,22 @@ def broadcast_pyobj(
     """
     device = torch.device(
         "cuda"
-        if torch.cuda.is_available() and not force_cpu_device
+        if not force_cpu_device and torch.cuda.is_available()
         else "musa"
-        if is_musa() and not force_cpu_device
+        if not force_cpu_device and is_musa()
         else "cpu"
     )
 
+    def exchange_size(size: int) -> int:
+        if size_exchange is not None:
+            return size_exchange(size)
+        tensor_size = torch.tensor([size], dtype=torch.long, device=device)
+        dist.broadcast(tensor_size, src=src, group=dist_group)
+        return size if rank == src else tensor_size.item()
+
     if rank == src:
         if len(data) == 0:
-            tensor_size = torch.tensor([0], dtype=torch.long, device=device)
-            dist.broadcast(tensor_size, src=src, group=dist_group)
+            exchange_size(0)
         else:
             serialized_data = pickle.dumps(data)
             size = len(serialized_data)
@@ -2720,15 +2727,11 @@ def broadcast_pyobj(
             tensor_data = torch.ByteTensor(
                 np.frombuffer(serialized_data, dtype=np.uint8)
             ).to(device)
-            tensor_size = torch.tensor([size], dtype=torch.long, device=device)
-
-            dist.broadcast(tensor_size, src=src, group=dist_group)
+            exchange_size(size)
             dist.broadcast(tensor_data, src=src, group=dist_group)
         return data
     else:
-        tensor_size = torch.tensor([0], dtype=torch.long, device=device)
-        dist.broadcast(tensor_size, src=src, group=dist_group)
-        size = tensor_size.item()
+        size = exchange_size(0)
 
         if size == 0:
             return []

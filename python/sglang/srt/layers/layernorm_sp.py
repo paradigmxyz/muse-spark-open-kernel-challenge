@@ -38,6 +38,7 @@ from __future__ import annotations
 from typing import Optional
 
 import torch
+import torch.distributed as dist
 
 from sglang.srt.runtime_context import (
     get_flags,
@@ -141,6 +142,63 @@ def sp_exit_gather(hidden_states: torch.Tensor, num_tokens: int) -> torch.Tensor
     )
     tp_group.all_gather_into_tensor(output, hidden_states)
     return output[:num_tokens]
+
+
+def _group_size_rank(group) -> tuple[int, int]:
+    if hasattr(group, "world_size"):
+        return int(group.world_size), int(group.rank_in_group)
+    return dist.get_world_size(group), dist.get_rank(group)
+
+
+def shard_token_rows(tensor: torch.Tensor, *, group=None) -> torch.Tensor:
+    """Pad and locally select this TP rank's contiguous token-row shard."""
+    group = group or get_parallel().tp_group
+    world_size, rank = _group_size_rank(group)
+    padded_rows = ceil_align(tensor.shape[0], world_size)
+    if padded_rows != tensor.shape[0]:
+        tensor = torch.nn.functional.pad(
+            tensor, (0, 0, 0, padded_rows - tensor.shape[0])
+        )
+    return tensor.tensor_split(world_size, dim=0)[rank].contiguous()
+
+
+def all_gather_token_rows(
+    local_rows: torch.Tensor, *, total_rows: Optional[int] = None, group=None
+) -> torch.Tensor:
+    """Gather equal token-row shards and optionally trim collective padding."""
+    group = group or get_parallel().tp_group
+    world_size, _ = _group_size_rank(group)
+    output = local_rows.new_empty(
+        (local_rows.shape[0] * world_size, *local_rows.shape[1:])
+    )
+    local_rows = local_rows.contiguous()
+    if hasattr(group, "all_gather_into_tensor"):
+        group.all_gather_into_tensor(output, local_rows)
+    else:
+        dist.all_gather_into_tensor(output, local_rows, group=group)
+    return output if total_rows is None else output[:total_rows]
+
+
+def reduce_scatter_token_rows(
+    full_partial: torch.Tensor, *, group=None
+) -> torch.Tensor:
+    """Pad, sum and scatter token rows across a TP group."""
+    group = group or get_parallel().tp_group
+    world_size, _ = _group_size_rank(group)
+    padded_rows = ceil_align(full_partial.shape[0], world_size)
+    if padded_rows != full_partial.shape[0]:
+        full_partial = torch.nn.functional.pad(
+            full_partial, (0, 0, 0, padded_rows - full_partial.shape[0])
+        )
+    output = full_partial.new_empty(
+        (padded_rows // world_size, *full_partial.shape[1:])
+    )
+    full_partial = full_partial.contiguous()
+    if hasattr(group, "reduce_scatter_tensor"):
+        group.reduce_scatter_tensor(output, full_partial)
+    else:
+        dist.reduce_scatter_tensor(output, full_partial, group=group)
+    return output
 
 
 def maybe_exit_gather(
