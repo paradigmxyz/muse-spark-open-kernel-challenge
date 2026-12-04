@@ -98,6 +98,7 @@ from sglang.srt.lora.lora_manager import LoRAManager, init_lora_cuda_graph_moe_b
 from sglang.srt.lora.lora_registry import LoRARef
 from sglang.srt.managers.schedule_batch import sanity_check_mm_pad_shift_value
 from sglang.srt.mem_cache import kv_cache_dtype
+from sglang.srt.mem_cache.dflash_read_capacity import resolve_dflash_read_prefix_capacity
 from sglang.srt.mem_cache.allocator import BaseTokenToKVPoolAllocator
 from sglang.srt.mem_cache.kv_cache_configurator import (
     KVCacheConfigurator,
@@ -653,6 +654,7 @@ class ModelRunner:
         # The replica count that shares this KV budget is the deployment's, not
         # the one a draft scope reports; the pool is allocated outside any scope,
         # so the PP width comes from the runner's own group.
+        draft_read_prefix_capacity = resolve_dflash_read_prefix_capacity(self)
         self.kv_cache_configurator = KVCacheConfigurator(
             device=self.device,
             gpu_id=self.gpu_id,
@@ -677,6 +679,7 @@ class ModelRunner:
             ),
             spec_aux_config=self.spec_aux_config,
             draft_parallel_layout=draft_parallel_layout,
+            draft_read_prefix_capacity=draft_read_prefix_capacity,
             is_hybrid_swa=self.is_hybrid_swa,
             is_hybrid_swa_compress=self.is_hybrid_swa_compress,
             use_mla_backend=self.use_mla_backend,

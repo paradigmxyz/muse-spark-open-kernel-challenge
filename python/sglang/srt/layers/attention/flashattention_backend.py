@@ -19,6 +19,7 @@ from sglang.kernels.ops.attention.trtllm_mha_page_table import (
     build_trtllm_mha_page_table,
 )
 from sglang.kernels.ops.attention.utils import assert_buffer_fits
+from sglang.srt.environ import envs
 from sglang.srt.configs.model_config import AttentionArch
 from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
 from sglang.srt.layers.attention.kv_shard_hooks import (
@@ -35,7 +36,7 @@ from sglang.srt.layers.cp.utils import is_cp_active
 from sglang.srt.layers.radix_attention import AttentionType
 from sglang.srt.mem_cache.kv_loc_plan import IdSpaceKind
 from sglang.srt.mem_cache.layout.paged_view import paged_kv_view, paged_view
-from sglang.srt.mem_cache.memory_pool import KVWriteLoc
+from sglang.srt.mem_cache.memory_pool import KVWriteLoc, ReqToTokenPool, MHATokenToKVPool
 from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, ForwardMode
 from sglang.srt.runtime_context import (
@@ -48,7 +49,7 @@ from sglang.srt.runtime_context import (
 )
 from sglang.srt.speculative.eagle_utils import per_step_draft_out_cache_loc
 from sglang.srt.speculative.ragged_verify import build_ragged_target_verify_geometry
-from sglang.srt.speculative.spec_info import SpecInput, SpeculativeAlgorithm
+from sglang.srt.speculative.spec_info import SpecInput, SpecInputType, SpeculativeAlgorithm
 from sglang.srt.speculative.spec_utils import resolve_num_tokens_per_req
 from sglang.srt.utils import get_compiler_backend
 from sglang.srt.utils.common import get_device_capability
@@ -108,6 +109,8 @@ class FlashAttentionMetadata:
     swa_out_cache_loc: torch.Tensor = None
     # Precomputed FA3 scheduler metadata (avoids per-layer prepare_varlen_num_blocks)
     scheduler_metadata: torch.Tensor = None
+    verify_scheduler_metadata: torch.Tensor = None
+    verify_scheduler_key: Optional[tuple] = None
     # Per-forward-pass cache for the FA4 sheared-bias block schedule.
     # Created lazily by the first rel_bias layer; lives as long as this metadata
     # object, which for CUDA-graph captures keeps the buffers owned by the graph.
@@ -179,6 +182,11 @@ class FlashAttentionBackend(AttentionBackend):
         # extra metadata for handling speculative decoding topk > 1, extended draft decode and verify
         self.forward_metadata_spec_decode_expand: FlashAttentionMetadata = None
         self.max_context_len = model_runner.model_config.context_len
+        self.draft_read_prefix_capacity = model_runner.kv_cache_configurator.draft_read_prefix_capacity
+        self.max_read_context_len = (
+            self.max_context_len if self.draft_read_prefix_capacity is None
+            else self.draft_read_prefix_capacity + int(get_spec().speculative_num_draft_tokens)
+        )
         self.device = model_runner.device
         self.decode_cuda_graph_metadata = {}
         self.target_verify_metadata = {}
@@ -194,7 +202,7 @@ class FlashAttentionBackend(AttentionBackend):
         # Static page-table width (upper bound). The device-side page-table build
         # sizes to this constant, so no runtime host max is needed.
         self.max_num_pages = (
-            self.max_context_len + self.page_size - 1
+            self.max_read_context_len + self.page_size - 1
         ) // self.page_size
         # Page table is built on-device (build_trtllm_mha_page_table) and the
         # tree mask is preallocated (see VerifyMask), so no
@@ -275,9 +283,15 @@ class FlashAttentionBackend(AttentionBackend):
             )
             self._pa_swa_max_prefill_len = 0
 
+        self._validate_bounded_read_backend(model_runner, fa_impl_ver)
+
         # Select version
         self.fa_impl_ver = fa_impl_ver
         device_capability = get_device_capability()
+        self._verify_scheduler_sm90_target = (
+            device_capability == (9, 0) and not model_runner.is_draft_worker
+            and model_runner.spec_algorithm.is_dflash()
+        )
         if self.fa_impl_ver == 3:
             from sgl_kernel.flash_attn import (
                 flash_attn_varlen_func,
@@ -380,6 +394,37 @@ class FlashAttentionBackend(AttentionBackend):
             _should_disable_scheduler_metadata_precompute()
         )
 
+    def _validate_bounded_read_backend(self, model_runner, fa_impl_ver):
+        if self.draft_read_prefix_capacity is None:
+            return
+        # The private table already exists: contradictory construction is fatal.
+        if (
+            self.draft_read_prefix_capacity != 2048 or fa_impl_ver != 4
+            or not self.is_draft_runner or self.topk != 1
+            or self.speculative_num_draft_tokens != 8 or self.page_size != 1
+            or self.kv_cache_dtype != torch.bfloat16
+            or type(self.req_to_token_pool) is not ReqToTokenPool
+            or type(self.token_to_kv_pool) is not MHATokenToKVPool
+            or self.token_to_kv_pool.page_size != 1
+            or self.token_to_kv_pool.dtype != torch.bfloat16
+            or self.req_to_token.shape != (self.req_to_token_pool.size + 1, 2060)
+            or self.req_to_token.dtype != torch.int32
+            or self.kv_index_translator.is_translating
+            or self.kv_index_translator.reads_are_translated
+            or self._kv_shard_pool is not None or self.use_sliding_window_kv_pool
+            or self.local_attn_builder is not None or self.is_prefill_aware_swa
+            or self.use_mla or self.is_encoder_decoder
+            or get_device_capability() != (9, 0)
+        ):
+            raise RuntimeError("bounded DFlash metadata requires its admitted ordinary FA4 pool")
+
+    def _check_bounded_read_phase(self, forward_mode, spec_info):
+        if self.draft_read_prefix_capacity is not None and (
+            not forward_mode.is_target_verify()
+            or getattr(spec_info, "ragged_verify_layout", None) is not None
+        ):
+            raise RuntimeError("bounded DFlash metadata supports only fixed TARGET_VERIFY")
+
     def _maybe_init_local_attn_builder(
         self, model_runner: ModelRunner
     ) -> Optional[LocalAttentionMetadataBuilder]:
@@ -405,6 +450,120 @@ class FlashAttentionBackend(AttentionBackend):
                 else None
             ),
         )
+
+    def _prepare_verify_scheduler(self, forward_batch, metadata):
+        # Clear even on rejected forwards: a previous graph bucket/shape must
+        # never donate scheduler contents to a new forward.
+        metadata.verify_scheduler_metadata = None
+        metadata.verify_scheduler_key = None
+        spec = forward_batch.spec_info
+        if not (
+            envs.SGLANG_FA3_VERIFY_SCHEDULER_REUSE.get()
+            and self._verify_scheduler_sm90_target
+            and self.fa_impl_ver == 3
+            and self._get_scheduler_metadata is not None
+            and not self.use_mla
+            and not self._disable_scheduler_metadata_precompute
+            and not self.kv_index_translator.is_translating
+            and self._kv_shard_pool is None
+            and self.local_attn_builder is None
+            and not self.fa_skip_kv_cache
+            and not self.has_softcap
+            and self.kv_cache_dtype == torch.float8_e4m3fn
+            and not self.kv_cache_is_mxfp8
+            and forward_batch.forward_mode.is_target_verify()
+            and forward_batch.encoder_lens is None
+            and forward_batch.dcp_kv_mask is None
+            and not is_cp_active(forward_batch)
+            and self.topk <= 1
+            and self.speculative_num_draft_tokens == 8
+            and spec is not None
+            and spec.spec_input_type == SpecInputType.DFLASH_VERIFY
+            and spec.topk == 1
+            and spec.draft_token_num == 8
+            and spec.num_tokens_per_req == 8
+            and spec.ragged_verify_layout is None
+            and spec.custom_mask is None
+        ):
+            return
+        bs = forward_batch.batch_size
+        if not (
+            bs > 0
+            and forward_batch.input_ids.numel() == bs * 8
+            and forward_batch.positions.numel() == bs * 8
+            and metadata.max_seq_len_q == 8
+            and metadata.page_table is not None
+            and metadata.page_table.ndim == 2
+            and metadata.page_table.shape[0] == bs
+            and metadata.page_table.shape[1] > 0
+            and metadata.page_table.dtype == torch.int32
+            and metadata.cache_seqlens_int32.shape == (bs,)
+            and metadata.cache_seqlens_int32.dtype == torch.int32
+            and metadata.cu_seqlens_q.shape == (bs + 1,)
+            and metadata.cu_seqlens_q.dtype == torch.int32
+            and metadata.image_token_ranges is None
+            and metadata.swa_spec_metadata is None
+            and self.head_dim <= 256
+        ):
+            return
+        # This backend constructs fixed q8 prefix sums for this exact non-ragged
+        # branch. Helper total_q defaults to B*max_q, matching native B*8 here.
+        # Native forward ignores cu_seqlens_k_new when k_new is absent; the
+        # explicit helper does not. Never forward the apparent append pointer.
+        metadata.verify_scheduler_metadata = self._get_scheduler_metadata(
+            batch_size=bs, max_seqlen_q=8,
+            max_seqlen_k=metadata.page_table.shape[1] * self.page_size,
+            num_heads=self.num_attention_heads, num_heads_k=self.num_kv_heads,
+            headdim=self.head_dim, headdim_v=self.head_dim,
+            cache_seqlens=metadata.cache_seqlens_int32,
+            qkv_dtype=torch.float8_e4m3fn, cu_seqlens_q=metadata.cu_seqlens_q,
+            cu_seqlens_k=None, cu_seqlens_k_new=None, max_seqlen_k_new=0,
+            seqused_q=None, leftpad_k=None, page_size=self.page_size,
+            causal=True, window_size=(-1, -1), attention_chunk=0,
+            has_softcap=False, num_splits=self.num_splits, pack_gqa=None,
+            sm_margin=0,
+        )
+        metadata.verify_scheduler_key = (
+            bs, metadata.page_table.shape[1], self.page_size,
+            self.num_attention_heads, self.num_kv_heads, self.head_dim,
+            self.num_splits, id(metadata.page_table),
+            id(metadata.cache_seqlens_int32), id(metadata.cu_seqlens_q),
+        )
+
+    def _verify_scheduler_for_layer(self, metadata, layer, q, key_cache,
+                                    value_cache, causal, window_size, kwargs):
+        plan = metadata.verify_scheduler_metadata
+        if plan is None:
+            return None
+        bs = metadata.cache_seqlens_int32.shape[0]
+        key = (
+            bs, metadata.page_table.shape[1], self.page_size,
+            layer.tp_q_head_num, layer.tp_k_head_num, layer.head_dim,
+            self.num_splits, id(metadata.page_table),
+            id(metadata.cache_seqlens_int32), id(metadata.cu_seqlens_q),
+        )
+        if not (
+            key == metadata.verify_scheduler_key
+            and causal and window_size == (-1, -1)
+            and not layer.is_cross_attention and layer.logit_cap == 0
+            and layer.tp_v_head_num == layer.tp_k_head_num
+            and layer.v_head_dim == layer.head_dim
+            and q.shape[0] == bs * 8
+            and q.numel() == bs * 8 * layer.tp_q_head_num * layer.head_dim
+            and q.dtype == key_cache.dtype == value_cache.dtype == torch.float8_e4m3fn
+            and key_cache.ndim == value_cache.ndim == 4
+            and key_cache.shape[1:] == (self.page_size, layer.tp_k_head_num, layer.head_dim)
+            and value_cache.shape[1:] == (self.page_size, layer.tp_v_head_num, layer.v_head_dim)
+            and key_cache.stride(-1) == value_cache.stride(-1) == 1
+            and q.device == key_cache.device == value_cache.device == plan.device
+            and q.device == metadata.page_table.device == metadata.cache_seqlens_int32.device
+            and q.device == metadata.cu_seqlens_q.device
+            and not any(name in kwargs for name in ("sinks", "score_mod", "mask_mod", "rel_bias"))
+        ):
+            return None
+        # Native forward resets its mutable semaphore after consuming the plan.
+        # Sequential global layers reuse it; no additional reset launch is needed.
+        return plan
 
     def _compute_scheduler_metadata(
         self, batch_size, max_seq_len_k, cache_seqlens, cu_seqlens_q
@@ -476,6 +635,9 @@ class FlashAttentionBackend(AttentionBackend):
         )
 
     def init_forward_metadata_in_graph(self, forward_batch: ForwardBatch) -> None:
+        # Recorded on every warmup/capture forward, then executed on each replay.
+        self._check_bounded_read_phase(forward_batch.forward_mode, forward_batch.spec_info)
+        self._prepare_verify_scheduler(forward_batch, self.forward_metadata)
         if self._capture_unified_verify_metadata(forward_batch):
             metadata = self.target_verify_metadata[forward_batch.batch_size]
             translator = self.kv_index_translator
@@ -566,6 +728,7 @@ class FlashAttentionBackend(AttentionBackend):
         in_capture: bool = False,
     ):
         """Dispatch full-CG metadata: plain EXTEND (prefill) vs decode modes."""
+        self._check_bounded_read_phase(forward_batch.forward_mode, forward_batch.spec_info)
         forward_mode = forward_batch.forward_mode
         if forward_mode.is_extend() and not (
             forward_mode.is_target_verify()
@@ -889,6 +1052,7 @@ class FlashAttentionBackend(AttentionBackend):
 
     def init_forward_metadata(self, forward_batch: ForwardBatch):
         """Initialize forward metadata hence all layers in the forward pass can reuse it."""
+        self._check_bounded_read_phase(forward_batch.forward_mode, forward_batch.spec_info)
         metadata = FlashAttentionMetadata()
         seqlens_in_batch = forward_batch.seq_lens
         batch_size = forward_batch.batch_size
@@ -902,8 +1066,11 @@ class FlashAttentionBackend(AttentionBackend):
         eager_max_k = (
             seq_lens_cpu.max().item()
             if seq_lens_cpu is not None and seq_lens_cpu.numel() > 0
-            else self.max_context_len
+            else (self.max_context_len if self.draft_read_prefix_capacity is None
+                  else self.draft_read_prefix_capacity)
         )
+        if self.draft_read_prefix_capacity is not None and eager_max_k > self.draft_read_prefix_capacity:
+            raise RuntimeError("bounded DFlash prefix planning length exceeds its capacity")
 
         if forward_batch.forward_mode.is_decode_or_idle():
             # Draft Decode
@@ -1368,6 +1535,7 @@ class FlashAttentionBackend(AttentionBackend):
                 )
                 self.forward_metadata_spec_decode_expand.page_table = expand_page_table
 
+        self._prepare_verify_scheduler(forward_batch, metadata)
         self.forward_metadata = metadata
 
     def get_paged_mha_kv_cache(
@@ -1801,6 +1969,12 @@ class FlashAttentionBackend(AttentionBackend):
                     softcap=layer.logit_cap,
                     return_softmax_lse=use_cascade_attn or return_lse,
                     num_splits=self.num_splits,
+                    scheduler_metadata=(
+                        self._verify_scheduler_for_layer(
+                            metadata, layer, q, key_cache, value_cache,
+                            causal, window_size, kwargs,
+                        ) if not use_local_attn and not use_cascade_attn else None
+                    ),
                     out=_fa_out,
                     ver=self.fa_impl_ver,
                     **kwargs,
@@ -2429,7 +2603,7 @@ class FlashAttentionBackend(AttentionBackend):
         This creates fixed-size tensors that will be reused during CUDA graph replay
         to avoid memory allocations.
         """
-        max_num_pages = (self.max_context_len + self.page_size - 1) // self.page_size
+        max_num_pages = self.max_num_pages
 
         # This is being used by normal decode and draft decode when topk == 1
         self.decode_cuda_graph_metadata = {
@@ -2447,7 +2621,7 @@ class FlashAttentionBackend(AttentionBackend):
                 device=self.device,
             ),
             "strided_indices": torch.arange(
-                0, self.max_context_len, self.page_size, device=self.device
+                0, self.max_read_context_len, self.page_size, device=self.device
             ),
         }
         # Pre-allocate scheduler_metadata buffer for CUDA graph
@@ -2567,7 +2741,7 @@ class FlashAttentionBackend(AttentionBackend):
                     device=self.device,
                 ),
                 "strided_indices": torch.arange(
-                    0, self.max_context_len, self.page_size, device=self.device
+                    0, self.max_read_context_len, self.page_size, device=self.device
                 ),
             }
 
@@ -2601,7 +2775,7 @@ class FlashAttentionBackend(AttentionBackend):
                     device=self.device,
                 ),
                 "strided_indices": torch.arange(
-                    0, self.max_context_len, self.page_size, device=self.device
+                    0, self.max_read_context_len, self.page_size, device=self.device
                 ),
             }
 
@@ -2730,6 +2904,7 @@ class FlashAttentionBackend(AttentionBackend):
         Stores the new metadata object(s) in the appropriate lookup dicts.
         Returns (metadata, metadata_expand).
         """
+        self._check_bounded_read_phase(forward_mode, spec_info)
         metadata = FlashAttentionMetadata()
         metadata_expand = FlashAttentionMetadata()
 
@@ -3013,6 +3188,7 @@ class FlashAttentionBackend(AttentionBackend):
         the capture path used to wrap it. Both legacy method overrides
         are gone.
         """
+        self._check_bounded_read_phase(forward_mode, spec_info)
         seq_lens = seq_lens[:bs]
         # The sync-free path passes seq_lens_cpu=None; branches that still need a
         # host max fall back to the static max_context_len, so no D2H is forced here.

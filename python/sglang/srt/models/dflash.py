@@ -12,11 +12,18 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from sglang.kernels.ops.communication.muse_spark_all_gather import (
+    all_gather,
+    gemm_ag_supported,
+)
 from sglang.kernels.ops.speculative.dflash import selector_walk_triton
 from sglang.kernels.ops.speculative.lilicorr import lilicorr_topk_lse
 from sglang.srt.configs.draft_parallel import DraftParallelSpec, DraftTPExecution
 from sglang.srt.configs.laguna import normalize_gating
+from sglang.srt.environ import envs
 from sglang.srt.distributed.communication_op import tensor_model_parallel_all_gather
+from sglang.srt.distributed.parallel_state import GroupCoordinator
+from sglang.srt.distributed.device_communicators.pynccl import PyNcclCommunicator
 from sglang.srt.layers.activation import SiluAndMul
 from sglang.srt.layers.layernorm import GemmaRMSNorm, RMSNorm
 from sglang.srt.layers.linear import (
@@ -39,7 +46,13 @@ from sglang.srt.model_loader.weight_utils import (
     sharded_weight_loader,
 )
 from sglang.srt.models.utils import apply_qk_norm
-from sglang.srt.runtime_context import get_parallel, get_spec
+from sglang.srt.runtime_context import (
+    get_disagg,
+    get_context,
+    get_parallel,
+    get_spec,
+    process_model_config,
+)
 from sglang.srt.speculative.dflash_utils import (
     can_dflash_slice_qkv_weight,
     get_dflash_attention_sliding_window_size,
@@ -668,6 +681,108 @@ class DFlashDecoderLayer(nn.Module):
         return hidden_states, residual
 
 
+def _token_sliced_context_projection(target_hidden, weight, group):
+    """Project disjoint token rows, then gather full columns in TP rank order."""
+    tokens = target_hidden.shape[0]
+    share = (tokens + group.world_size - 1) // group.world_size
+    lo = min(group.rank_in_group * share, tokens)
+    hi = min(lo + share, tokens)
+    if hi - lo == share:
+        local = F.linear(target_hidden[lo:hi], weight)
+    else:
+        local = target_hidden.new_zeros((share, weight.shape[0]))
+        if hi > lo:
+            local[: hi - lo] = F.linear(target_hidden[lo:hi], weight)
+    gathered = target_hidden.new_empty((share * group.world_size, weight.shape[0]))
+    with group.pynccl_comm.change_state(enable=True):
+        group.all_gather_into_tensor(gathered, local.contiguous())
+    return gathered[:tokens]
+
+
+def _context_projection_comm(model, target_hidden, *, token_sliced=False):
+    """Admit only replicated Muse DFlash2 rows on the existing TP8 push plane."""
+    max_tokens = 256
+    if (
+        not (
+            envs.SGLANG_DFLASH_CONTEXT_PROJECTION_TOKEN_SLICED.get()
+            if token_sliced else envs.SGLANG_DFLASH_CONTEXT_PROJECTION_AG.get()
+        )
+        or type(model) is not DFlash2DraftModel
+        or model.quantizable
+        or model.num_context_features != 5
+        or model.block_size != 8
+        or tuple(model.draft_config.target_layer_ids or ()) != (1, 16, 30, 44, 59)
+        or type(model.fc) is not nn.Linear
+        or model.fc.bias is not None
+        or (model.fc.out_features, model.fc.in_features) != (8192, 40960)
+        or tuple(model.fc.weight.shape) != (8192, 40960)
+        or not target_hidden.is_cuda
+        or target_hidden.ndim != 2
+        or not (
+            target_hidden.shape[0] >= 4096
+            if token_sliced else 1 <= target_hidden.shape[0] <= max_tokens
+        )
+        or target_hidden.shape[1] != 40960
+        or not target_hidden.is_contiguous()
+        or target_hidden.device != model.fc.weight.device
+    ):
+        return None
+    # Draft execution can temporarily collapse target CP to an apparent CP1.
+    target_parallel = get_context().config_bag("parallel")
+    if target_parallel.attn_cp_size != 1 or target_parallel.enable_prefill_cp:
+        return None
+    parallel = get_parallel()
+    if (
+        get_spec().speculative_algorithm != "DFLASH"
+        or parallel.tp_size != 8
+        or parallel.attn_tp_size != 8
+        or parallel.dp_size != 1
+        or parallel.attn_dp_size != 1
+        or parallel.attn_dp_enabled
+        or parallel.attn_cp_size != 1
+        or parallel.dcp_size != 1
+        or parallel.pp_size != 1
+        or parallel.enable_prefill_cp
+        or parallel.enable_layernorm_sp
+        or get_disagg().enable_pdmux
+        or process_model_config().hf_config.architectures
+        != ["MuseSparkForConditionalGeneration"]
+    ):
+        return None
+    if token_sliced:
+        group = parallel.tp_group
+        if type(group) is not GroupCoordinator:
+            return None
+        comm = group.pynccl_comm
+        if (
+            type(comm) is not PyNcclCommunicator
+            or not comm.available
+            or group.world_size != 8
+            or group.rank_in_group != parallel.tp_rank
+            or comm.world_size != group.world_size
+            or comm.rank != group.rank_in_group
+            or comm.device != target_hidden.device
+            or group.pymscclpp_comm is not None
+            or target_hidden.dtype != torch.bfloat16
+            or model.fc.weight.dtype != torch.bfloat16
+            or not model.fc.weight.is_contiguous()
+            or torch.cuda.get_device_capability(target_hidden.device) != (9, 0)
+            or torch.cuda.is_current_stream_capturing()
+        ):
+            return None
+        return group
+    comm = parallel.tp_group.ca_comm
+    if not gemm_ag_supported(
+        comm, target_hidden, model.fc.weight, hopper_max_tokens=max_tokens
+    ):
+        return None
+    if comm.world_size != 8 or comm.rank != parallel.tp_rank:
+        return None
+    if torch.cuda.get_device_capability(target_hidden.device) != (9, 0):
+        return None
+    return comm
+
+
 class DFlashDraftModel(nn.Module):
     """SGLang DFlash draft model with an optional Nemotron embedding.
 
@@ -839,9 +954,24 @@ class DFlashDraftModel(nn.Module):
                 "This usually means the target model is capturing a different number of layer features than "
                 "the draft checkpoint/config expects."
             )
-        projected = self.fc(target_hidden)
-        if self.quantizable:
-            projected = projected[0]
+        if target_hidden.shape[0] >= 4096:
+            group = _context_projection_comm(self, target_hidden, token_sliced=True)
+            if group is not None:
+                projected = _token_sliced_context_projection(target_hidden, self.fc.weight, group)
+                return self.hidden_norm(projected)
+        comm = _context_projection_comm(self, target_hidden)
+        if comm is None:
+            projected = self.fc(target_hidden)
+            if self.quantizable:
+                projected = projected[0]
+        else:
+            n_local = self.fc.out_features // comm.world_size
+            weight = self.fc.weight.narrow(0, comm.rank * n_local, n_local)
+            local = F.linear(target_hidden, weight)
+            projected = target_hidden.new_empty(
+                (target_hidden.shape[0], self.fc.out_features)
+            )
+            all_gather(comm, local, projected)
         return self.hidden_norm(projected)
 
     @torch.no_grad()

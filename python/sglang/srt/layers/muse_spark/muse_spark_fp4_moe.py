@@ -26,6 +26,7 @@ from sglang.kernels.ops.layernorm.muse_spark_rmsnorm_nvfp4_quant import (
     fused_norm_fp4_quant,
     fused_norm_fp4_quant_static,
 )
+from sglang.kernels.ops.moe import muse_spark_expert_wgmma as expert_wgmma
 from sglang.kernels.ops.moe.muse_spark_post_expert_finalize_triton import (
     fused_post_expert_norm_weighted_sum,
 )
@@ -176,6 +177,9 @@ class MuseSpark1xFp4Experts(nn.Module):
             )
         self.register_buffer("_expert_map", expert_map, persistent=False)
 
+        # The packed bank of the wgmma kernel, set by the quant method when it replaces
+        # the Marlin repack for this layer.
+        self.expert_bank: Optional[expert_wgmma.ExpertBank] = None
         self.quant_method = MuseSparkNvFp4FusedMoEMethod(quant_config)
         if not self.use_marlin and not self.quant_method.enable_flashinfer_trtllm_moe:
             raise ValueError(
@@ -377,6 +381,19 @@ class MuseSpark1xFp4Experts(nn.Module):
         )
         return output.to(out_dtype)
 
+    def _local_expert_ids(self, topk_ids: torch.Tensor) -> torch.Tensor:
+        """The routes' ids among this rank's experts (-1 for other ranks), as int32."""
+        from sglang.srt.layers.moe.token_dispatcher.standard import (
+            _map_topk_ids_to_local_experts,
+        )
+
+        local_topk_ids = topk_ids.to(torch.int32)
+        if self._expert_map is not None:
+            local_topk_ids = _map_topk_ids_to_local_experts(
+                local_topk_ids, self._expert_map
+            )
+        return local_topk_ids.contiguous()
+
     def _marlin_expert_outputs(
         self,
         hidden_states: torch.Tensor,
@@ -389,9 +406,6 @@ class MuseSpark1xFp4Experts(nn.Module):
         from sglang.kernels.ops.activation.activation import silu_and_mul
         from sglang.kernels.ops.moe.moe_wna16_marlin import moe_wna16_marlin_gemm
         from sglang.srt.layers.moe.fused_moe_triton import moe_align_block_size
-        from sglang.srt.layers.moe.token_dispatcher.standard import (
-            _map_topk_ids_to_local_experts,
-        )
         from sglang.srt.layers.quantization.marlin_utils import marlin_make_workspace
 
         hidden_states = hidden_states.contiguous()
@@ -401,10 +415,7 @@ class MuseSpark1xFp4Experts(nn.Module):
         gemm1_n = 2 * size_n
         expert_map = self._expert_map
 
-        local_topk_ids = topk_ids.to(torch.int32)
-        if expert_map is not None:
-            local_topk_ids = _map_topk_ids_to_local_experts(local_topk_ids, expert_map)
-        local_topk_ids = local_topk_ids.contiguous()
+        local_topk_ids = self._local_expert_ids(topk_ids)
         topk_weights = topk_scores.to(torch.float32).contiguous()
 
         for block_size_m in _MARLIN_BLOCK_SIZE_M_CANDIDATES:
@@ -517,6 +528,20 @@ class MuseSpark1xFp4Experts(nn.Module):
             has_inactive_prefix_count=expert_map is None,
         ).view(num_tokens, topk, size_k), local_topk_ids
 
+    def _bank_expert_outputs(
+        self, hidden_states: torch.Tensor, topk_ids: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """``_marlin_expert_outputs`` through the wgmma kernel.
+
+        Same contract: the expert outputs [T, top_k, K] and the local ids, which are -1
+        for routes to other ranks. The kernel routes by itself, so no alignment runs.
+        """
+        local_topk_ids = self._local_expert_ids(topk_ids)
+        expert_outputs = expert_wgmma.forward(
+            self.expert_bank, hidden_states.contiguous(), local_topk_ids
+        )
+        return expert_outputs, local_topk_ids
+
     def _forward_marlin(
         self,
         hidden_states: torch.Tensor,
@@ -538,9 +563,14 @@ class MuseSpark1xFp4Experts(nn.Module):
             )
         if pre_expert_norm is not None:
             hidden_states = pre_expert_norm(hidden_states)
-        expert_outputs, local_topk_ids = self._marlin_expert_outputs(
-            hidden_states, topk_scores, topk_ids
-        )
+        if self.expert_bank is not None:
+            expert_outputs, local_topk_ids = self._bank_expert_outputs(
+                hidden_states, topk_ids
+            )
+        else:
+            expert_outputs, local_topk_ids = self._marlin_expert_outputs(
+                hidden_states, topk_scores, topk_ids
+            )
         if self._post_expert_norm is not post_expert_norm:
             self.set_post_expert_norm(post_expert_norm)
         if self._post_expert_norm_weight is not None:

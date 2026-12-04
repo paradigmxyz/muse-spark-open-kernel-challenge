@@ -22,6 +22,7 @@ from sglang.kernels.jit.utils import (
     load_jit,
     make_cpp_args,
 )
+from sglang.srt.environ import envs
 
 if TYPE_CHECKING:
     from tvm_ffi.module import Module
@@ -47,8 +48,36 @@ def _jit_module(n: int, world_size: int) -> Module:
     )
 
 
+def large_projection_arch(device=None) -> bool:
+    """Architectures admitted by the model's pooler and construction gates."""
+    capability = torch.cuda.get_device_capability(device)
+    return capability == (10, 3) or (
+        capability == (9, 0)
+        and envs.SGLANG_MUSE_SPARK_HOPPER_PROJECTION_AG.get()
+    )
+
+
+def projection_max_tokens(
+    world_size: int, n: int, device=None, *, hopper_max_tokens: Optional[int] = None
+) -> int:
+    """Keep stock small-row support; bound the opt-in Hopper widths separately."""
+    if world_size not in (4, 8) or n not in (4096, 8192):
+        return SMALL_PROJECTION_MAX_TOKENS
+    capability = torch.cuda.get_device_capability(device)
+    if capability == (10, 3):
+        return MAX_TOKENS
+    if capability == (9, 0) and envs.SGLANG_MUSE_SPARK_HOPPER_PROJECTION_AG.get():
+        if hopper_max_tokens is not None:
+            if not 1 <= hopper_max_tokens <= MAX_TOKENS:
+                raise ValueError("hopper_max_tokens must be in 1..MAX_TOKENS")
+            return hopper_max_tokens
+        return MAX_TOKENS if n == 4096 else 64
+    return SMALL_PROJECTION_MAX_TOKENS
+
+
 def gemm_ag_supported(
-    comm: Optional[CustomAllReduceV2], x: torch.Tensor, weight: torch.Tensor
+    comm: Optional[CustomAllReduceV2], x: torch.Tensor, weight: torch.Tensor,
+    *, hopper_max_tokens: Optional[int] = None
 ) -> bool:
     from sglang.srt.distributed.device_communicators.custom_all_reduce_v2 import (
         CustomAllReduceV2,
@@ -69,10 +98,8 @@ def gemm_ag_supported(
         1 <= m <= MAX_TOKENS
         and (
             m <= SMALL_PROJECTION_MAX_TOKENS
-            or (
-                comm.world_size in (4, 8)
-                and n in (4096, 8192)
-                and torch.cuda.get_device_capability(x.device) == (10, 3)
+            or m <= projection_max_tokens(
+                comm.world_size, n, x.device, hopper_max_tokens=hopper_max_tokens
             )
         )
         and weight.shape[1] == k

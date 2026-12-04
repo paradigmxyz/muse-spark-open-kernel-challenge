@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
-from typing import cast
+from typing import Optional, cast
 
 import torch
 
+from sglang.kernels.ops.moe import muse_spark_expert_wgmma as expert_wgmma
+from sglang.srt.environ import envs
 from sglang.srt.layers.quantization.modelopt_quant import (
     ModelOptNvFp4FusedMoEMethod,
     _compute_gemm1_alphas,
@@ -124,7 +126,50 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
         ("w2_weight_scale_2", "down_proj_weight_scale_2"),
     )
 
+    @staticmethod
+    def _build_expert_bank(layer) -> Optional[expert_wgmma.ExpertBank]:
+        """Pack the layer's native tensors for the wgmma kernel, if it serves them.
+
+        Returns None to leave the layer to Marlin: the kernel is switched off, does
+        not serve this device or geometry, or failed its checks (``build_bank`` logs
+        why). The kernel takes Marlin's view of the weights, so the FP32 global scale
+        of the fused gate/up projection is the gate column, as in stock Marlin.
+        """
+        if not envs.SGLANG_ENABLE_MUSE_SPARK_WGMMA_EXPERTS.get():
+            return None
+        if not expert_wgmma.supports(
+            layer.gate_up_proj.device,
+            layer.num_local_experts,
+            layer.hidden_size,
+            layer.intermediate_size_per_partition,
+            layer.top_k,
+            layer.quant_config.group_size,
+            layer.params_dtype,
+        ):
+            return None
+        gate_up_scale = layer.gate_up_proj_weight_scale_2
+        if gate_up_scale.dim() == 2:
+            gate_up_scale = gate_up_scale[:, 0]
+        return expert_wgmma.build_bank(
+            (
+                layer.gate_up_proj,
+                layer.gate_up_proj_weight_scale,
+                gate_up_scale.contiguous(),
+                layer.down_proj,
+                layer.down_proj_weight_scale,
+                layer.down_proj_weight_scale_2.contiguous(),
+            )
+        )
+
     def _process_weights_for_marlin(self, layer):
+        bank = self._build_expert_bank(layer)
+        if bank is not None:
+            # The bank replaces the Marlin repack (the same bytes): free the native
+            # tensors here.
+            layer.expert_bank = bank
+            for _, native in self._MARLIN_PARAM_ALIASES:
+                del layer._parameters[native]
+            return None
         for alias, native in self._MARLIN_PARAM_ALIASES:
             setattr(layer, alias, getattr(layer, native))
         result = super().process_weights_after_loading(layer)
