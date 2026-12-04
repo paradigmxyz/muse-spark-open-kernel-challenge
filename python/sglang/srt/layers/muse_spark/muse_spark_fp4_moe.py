@@ -26,6 +26,7 @@ from sglang.kernels.ops.layernorm.muse_spark_rmsnorm_nvfp4_quant import (
     fused_norm_fp4_quant,
     fused_norm_fp4_quant_static,
 )
+from sglang.kernels.ops.moe import muse_spark_w4a16_stream
 from sglang.kernels.ops.moe.muse_spark_post_expert_finalize_triton import (
     fused_post_expert_norm_weighted_sum,
 )
@@ -35,6 +36,9 @@ from sglang.srt.layers.muse_spark.muse_spark_nvfp4_moe import (
     MuseSparkNvFp4FusedMoEMethod,
 )
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
+from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.breakable_cuda_graph import (
+    eager_on_graph,
+)
 from sglang.srt.utils.common import get_device_capability, is_cuda
 
 if TYPE_CHECKING:
@@ -60,6 +64,26 @@ def _resolve_moe_runner_backend():
     if is_cuda() and (8, 0) <= get_device_capability() < (10, 0):
         return MoeRunnerBackend.MARLIN
     return MoeRunnerBackend.FLASHINFER_TRTLLM
+
+
+# Prefill chunks read the routing on the host, so breakable prefill CUDA graphs run this between captured
+# segments; the output is allocated in the captured segment (graph pool) and filled in place, as attention does.
+def _skip_at_capture(*args, **kwargs) -> None:
+    return None
+
+
+@eager_on_graph(capture_stub=_skip_at_capture)
+def _stream_moe_dense(out, hidden_states, topk_weights, topk_ids, *, experts, norm_weight, local_expert_offset):
+    out.copy_(
+        muse_spark_w4a16_stream.muse_spark_w4a16_stream_dense(
+            hidden_states,
+            topk_weights,
+            topk_ids,
+            experts=experts,
+            norm_weight=norm_weight,
+            local_expert_offset=local_expert_offset,
+        )
+    )
 
 
 class _DirectDispatcher:
@@ -128,6 +152,8 @@ class MuseSpark1xFp4Experts(nn.Module):
             inplace=False,
         )
         self.dispatcher = _DirectDispatcher()
+        # Set at weight processing when the SM90 streaming kernel serves this layer in place of Marlin.
+        self.stream_experts: Optional[muse_spark_w4a16_stream.StreamExperts] = None
 
         capability = get_device_capability() if is_cuda() else None
         self.use_marlin = self.moe_runner_backend.is_marlin()
@@ -166,6 +192,8 @@ class MuseSpark1xFp4Experts(nn.Module):
             )
         )
         self.register_buffer("_post_expert_norm_weight", None, persistent=False)
+        # FP32 copy of the BF16 effective weight above, for the streaming kernel.
+        self._stream_norm_weight: Optional[torch.Tensor] = None
 
         expert_map = None
         if num_local_experts != num_experts:
@@ -218,6 +246,7 @@ class MuseSpark1xFp4Experts(nn.Module):
             # not treated as submodules.
             object.__setattr__(self, "_post_expert_norm", None)
             self._post_expert_norm_weight = None
+            self._stream_norm_weight = None
             return
         # Lazy import to avoid circular import at module load.
         from sglang.srt.layers.muse_spark.muse_spark_layers import (
@@ -233,6 +262,7 @@ class MuseSpark1xFp4Experts(nn.Module):
             )
         object.__setattr__(self, "_post_expert_norm", post_expert_norm)
         self._post_expert_norm_weight = weight.detach().to(torch.bfloat16)
+        self._stream_norm_weight = self._post_expert_norm_weight.float().contiguous()
         eps = float(getattr(post_expert_norm, "eps", 1e-8))
         weight_first = isinstance(post_expert_norm, MuseSpark1xRMSNormWithInputScale)
         self._post_expert_norm_eps = eps
@@ -538,11 +568,43 @@ class MuseSpark1xFp4Experts(nn.Module):
             )
         if pre_expert_norm is not None:
             hidden_states = pre_expert_norm(hidden_states)
+        if self._post_expert_norm is not post_expert_norm:
+            self.set_post_expert_norm(post_expert_norm)
+        if self.stream_experts is not None:
+            # The kernel implements the weight-first post-expert norm with eps 1e-8, the released checkpoint's form.
+            if not (
+                hidden_states.dtype == torch.bfloat16
+                and self._post_expert_norm_weight_first
+                and self._post_expert_norm_eps == 1e-8
+            ):
+                raise ValueError(
+                    "The SM90 streaming MoE kernel needs BF16 activations and the weight-first post-expert "
+                    f"RMSNorm with eps 1e-8; got {hidden_states.dtype}, weight_first="
+                    f"{self._post_expert_norm_weight_first}, eps={self._post_expert_norm_eps}."
+                )
+            if hidden_states.shape[0] < muse_spark_w4a16_stream.DENSE_TOKENS:
+                return muse_spark_w4a16_stream.muse_spark_w4a16_stream(
+                    hidden_states,
+                    topk_scores,
+                    topk_ids,
+                    experts=self.stream_experts,
+                    norm_weight=self._stream_norm_weight,
+                    local_expert_offset=self.local_expert_offset,
+                )
+            out = torch.empty_like(hidden_states)
+            _stream_moe_dense(
+                out,
+                hidden_states,
+                topk_scores,
+                topk_ids,
+                experts=self.stream_experts,
+                norm_weight=self._stream_norm_weight,
+                local_expert_offset=self.local_expert_offset,
+            )
+            return out
         expert_outputs, local_topk_ids = self._marlin_expert_outputs(
             hidden_states, topk_scores, topk_ids
         )
-        if self._post_expert_norm is not post_expert_norm:
-            self.set_post_expert_norm(post_expert_norm)
         if self._post_expert_norm_weight is not None:
             return fused_post_expert_norm_weighted_sum(
                 expert_outputs,
