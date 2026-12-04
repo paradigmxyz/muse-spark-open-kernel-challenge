@@ -318,6 +318,27 @@ def _muse_spark_overrides(server_args: Any, hf_config: Any) -> dict:
     if cfg.kv_cache_dtype == "auto":
         logger.info("Use fp8_e4m3 KV cache by default for Muse Spark")
         overrides["kv_cache_dtype"] = "fp8_e4m3"
+    if cfg.swa_full_tokens_ratio is None:
+        # Muse Spark is hybrid: 46 sliding-window layers (2,048-token
+        # window) share the KV pool with 16 full-attention layers.
+        # Left unset, the pool configurator falls back to 0.8, sizing
+        # the SWA pool at 80% of the full pool per layer even though
+        # SWA layers never hold more than one window of KV. Setting
+        # 0.4 (the ratio used by the public Muse Spark serving
+        # recipes) frees pool capacity for the full layers, which are
+        # the ones that bound long-context prefix reuse.
+        overrides["swa_full_tokens_ratio"] = 0.4
+        logger.info("Set swa_full_tokens_ratio to 0.4 for Muse Spark")
+    if cfg.page_size is None:
+        # One token per page (the stock default here) makes the radix
+        # cache and the paged KV allocator manage ~131k single-token
+        # pages per sequence. 128-token pages cut that bookkeeping by
+        # two orders of magnitude and match the page size other
+        # large hybrid models in this tree select for themselves,
+        # while staying far below the 2,048-token sliding window and
+        # dividing the 16,384-token chunked-prefill size exactly.
+        overrides["page_size"] = 128
+        logger.info("Set page_size to 128 for Muse Spark")
     if cfg.mm_enable_dp_encoder is None and cfg.attn_dp_size > 1:
         # NaViT shards over the full TP group only, so attention TP narrower
         # than TP needs the replicated (data-parallel) encoder.
