@@ -350,3 +350,14 @@ register_kernel(
         capabilities=CUDA_ONLY,
     )
 )
+# Muse Spark NVFP4 experts on Hopper, built per layer from the permuted weights.
+register_kernel(
+    KernelSpec(
+        op="moe.muse_spark_nvfp4_moe_sm90",
+        backend=KernelBackend.JIT,
+        target="sglang.kernels.ops.moe.muse_spark_nvfp4_moe_sm90:MoeRunner.forward",
+        capabilities=frozenset(
+            {CapabilityRequirement.cuda(min_sm=(9, 0), max_sm=(9, 9))}
+        ),
+    )
+)
