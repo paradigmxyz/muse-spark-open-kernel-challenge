@@ -407,8 +407,10 @@ class MuseSpark1xFp4Experts(nn.Module):
         local_topk_ids = local_topk_ids.contiguous()
         topk_weights = topk_scores.to(torch.float32).contiguous()
 
+        # Routes per local expert: under expert parallelism the routes spread over all experts, and this rank
+        # computes only its own.
         for block_size_m in _MARLIN_BLOCK_SIZE_M_CANDIDATES:
-            if num_tokens * topk / self.num_local_experts / block_size_m < 0.9:
+            if num_tokens * topk / self.global_num_experts / block_size_m < 0.9:
                 break
 
         if num_tokens == 1 and topk <= 32 and expert_map is None:
@@ -517,6 +519,118 @@ class MuseSpark1xFp4Experts(nn.Module):
             has_inactive_prefix_count=expert_map is None,
         ).view(num_tokens, topk, size_k), local_topk_ids
 
+    def _wgs_supported(self) -> bool:
+        """Whether this layer's Marlin-prepared experts fit the fused Hopper kernel (checked once)."""
+        ok = getattr(self, "_wgs_ok", None)
+        if ok is None:
+            from sglang.kernels.ops.moe import muse_spark_wgs_moe as wgs
+
+            def shaped(t, shape, dtype):
+                return (
+                    t is not None
+                    and tuple(t.shape) == shape
+                    and t.dtype == dtype
+                    and t.is_contiguous()
+                )
+
+            e, h, i = (
+                self.num_local_experts,
+                self.hidden_size,
+                self.intermediate_size_per_partition,
+            )
+            static_ok = (
+                is_cuda()
+                and get_device_capability() == (9, 0)
+                and not getattr(self, "expert_tp", False)
+                and self.top_k == wgs.TOP_K
+                and h == wgs.HIDDEN
+                and i == wgs.INTERMEDIATE
+                and 0 < e <= wgs.MAX_LOCAL_EXPERTS
+                and self._post_expert_norm_weight_first
+                and shaped(self.w13_weight, (e, h // 16, 4 * i), torch.int32)
+                and shaped(
+                    self.w13_weight_scale, (e, h // 16, 2 * i), torch.float8_e4m3fn
+                )
+                and shaped(self.w13_weight_scale_2, (e,), torch.bfloat16)
+                and shaped(self.w2_weight, (e, i // 16, 2 * h), torch.int32)
+                and shaped(self.w2_weight_scale, (e, i // 16, h), torch.float8_e4m3fn)
+                and shaped(self.w2_weight_scale_2, (e,), torch.bfloat16)
+                and shaped(self._post_expert_norm_weight, (h,), torch.bfloat16)
+            )
+            if static_ok and torch.cuda.is_current_stream_capturing():
+                return False  # compile and allocate at the next eager call, not inside a graph capture
+            ok = static_ok and wgs.prepare(self.w13_weight.device)
+            self._wgs_ok = ok
+        return ok
+
+    def _use_wgs_kernel(
+        self,
+        hidden_states: torch.Tensor,
+        topk_scores: torch.Tensor,
+        topk_ids: torch.Tensor,
+    ) -> bool:
+        """Decode and target-verify batches in the kernel's token range (17-384 unless the startup timing moved
+        it) run the fused decode kernel. Prefill and extend batches keep Marlin."""
+        from sglang.kernels.ops.moe import muse_spark_wgs_moe as wgs
+
+        num_tokens = hidden_states.shape[0]
+        lowest, highest = wgs.token_range(hidden_states.device)
+        return (
+            lowest <= num_tokens <= highest
+            and hidden_states.dtype == torch.bfloat16
+            and hidden_states.dim() == 2
+            and hidden_states.is_contiguous()
+            and tuple(topk_ids.shape) == (num_tokens, wgs.TOP_K)
+            and tuple(topk_scores.shape) == (num_tokens, wgs.TOP_K)
+            and self._post_expert_norm_weight is not None
+            and self._wgs_supported()
+        )
+
+    def _wgs_fused(
+        self,
+        hidden_states: torch.Tensor,
+        topk_ids: torch.Tensor,
+        topk_scores: torch.Tensor,
+    ) -> torch.Tensor:
+        from sglang.kernels.ops.moe import muse_spark_wgs_moe as wgs
+
+        return wgs.muse_spark_wgs_moe(
+            hidden_states,
+            topk_ids,
+            topk_scores,
+            self.w13_weight,
+            self.w13_weight_scale,
+            self.w13_weight_scale_2,
+            self.w2_weight,
+            self.w2_weight_scale,
+            self.w2_weight_scale_2,
+            self._post_expert_norm_weight,
+            self._post_expert_norm_eps,
+            self.local_expert_offset,
+        )
+
+    def _run_wgs_self_check(
+        self,
+        hidden_states: torch.Tensor,
+        topk_ids: torch.Tensor,
+        topk_scores: torch.Tensor,
+        post_expert_norm: nn.Module,
+        tune: bool = False,
+    ) -> bool:
+        from sglang.kernels.ops.moe import muse_spark_wgs_moe as wgs
+
+        return wgs.self_check(
+            lambda x, ids, scores: self._wgs_fused(x, ids, scores),
+            lambda x, ids, scores: self._marlin_norm_sum(
+                x, scores, ids, post_expert_norm
+            ),
+            hidden_states,
+            topk_ids,
+            topk_scores,
+            wgs.MIN_TOKENS,
+            tune=tune,
+        )
+
     def _forward_marlin(
         self,
         hidden_states: torch.Tensor,
@@ -524,6 +638,7 @@ class MuseSpark1xFp4Experts(nn.Module):
         topk_ids: torch.Tensor,
         post_expert_norm: Optional[nn.Module],
         pre_expert_norm: Optional[nn.Module] = None,
+        decode_or_verify: bool = False,
     ) -> torch.Tensor:
         if post_expert_norm is None:
             raise ValueError(
@@ -538,11 +653,40 @@ class MuseSpark1xFp4Experts(nn.Module):
             )
         if pre_expert_norm is not None:
             hidden_states = pre_expert_norm(hidden_states)
+        if self._post_expert_norm is not post_expert_norm:
+            self.set_post_expert_norm(post_expert_norm)
+        if decode_or_verify and self._use_wgs_kernel(
+            hidden_states, topk_scores, topk_ids
+        ):
+            from sglang.kernels.ops.moe import muse_spark_wgs_moe as wgs
+
+            device = hidden_states.device
+            if (
+                wgs.verified(device) is None
+                and not torch.cuda.is_current_stream_capturing()
+            ):
+                wgs.set_verified(
+                    device,
+                    self._run_wgs_self_check(
+                        hidden_states, topk_ids, topk_scores, post_expert_norm
+                    ),
+                )
+            if wgs.verified(device):
+                return self._wgs_fused(hidden_states, topk_ids, topk_scores)
+        return self._marlin_norm_sum(
+            hidden_states, topk_scores, topk_ids, post_expert_norm
+        )
+
+    def _marlin_norm_sum(
+        self,
+        hidden_states: torch.Tensor,
+        topk_scores: torch.Tensor,
+        topk_ids: torch.Tensor,
+        post_expert_norm: nn.Module,
+    ) -> torch.Tensor:
         expert_outputs, local_topk_ids = self._marlin_expert_outputs(
             hidden_states, topk_scores, topk_ids
         )
-        if self._post_expert_norm is not post_expert_norm:
-            self.set_post_expert_norm(post_expert_norm)
         if self._post_expert_norm_weight is not None:
             return fused_post_expert_norm_weighted_sum(
                 expert_outputs,
@@ -644,6 +788,7 @@ class MuseSpark1xFp4Experts(nn.Module):
         ] = None,
         *,
         ar_workspace: FinalizePushWorkspace | None = None,
+        decode_or_verify: bool = False,
     ) -> torch.Tensor:
         if self.use_marlin:
             return self._forward_marlin(
@@ -652,6 +797,7 @@ class MuseSpark1xFp4Experts(nn.Module):
                 topk_ids,
                 post_expert_norm,
                 pre_expert_norm=pre_expert_norm,
+                decode_or_verify=decode_or_verify,
             )
 
         from flashinfer.fused_moe import trtllm_fp4_block_scale_routed_moe

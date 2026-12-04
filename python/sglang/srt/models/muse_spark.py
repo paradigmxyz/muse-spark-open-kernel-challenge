@@ -709,6 +709,11 @@ class MuseSpark1xMoE(nn.Module):
             hidden_states,
             router_input,
             ar_workspace=ar_workspace,
+            decode_or_verify=forward_batch is not None
+            and (
+                forward_batch.forward_mode.is_decode()
+                or forward_batch.forward_mode.is_target_verify()
+            ),
         )
         return self._reduce_and_unpool(output, already_reduced=ar_workspace is not None)
 
@@ -774,6 +779,7 @@ class MuseSpark1xMoE(nn.Module):
         router_input: Optional[torch.Tensor] = None,
         *,
         ar_workspace=None,
+        decode_or_verify: bool = False,
     ) -> torch.Tensor:
         if hidden_states.shape[0] == 0:
             return hidden_states.new_zeros((0, self.expert_hidden_size))
@@ -871,6 +877,7 @@ class MuseSpark1xMoE(nn.Module):
                 prepared_input=prepared_input,
                 packed_topk_ids=packed_topk_ids,
                 ar_workspace=ar_workspace,
+                decode_or_verify=decode_or_verify,
             )
         else:
             if self.pre_expert_norm is not None:
@@ -1635,6 +1642,44 @@ class MuseSparkTextForCausalLM(nn.Module):
                 and not self.int4_checkpoint
             ):
                 module.experts.prepare_trtllm_weights(module.experts.post_expert_norm)
+
+    @torch.no_grad()
+    def prepare_before_cuda_graph_capture(self, model_runner) -> None:
+        from sglang.kernels.ops.moe import muse_spark_wgs_moe as wgs
+
+        for module in self.modules():
+            if not isinstance(module, MuseSpark1xFp4Experts) or not module.use_marlin:
+                continue
+            post_norm = getattr(module, "post_expert_norm", None)
+            if post_norm is not None and module._post_expert_norm is not post_norm:
+                module.set_post_expert_norm(post_norm)
+            if not module._wgs_supported():
+                continue
+            device = module.w13_weight.device
+            if wgs.verified(device) is not None or post_norm is None:
+                continue
+            # A synthetic batch routed as when serving: each token's experts are drawn over all experts, so this
+            # rank computes its share of the routes. Its own generator leaves the global RNG state alone.
+            gen = torch.Generator(device=device)
+            gen.manual_seed(0)
+            t = wgs.MAX_TOKENS
+            x = torch.randn((t, wgs.HIDDEN), generator=gen, device=device)
+            x = (x * 0.1).to(torch.bfloat16)
+            topk_ids = (
+                torch.rand((t, module.global_num_experts), generator=gen, device=device)
+                .topk(wgs.TOP_K, dim=1)
+                .indices.to(torch.int32)
+            )
+            topk_scores = torch.full(
+                (t, wgs.TOP_K), 1.0 / wgs.TOP_K, dtype=torch.float32, device=device
+            )
+            wgs.set_verified(
+                device,
+                module._run_wgs_self_check(
+                    x, topk_ids, topk_scores, post_norm, tune=True
+                ),
+            )
+            del x, topk_ids, topk_scores
 
 
 __all__ = [
