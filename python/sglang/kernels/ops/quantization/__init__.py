@@ -150,3 +150,11 @@ register_kernel(
         capabilities=CUDA_ONLY,
     )
 )
+register_kernel(
+    KernelSpec(
+        op="quantization.nvfp4_marlin_dequant",
+        backend=KernelBackend.JIT,
+        target="sglang.kernels.ops.quantization.nvfp4_marlin_dequant:nvfp4_marlin_dequant",
+        capabilities=CUDA_ONLY,
+    )
+)

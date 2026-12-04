@@ -89,10 +89,16 @@ from sglang.srt.layers.vocab_parallel_embedding import (
     VocabParallelEmbedding,
     get_embedding_tp_kwargs,
 )
-from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+from sglang.srt.model_executor.forward_batch_info import ForwardBatch, ForwardMode
 from sglang.srt.model_executor.forward_context import (
     get_attn_backend,
     get_token_to_kv_pool,
+)
+from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
+    is_in_breakable_cuda_graph,
+)
+from sglang.srt.model_executor.runner_utils.prefill_graph import (
+    is_in_prefill_graph_scope,
 )
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.runtime_context import get_forward, get_memory, get_parallel
@@ -191,6 +197,23 @@ def _use_split_bf16_router(num_tokens: int) -> bool:
     if num_tokens <= ROUTER_GEMM_MAX_TOKENS or not _split_bf16_router_supported():
         return False
     return True
+
+
+def _experts_may_read_routing_on_host(forward_batch: Optional[ForwardBatch]) -> bool:
+    """Whether this is a prefill that no graph records as a whole.
+
+    True in a breakable prefill graph, where the experts can become a break,
+    and in plain eager execution.
+    """
+    if forward_batch is None or torch.compiler.is_compiling():
+        return False
+    # Decode and verify (also an extend mode) are captured as one graph.
+    if forward_batch.forward_mode not in (ForwardMode.EXTEND, ForwardMode.MIXED):
+        return False
+    if is_in_breakable_cuda_graph():
+        return True
+    # Full and piecewise prefill graphs own their uncaptured warmup as well.
+    return not (is_in_prefill_graph_scope() or torch.cuda.is_current_stream_capturing())
 
 
 def _fused_norm_boundary(
@@ -709,6 +732,10 @@ class MuseSpark1xMoE(nn.Module):
             hidden_states,
             router_input,
             ar_workspace=ar_workspace,
+            allow_host_routing=(
+                self.nvfp4_checkpoint
+                and _experts_may_read_routing_on_host(forward_batch)
+            ),
         )
         return self._reduce_and_unpool(output, already_reduced=ar_workspace is not None)
 
@@ -774,6 +801,7 @@ class MuseSpark1xMoE(nn.Module):
         router_input: Optional[torch.Tensor] = None,
         *,
         ar_workspace=None,
+        allow_host_routing: bool = False,
     ) -> torch.Tensor:
         if hidden_states.shape[0] == 0:
             return hidden_states.new_zeros((0, self.expert_hidden_size))
@@ -823,6 +851,18 @@ class MuseSpark1xMoE(nn.Module):
             prepared_input = self.experts.prepare_input(
                 expert_input, self.pre_expert_norm
             )
+        # The Marlin experts want rank-local ids, which the router can emit itself;
+        # the capturer and the SP dispatcher read global ones.
+        local_expert_map = None
+        if (
+            self.nvfp4_checkpoint
+            and self.experts.use_marlin
+            and not sp_active
+            and get_global_experts_capturer() is None
+        ):
+            local_expert_map = self.experts.local_expert_map
+        routing_op = self._routing_op()
+        routing_op.set_local_expert_mapping(local_expert_map)
         with (
             torch.cuda.stream(side_stream)
             if use_side_stream
@@ -833,7 +873,7 @@ class MuseSpark1xMoE(nn.Module):
                 if use_split2
                 else self.gate(router_input)
             )
-            topk_scores, topk_ids, packed_topk_ids = self._routing_op()(
+            topk_scores, topk_ids, packed_topk_ids = routing_op(
                 None, router_logits, self.top_k, True, want_packed=True
             )
         if use_side_stream:
@@ -871,6 +911,8 @@ class MuseSpark1xMoE(nn.Module):
                 prepared_input=prepared_input,
                 packed_topk_ids=packed_topk_ids,
                 ar_workspace=ar_workspace,
+                allow_host_routing=allow_host_routing,
+                topk_ids_are_local=local_expert_map is not None,
             )
         else:
             if self.pre_expert_norm is not None:
