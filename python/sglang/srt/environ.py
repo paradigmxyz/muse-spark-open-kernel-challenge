@@ -1009,6 +1009,10 @@ class Envs:
     # Opt in to Beam's SM103 BF16 TP4/EP1 single-token MoE GEMV.
     # Requires SGLANG_OPT_FUSE_SWIGLU_INTERLEAVED.
     SGLANG_OPT_BEAM_DECODE_GEMV = EnvBool(False)
+    # Muse Spark NVFP4 experts on SM90 with the Marlin runner use the fused W4A16
+    # kernel (kernels/ops/moe/muse_spark_w4a16_moe.py) where it covers the shapes;
+    # set to fall back to the Marlin GEMMs.
+    SGLANG_DISABLE_MUSE_FUSED_W4A16_MOE = EnvBool(False)
     # Fuse the `residual_add + RMSNorm + zero-pad` triplet that appears
     # before the MoE block for models whose MoE input hidden_size must be
     # padded up to a stride (e.g. GPT-OSS MXFP4 needs pad to multiple of

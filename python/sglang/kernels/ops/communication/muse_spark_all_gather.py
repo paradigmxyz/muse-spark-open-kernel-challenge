@@ -33,6 +33,15 @@ if TYPE_CHECKING:
 SMALL_PROJECTION_MAX_TOKENS = 8
 MAX_TOKENS = 512
 _VEC = 8
+# Largest M at which TP4/TP8 projections of width N take the gather, by
+# (compute capability, N). Measured on 4x H200: the N = 8192 gather moves twice
+# the bytes and ties the replicated GEMM at 128 tokens.
+_PROJECTION_MAX_TOKENS = {
+    ((10, 3), 4096): MAX_TOKENS,
+    ((10, 3), 8192): MAX_TOKENS,
+    ((9, 0), 4096): MAX_TOKENS,
+    ((9, 0), 8192): 64,
+}
 
 
 @cache_once
@@ -71,8 +80,10 @@ def gemm_ag_supported(
             m <= SMALL_PROJECTION_MAX_TOKENS
             or (
                 comm.world_size in (4, 8)
-                and n in (4096, 8192)
-                and torch.cuda.get_device_capability(x.device) == (10, 3)
+                and m
+                <= _PROJECTION_MAX_TOKENS.get(
+                    (torch.cuda.get_device_capability(x.device), n), 0
+                )
             )
         )
         and weight.shape[1] == k
