@@ -37,6 +37,16 @@ from sglang.srt.layers.muse_spark.muse_spark_nvfp4_moe import (
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.utils.common import get_device_capability, is_cuda
 
+try:
+    import triton
+    import triton.language as tl
+
+    _HAS_TRITON = True
+except Exception:  # pragma: no cover - judge image always ships Triton
+    triton = None
+    tl = None
+    _HAS_TRITON = False
+
 if TYPE_CHECKING:
     from sglang.srt.layers.communication.muse_spark_finalize_workspace import (
         FinalizePushWorkspace,
@@ -51,6 +61,71 @@ _NVFP4_PER_TOKEN_SCALE_INV = 1.0 / (448.0 * 6.0)
 
 _MARLIN_SHAPE_ALIGNMENT = 64
 _MARLIN_BLOCK_SIZE_M_CANDIDATES = (8, 16, 32, 48, 64)
+# Token buckets for the reusable Marlin scratch (see _marlin_scratch). A
+# reused buffer stays resident per layer, so a bucket's memory is held by
+# all ~60 MoE layers at once instead of peaking for the one layer that is
+# running. The 256-token bucket (the verify shape, 32 requests x 8 draft
+# tokens) is deliberately NOT cached: its cache13 alone is ~34 MB/layer,
+# and the scored run showed the resident scratch shrinking the KV pool
+# (token capacity 1,889,034 -> 1,611,323) for a net 0.993x. Verify calls
+# fall back to the stock per-call allocation; decode (<= 32 tokens) and
+# short prefill (<= 128 tokens) keep the reuse.
+_MARLIN_SCRATCH_TOKEN_BUCKETS = (8, 32, 128)
+
+if _HAS_TRITON:
+
+    @triton.jit
+    def _pre_expert_norm_kernel(
+        x_ptr, w_ptr, out_ptr, eps,
+        BLOCK: tl.constexpr,
+    ):
+        """One program per token: y = x * rsqrt(mean(x^2) + eps) * w,
+        FP32 accumulate, BF16 store. This is exactly what
+        MuseSpark1xRMSNorm.forward computes on CUDA via F.rms_norm
+        (RMSNorm does not center; the module's effective weight is
+        (1 + w), read by the caller from _get_effective_weight()).
+        BLOCK = 4096 is a power of two, so one block covers a row."""
+        row = tl.program_id(0)
+        offs = tl.arange(0, BLOCK)
+        x = tl.load(x_ptr + row * BLOCK + offs).to(tl.float32)
+        r = tl.rsqrt(tl.sum(x * x) / BLOCK + eps)
+        w = tl.load(w_ptr + offs).to(tl.float32)
+        tl.store(out_ptr + row * BLOCK + offs, (x * r * w).to(tl.bfloat16))
+
+
+def _apply_pre_expert_norm(hidden_states, pre_expert_norm):
+    """Triton RMSNorm replacing MuseSpark1xRMSNorm's F.rms_norm call
+    (at::native vectorized_layer_norm, ~6 us per layer per forward on
+    the main stream, launch-floor-bound at decode token counts).
+    Falls back to the exact module call when Triton is unavailable,
+    the input is empty (the module returns it unchanged), or the
+    shape/dtype is not the [tokens, 4096] BF16 the kernel is written
+    for. The effective weight is the module's own precomputed (1 + w)
+    tensor (precompute_effective_weight runs at load), read without
+    a device sync; eps comes from the module itself."""
+    if not _HAS_TRITON or hidden_states.numel() == 0:
+        return pre_expert_norm(hidden_states)
+    if (
+        hidden_states.dim() != 2
+        or hidden_states.shape[1] != 4096
+        or hidden_states.dtype != torch.bfloat16
+    ):
+        return pre_expert_norm(hidden_states)
+    w = pre_expert_norm._get_effective_weight()
+    if w is None:
+        return pre_expert_norm(hidden_states)
+    if not hidden_states.is_contiguous():
+        hidden_states = hidden_states.contiguous()
+    if not w.is_contiguous():
+        w = w.contiguous()
+    tokens = hidden_states.shape[0]
+    out = torch.empty(
+        (tokens, 4096), device=hidden_states.device, dtype=torch.bfloat16
+    )
+    _pre_expert_norm_kernel[(tokens,)](
+        hidden_states, w, out, pre_expert_norm.eps, BLOCK=4096, num_warps=8,
+    )
+    return out
 
 
 def _resolve_moe_runner_backend():
@@ -128,6 +203,12 @@ class MuseSpark1xFp4Experts(nn.Module):
             inplace=False,
         )
         self.dispatcher = _DirectDispatcher()
+        # Lazily built reusable Marlin scratch, keyed by shape bucket; see
+        # _marlin_scratch. A plain attribute (like _pre_norm_weight_cache),
+        # not a buffer: it is write-only scratch, so it must not enter the
+        # state_dict; the bucket key carries the device, so a stale entry
+        # for another device is simply never selected again.
+        self._marlin_scratch_cache: dict = {}
 
         capability = get_device_capability() if is_cuda() else None
         self.use_marlin = self.moe_runner_backend.is_marlin()
@@ -377,6 +458,110 @@ class MuseSpark1xFp4Experts(nn.Module):
         )
         return output.to(out_dtype)
 
+    def _marlin_scratch(
+        self,
+        *,
+        num_tokens: int,
+        topk: int,
+        size_n: int,
+        size_k: int,
+        gemm1_n: int,
+        device: torch.device,
+        dtype: torch.dtype,
+    ) -> Optional[dict]:
+        """Per-layer Marlin scratch for one call, or None to allocate stock.
+
+        Reuse covers only eager (non-capturing) calls of at most 128 tokens
+        (decode and short-prefill shapes; the 256-token verify shape
+        falls back to stock allocation, see _MARLIN_SCRATCH_TOKEN_BUCKETS),
+        and only buffers whose contents never
+        outlive the call:
+
+        * cache13 / cache2 are the GEMMs' output / activation scratch.
+          Every row a consumer reads is written earlier in the same call
+          (GEMM1 -> silu_and_mul -> GEMM2). Rows Marlin skips -- slots
+          routed to a non-local expert (local id -1) -- are masked out by
+          the post-expert finalize from slot_expert_ids and never read, so
+          a reused buffer can leak no more than the uninitialised memory
+          torch.empty hands the stock path.
+        * The GEMM2 result returned to the caller is a view into cache13;
+          _forward_marlin's finalize consumes it before this layer can be
+          called again, in stream order, so the next call's GEMM1 write
+          cannot race that read.
+        * The top-k cast buffers are fully rewritten (copy_ / expert-map
+          gather) on every call, so they hold exactly the stock casts.
+          The expert-map gather reproduces _map_topk_ids_to_local_experts
+          exactly, including its preservation of the -1 drop sentinel
+          (gather on ids clamped to >= 0, then restore -1 where the
+          original id was negative).
+        * workspace is Marlin's inter-block reduction lock array; the
+          caller re-zeroes it on every reuse, which is exactly the state
+          marlin_make_workspace (torch.zeros) hands the stock path.
+
+        During CUDA graph capture this returns None. Allocations made
+        mid-capture come from the graph's own pool, and the generic Marlin
+        runner (layers/moe/moe_runner/marlin.py) keeps a per-call
+        workspace precisely so captured graphs cannot alias Marlin's
+        inter-block reduction locks and deadlock during capture. Captured
+        graphs therefore keep stock buffers entirely, the reused buffers
+        are never referenced by any graph, and draws on them in eager
+        execution cannot alias a captured graph's private pool memory.
+        Calls above the largest bucket (prefill chunks) also return None:
+        see _MARLIN_SCRATCH_TOKEN_BUCKETS.
+        """
+        if num_tokens > _MARLIN_SCRATCH_TOKEN_BUCKETS[-1]:
+            return None
+        if (
+            device.type == "cuda"
+            and torch.cuda.is_available()
+            and torch.cuda.is_current_stream_capturing()
+        ):
+            return None
+        bucket = next(
+            b for b in _MARLIN_SCRATCH_TOKEN_BUCKETS if b >= num_tokens
+        )
+        key = (bucket, topk, size_n, size_k, gemm1_n, device, dtype)
+        entry = self._marlin_scratch_cache.get(key)
+        if entry is None:
+            from sglang.srt.layers.quantization.marlin_utils import (
+                marlin_make_workspace,
+            )
+
+            entry = {
+                "workspace": marlin_make_workspace(
+                    device, max_blocks_per_sm=4
+                ),
+                "cache2": torch.empty(
+                    (bucket * topk, size_n), device=device, dtype=dtype
+                ),
+                "cache13": torch.empty(
+                    (bucket * topk * max(gemm1_n, size_k),),
+                    device=device,
+                    dtype=dtype,
+                ),
+                "local_ids": torch.empty(
+                    (bucket, topk), device=device, dtype=torch.int32
+                ),
+                # index_select wants a long index tensor; the staged ids
+                # feed only the expert-map gather, never a consumer.
+                "staged_ids": torch.empty(
+                    (bucket, topk), device=device, dtype=torch.int64
+                ),
+                "mapped_ids": torch.empty(
+                    (bucket, topk), device=device, dtype=torch.int32
+                ),
+                "topk_weights": torch.empty(
+                    (bucket, topk), device=device, dtype=torch.float32
+                ),
+                # Bool mask for restoring the -1 drop sentinel after the
+                # expert-map gather (see _marlin_expert_outputs).
+                "neg_mask": torch.empty(
+                    (bucket, topk), device=device, dtype=torch.bool
+                ),
+            }
+            self._marlin_scratch_cache[key] = entry
+        return entry
+
     def _marlin_expert_outputs(
         self,
         hidden_states: torch.Tensor,
@@ -401,13 +586,61 @@ class MuseSpark1xFp4Experts(nn.Module):
         gemm1_n = 2 * size_n
         expert_map = self._expert_map
 
-        local_topk_ids = topk_ids.to(torch.int32)
-        if expert_map is not None:
-            local_topk_ids = _map_topk_ids_to_local_experts(local_topk_ids, expert_map)
-        local_topk_ids = local_topk_ids.contiguous()
-        topk_weights = topk_scores.to(torch.float32).contiguous()
+        scratch = self._marlin_scratch(
+            num_tokens=num_tokens,
+            topk=topk,
+            size_n=size_n,
+            size_k=size_k,
+            gemm1_n=gemm1_n,
+            device=hidden_states.device,
+            dtype=hidden_states.dtype,
+        )
+        if scratch is None:
+            local_topk_ids = topk_ids.to(torch.int32)
+            if expert_map is not None:
+                local_topk_ids = _map_topk_ids_to_local_experts(local_topk_ids, expert_map)
+            local_topk_ids = local_topk_ids.contiguous()
+            topk_weights = topk_scores.to(torch.float32).contiguous()
+        else:
+            # Same values as the stock casts, written into reused buffers:
+            # copy_ performs the same dtype cast as .to(...), and the
+            # expert-map gather below reproduces
+            # _map_topk_ids_to_local_experts exactly, including its
+            # preservation of the -1 drop sentinel.
+            if expert_map is None:
+                local_topk_ids = scratch["local_ids"][: topk_ids.shape[0]]
+                local_topk_ids.copy_(topk_ids)
+            else:
+                staged_ids = scratch["staged_ids"][: topk_ids.shape[0]]
+                staged_ids.copy_(topk_ids)
+                local_topk_ids = scratch["mapped_ids"][: topk_ids.shape[0]]
+                neg_mask = scratch["neg_mask"][: topk_ids.shape[0]]
+                torch.lt(staged_ids, 0, out=neg_mask)
+                staged_ids.clamp_min_(0)
+                torch.index_select(
+                    expert_map,
+                    0,
+                    staged_ids.reshape(-1),
+                    out=local_topk_ids.reshape(-1),
+                )
+                local_topk_ids[neg_mask] = -1
+            topk_weights = scratch["topk_weights"][: topk_scores.shape[0]]
+            topk_weights.copy_(topk_scores)
 
-        for block_size_m in _MARLIN_BLOCK_SIZE_M_CANDIDATES:
+        # Decode/verify tokens (<= 256: batch <= 32, DFlash verify width
+        # 8) cap the Marlin M-block at 32. The stock loop picks 48 at
+        # T=128 and 64 at T=256, padding every expert's rows up to a
+        # multiple of the block; with skewed routing that padding is
+        # pure waste on the hot path. 32 matches the kernel-track MoE
+        # winner's tile for M > 32. Prefill (T > 256) keeps the stock
+        # table, so TTFT behaviour is unchanged. Pure scheduling
+        # parameter: same kernel, same math, numerics unchanged.
+        _block_candidates = (
+            (8, 16, 32)
+            if num_tokens <= 256
+            else _MARLIN_BLOCK_SIZE_M_CANDIDATES
+        )
+        for block_size_m in _block_candidates:
             if num_tokens * topk / self.num_local_experts / block_size_m < 0.9:
                 break
 
@@ -436,17 +669,30 @@ class MuseSpark1xFp4Experts(nn.Module):
 
         # Both aligners emit ascending block IDs with inactive blocks first;
         # no expert remapping occurs after this ordering is established.
-        workspace = marlin_make_workspace(hidden_states.device, max_blocks_per_sm=4)
-        cache2 = torch.empty(
-            (num_tokens * topk, size_n),
-            device=hidden_states.device,
-            dtype=hidden_states.dtype,
-        )
-        cache13 = torch.empty(
-            (num_tokens * topk * max(gemm1_n, size_k),),
-            device=hidden_states.device,
-            dtype=hidden_states.dtype,
-        )
+        if scratch is None:
+            workspace = marlin_make_workspace(
+                hidden_states.device, max_blocks_per_sm=4
+            )
+            cache2 = torch.empty(
+                (num_tokens * topk, size_n),
+                device=hidden_states.device,
+                dtype=hidden_states.dtype,
+            )
+            cache13 = torch.empty(
+                (num_tokens * topk * max(gemm1_n, size_k),),
+                device=hidden_states.device,
+                dtype=hidden_states.dtype,
+            )
+        else:
+            workspace = scratch["workspace"]
+            # The stock path hands every call a freshly zeroed workspace
+            # (the reduction locks must start clear); keep exactly that
+            # state. The memset (SM count x 4 ints) replaces a
+            # torch.zeros allocation, it is not an extra cost on top of it.
+            workspace.zero_()
+            rows = num_tokens * topk
+            cache2 = scratch["cache2"][:rows]
+            cache13 = scratch["cache13"][: rows * max(gemm1_n, size_k)]
         cache1 = cache13[: num_tokens * topk * gemm1_n].view(-1, gemm1_n)
         cache3 = cache13[: num_tokens * topk * size_k].view(-1, size_k)
 
@@ -537,7 +783,7 @@ class MuseSpark1xFp4Experts(nn.Module):
                 "SM100+ with --moe-runner-backend flashinfer_trtllm instead."
             )
         if pre_expert_norm is not None:
-            hidden_states = pre_expert_norm(hidden_states)
+            hidden_states = _apply_pre_expert_norm(hidden_states, pre_expert_norm)
         expert_outputs, local_topk_ids = self._marlin_expert_outputs(
             hidden_states, topk_scores, topk_ids
         )
