@@ -14,6 +14,7 @@ as the no-post-norm fallback and reference.
 
 from __future__ import annotations
 
+import logging
 from typing import TYPE_CHECKING, Optional
 
 import torch
@@ -51,6 +52,12 @@ _NVFP4_PER_TOKEN_SCALE_INV = 1.0 / (448.0 * 6.0)
 
 _MARLIN_SHAPE_ALIGNMENT = 64
 _MARLIN_BLOCK_SIZE_M_CANDIDATES = (8, 16, 32, 48, 64)
+
+# Attribution aid: one line per distinct (num_tokens, block_size_m), so a flat serving rung
+# can be told apart from a gate that never fired. Once per shape per process; no per-call cost.
+_BSM_TABLE_LOG = True
+_BSM_TABLE_SEEN = set()
+logger = logging.getLogger(__name__)
 
 
 def _resolve_moe_runner_backend():
@@ -407,9 +414,25 @@ class MuseSpark1xFp4Experts(nn.Module):
         local_topk_ids = local_topk_ids.contiguous()
         topk_weights = topk_scores.to(torch.float32).contiguous()
 
-        for block_size_m in _MARLIN_BLOCK_SIZE_M_CANDIDATES:
-            if num_tokens * topk / self.num_local_experts / block_size_m < 0.9:
-                break
+        # rows_per_bucket is num_tokens*topk/num_local_experts, which is 8x the physical mean rows
+        # per routing bucket -- with E the *local* expert count the latter is
+        # num_tokens*topk/self.global_num_experts. It is used as a MONOTONE KEY, not as an occupancy.
+        # Do not "fix" the divisor here: the true mean selects block 8 at M=128, which measures
+        # 462.6 us against 364.2. Thresholds below are measured; every unmeasured small shape keeps
+        # SGLang's own walk by construction.
+        rows_per_bucket = num_tokens * topk / self.num_local_experts
+        _use_table = topk == 8 and expert_map is not None and rows_per_bucket >= 24
+        if _use_table:
+            if rows_per_bucket < 64:
+                block_size_m = 16
+            elif rows_per_bucket < 256:
+                block_size_m = 32
+            else:
+                block_size_m = 64
+        else:
+            for block_size_m in _MARLIN_BLOCK_SIZE_M_CANDIDATES:
+                if rows_per_bucket / block_size_m < 0.9:
+                    break
 
         if num_tokens == 1 and topk <= 32 and expert_map is None:
             from sglang.kernels.ops.moe.moe_align_single_token import (
@@ -432,6 +455,21 @@ class MuseSpark1xFp4Experts(nn.Module):
                 block_size_m,
                 align_num_experts,
                 return_inactive_prefix_count=expert_map is None,
+                ignore_invalid_expert=_use_table,
+            )
+
+        # Host-only fields, deliberately: `num_tokens_post_padded` is a CUDA tensor, so reading it
+        # (`int(t)`, `.item()`) synchronises the stream and fails CUDA-graph capture with
+        # cudaErrorStreamCaptureUnsupported if the first sighting of a decode shape lands inside
+        # capture. Neither is worth an instrument that can break the graph.
+        if _BSM_TABLE_LOG and (num_tokens, block_size_m) not in _BSM_TABLE_SEEN:
+            _BSM_TABLE_SEEN.add((num_tokens, block_size_m))
+            logger.info(
+                "[bsm-table] num_tokens=%s topk=%s local=%s global=%s key=%.2f "
+                "mean_bucket_rows=%.2f block_size_m=%s table=%s skip=%s",
+                num_tokens, topk, self.num_local_experts, self.global_num_experts,
+                rows_per_bucket, num_tokens * topk / self.global_num_experts,
+                block_size_m, _use_table, _use_table,
             )
 
         # Both aligners emit ascending block IDs with inactive blocks first;
