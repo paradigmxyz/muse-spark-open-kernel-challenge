@@ -26,6 +26,12 @@ from sglang.kernels.ops.layernorm.muse_spark_rmsnorm_nvfp4_quant import (
     fused_norm_fp4_quant,
     fused_norm_fp4_quant_static,
 )
+from sglang.kernels.ops.moe.moe_nvfp4_marlin_triton import (
+    BLOCK_SIZE_M as MOE_NVFP4_MARLIN_BLOCK_SIZE_M,
+)
+from sglang.kernels.ops.moe.moe_nvfp4_marlin_triton import (
+    moe_nvfp4_marlin_gemm,
+)
 from sglang.kernels.ops.moe.muse_spark_post_expert_finalize_triton import (
     fused_post_expert_norm_weighted_sum,
 )
@@ -51,6 +57,9 @@ _NVFP4_PER_TOKEN_SCALE_INV = 1.0 / (448.0 * 6.0)
 
 _MARLIN_SHAPE_ALIGNMENT = 64
 _MARLIN_BLOCK_SIZE_M_CANDIDATES = (8, 16, 32, 48, 64)
+# Average routes per expert above which Hopper expands experts to BF16 once and
+# runs a wgmma GEMM; an estimate of where that beats Marlin, not measured.
+_LARGE_BATCH_MIN_ROUTES_PER_EXPERT = 256
 
 
 def _resolve_moe_runner_backend():
@@ -377,6 +386,16 @@ class MuseSpark1xFp4Experts(nn.Module):
         )
         return output.to(out_dtype)
 
+    def _uses_large_batch_gemm(
+        self, hidden_states: torch.Tensor, num_routes: int
+    ) -> bool:
+        return (
+            self._sm_major == 9
+            and hidden_states.dtype == torch.bfloat16
+            and num_routes
+            >= _LARGE_BATCH_MIN_ROUTES_PER_EXPERT * self.global_num_experts
+        )
+
     def _marlin_expert_outputs(
         self,
         hidden_states: torch.Tensor,
@@ -407,9 +426,16 @@ class MuseSpark1xFp4Experts(nn.Module):
         local_topk_ids = local_topk_ids.contiguous()
         topk_weights = topk_scores.to(torch.float32).contiguous()
 
-        for block_size_m in _MARLIN_BLOCK_SIZE_M_CANDIDATES:
-            if num_tokens * topk / self.num_local_experts / block_size_m < 0.9:
-                break
+        use_large_batch_gemm = self._uses_large_batch_gemm(
+            hidden_states, num_tokens * topk
+        )
+        if use_large_batch_gemm:
+            block_size_m = MOE_NVFP4_MARLIN_BLOCK_SIZE_M
+        else:
+            for block_size_m in _MARLIN_BLOCK_SIZE_M_CANDIDATES:
+                # Routes span all experts, including those on other EP ranks.
+                if num_tokens * topk / self.global_num_experts / block_size_m < 0.9:
+                    break
 
         if num_tokens == 1 and topk <= 32 and expert_map is None:
             from sglang.kernels.ops.moe.moe_align_single_token import (
@@ -422,16 +448,12 @@ class MuseSpark1xFp4Experts(nn.Module):
                 )
             )
         else:
-            align_num_experts = (
-                self.global_num_experts
-                if expert_map is not None
-                else self.num_local_experts
-            )
+            # IDs have already been mapped to local experts (or -1).
             sorted_token_ids, expert_ids, num_tokens_post_padded = moe_align_block_size(
                 local_topk_ids,
                 block_size_m,
-                align_num_experts,
-                return_inactive_prefix_count=expert_map is None,
+                self.num_local_experts,
+                return_inactive_prefix_count=True,
             )
 
         # Both aligners emit ascending block IDs with inactive blocks first;
@@ -449,6 +471,34 @@ class MuseSpark1xFp4Experts(nn.Module):
         )
         cache1 = cache13[: num_tokens * topk * gemm1_n].view(-1, gemm1_n)
         cache3 = cache13[: num_tokens * topk * size_k].view(-1, size_k)
+
+        if use_large_batch_gemm:
+            moe_nvfp4_marlin_gemm(
+                hidden_states,
+                cache1,
+                self.w13_weight,
+                self.w13_weight_scale,
+                self.w13_weight_scale_2,
+                sorted_token_ids,
+                expert_ids,
+                num_tokens_post_padded,
+                top_k=topk,
+            )
+            silu_and_mul(
+                cache1, cache2, expert_ids=local_topk_ids.view(-1), expert_step=1
+            )
+            moe_nvfp4_marlin_gemm(
+                cache2,
+                cache3,
+                self.w2_weight,
+                self.w2_weight_scale,
+                self.w2_weight_scale_2,
+                sorted_token_ids,
+                expert_ids,
+                num_tokens_post_padded,
+                top_k=1,
+            )
+            return cache3.view(num_tokens, topk, size_k), local_topk_ids
 
         cache1 = moe_wna16_marlin_gemm(
             hidden_states,
@@ -478,7 +528,7 @@ class MuseSpark1xFp4Experts(nn.Module):
             use_fp32_reduce=True,
             is_zp_float=False,
             expert_ids_are_sorted=True,
-            has_inactive_prefix_count=expert_map is None,
+            has_inactive_prefix_count=True,
         )
         silu_and_mul(
             cache1.view(-1, gemm1_n),
@@ -514,7 +564,7 @@ class MuseSpark1xFp4Experts(nn.Module):
             use_fp32_reduce=True,
             is_zp_float=False,
             expert_ids_are_sorted=True,
-            has_inactive_prefix_count=expert_map is None,
+            has_inactive_prefix_count=True,
         ).view(num_tokens, topk, size_k), local_topk_ids
 
     def _forward_marlin(
