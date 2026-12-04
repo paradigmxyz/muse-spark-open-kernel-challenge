@@ -26,6 +26,11 @@ from sglang.kernels.ops.layernorm.muse_spark_rmsnorm_nvfp4_quant import (
     fused_norm_fp4_quant,
     fused_norm_fp4_quant_static,
 )
+from sglang.kernels.ops.moe.marlin_nvfp4_dequant_moe import (
+    DEQUANT_MOE_MIN_TOKENS,
+    marlin_nvfp4_dequant_moe,
+    marlin_nvfp4_dequant_moe_supported,
+)
 from sglang.kernels.ops.moe.muse_spark_post_expert_finalize_triton import (
     fused_post_expert_norm_weighted_sum,
 )
@@ -406,6 +411,27 @@ class MuseSpark1xFp4Experts(nn.Module):
             local_topk_ids = _map_topk_ids_to_local_experts(local_topk_ids, expert_map)
         local_topk_ids = local_topk_ids.contiguous()
         topk_weights = topk_scores.to(torch.float32).contiguous()
+
+        if (
+            num_tokens >= DEQUANT_MOE_MIN_TOKENS
+            and getattr(self, "w13_bias", None) is None
+            and marlin_nvfp4_dequant_moe_supported(hidden_states)
+        ):
+            # Prefill-sized batches: expand the routed experts to BF16 once and
+            # run grouped BF16 GEMMs instead of Marlin's per-block dequantization.
+            # Like Marlin's, slots routed to other ranks are left unwritten; the
+            # finalize skips them through slot_expert_ids.
+            expert_outputs = marlin_nvfp4_dequant_moe(
+                hidden_states,
+                local_topk_ids,
+                self.w13_weight,
+                self.w13_weight_scale,
+                self.w13_weight_scale_2,
+                self.w2_weight,
+                self.w2_weight_scale,
+                self.w2_weight_scale_2,
+            )
+            return expert_outputs, local_topk_ids
 
         for block_size_m in _MARLIN_BLOCK_SIZE_M_CANDIDATES:
             if num_tokens * topk / self.num_local_experts / block_size_m < 0.9:

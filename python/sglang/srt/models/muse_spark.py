@@ -38,6 +38,12 @@ from sglang.kernels.ops.layernorm.muse_spark_norm_gate import FusedRMSNormGate
 from sglang.kernels.ops.layernorm.muse_spark_norm_residual import (
     FusedPostNormResidualPreNorm,
 )
+from sglang.kernels.ops.moe.marlin_nvfp4_dequant_moe import (
+    prepare_side_dequant,
+    side_dequant_begin,
+    side_dequant_join,
+    side_dequant_launch,
+)
 from sglang.kernels.ops.moe.muse_spark_routing import (
     FusedMuseSparkRouting,
 )
@@ -54,6 +60,12 @@ from sglang.srt.layers.communication.muse_spark_gemm_ag import (
     gemm_ag,
     gemm_local,
     reserve_projection_workspace,
+)
+from sglang.srt.layers.communication.muse_spark_gemm_token_ag import (
+    gemm_token_ag,
+    prepare_token_shard,
+    token_shard_supported,
+    vote_all_ranks,
 )
 from sglang.srt.layers.cp.utils import is_cp_active
 from sglang.srt.layers.dp_attention import (
@@ -722,7 +734,12 @@ class MuseSpark1xMoE(nn.Module):
             and not getattr(get_forward(), "sp_active", False)
             and not already_reduced
         ):
+            # Prefill graphs: expand the next layer's experts on a side stream while the
+            # collectives run (marlin_nvfp4_dequant_moe.side_dequant_launch; acts at one
+            # of the two points, else returns).
+            side_dequant_launch(self.layer_idx + 1, output.shape[0], "reduce")
             output = tensor_model_parallel_all_reduce(output)
+            side_dequant_launch(self.layer_idx + 1, output.shape[0], "gather")
         if self.post_expert_proj is not None:
             if _is_cpu:
                 output, _ = self.post_expert_proj(output)
@@ -735,6 +752,18 @@ class MuseSpark1xMoE(nn.Module):
                 if self._defers_unpool_gather(comm, output.shape[0]):
                     return gemm_local(comm, output, self.post_expert_proj.weight)
                 return gemm_ag(comm, output, self.post_expert_proj.weight)
+            if (
+                self.tp_size > 1
+                and self.moe_tp_size == 1
+                and not getattr(get_forward(), "sp_active", False)
+                and token_shard_supported(
+                    output, self.post_expert_proj.weight, post=True
+                )
+            ):
+                # SM90 TP8 prefill graph: `output` is the all-reduced expert sum, the same
+                # on every rank. Returns the full [T, H], so the FFN boundary does not
+                # gather again.
+                return gemm_token_ag(output, self.post_expert_proj.weight)
             output = bf16_gemm_dispatch(output, self.post_expert_proj.weight, None)
         return output
 
@@ -815,6 +844,18 @@ class MuseSpark1xMoE(nn.Module):
                 and gemm_ag_supported(comm, hidden_states, self.pre_expert_proj.weight)
             ):
                 expert_input = gemm_ag(comm, hidden_states, self.pre_expert_proj.weight)
+            elif (
+                self.tp_size > 1
+                and self.moe_tp_size == 1
+                and not sp_active
+                and token_shard_supported(
+                    hidden_states, self.pre_expert_proj.weight, post=False
+                )
+            ):
+                # SM90 TP8 prefill graph: this rank's T / 8 rows, then an NCCL all-gather.
+                expert_input = gemm_token_ag(
+                    hidden_states, self.pre_expert_proj.weight
+                )
             else:
                 expert_input = bf16_gemm_dispatch(
                     hidden_states, self.pre_expert_proj.weight, None
@@ -1217,11 +1258,14 @@ class MuseSpark1xModel(nn.Module):
         stream = hidden_states.to(self.residual_dtype)
         attn_input = self.layers[0].self_attn_input_norm(stream)
         aux_hidden_states = []
+        side_dequant_begin()
         for layer_idx, layer in enumerate(self.layers):
             stream, attn_input = layer(positions, stream, attn_input, forward_batch)
             if layer_idx in self.layers_to_capture:
                 # Draft context projection reads operator dtype, not residual_dtype.
                 aux_hidden_states.append(stream.to(self.operator_dtype))
+        # Nothing stays in flight on the side-dequant stream past the decoder stack.
+        side_dequant_join()
         norm_input = stream.to(self.operator_dtype)
         hidden_states = self.norm(norm_input).to(self.operator_dtype)
         if aux_hidden_states:
@@ -1286,6 +1330,52 @@ class MuseSparkTextForCausalLM(nn.Module):
             config, logit_scale=config.output_multiplier
         )
         self.capture_aux_hidden_states = False
+
+    def prepare_before_cuda_graph_capture(self, model_runner) -> None:
+        # BaseRunner._warmup calls this once per model runner, eagerly, on every rank,
+        # before any CUDA graph capture. It decides the token-sharded prefill projections
+        # (muse_spark_gemm_token_ag); on any failure they stay off: stock GEMM path.
+        try:
+            parallel = get_parallel()
+            if parallel.tp_size > 1:
+                prepare_token_shard(parallel.tp_group, parallel)
+        except Exception as e:
+            logger.warning(
+                "Disabling token-sharded prefill projections (stock GEMM path): "
+                "hook failed: %r",
+                e,
+            )
+        # Independent of the block above: the side-stream expansion of the next layer's
+        # experts (marlin_nvfp4_dequant_moe). One local self-test, then one vote across
+        # the TP group; on any failure every rank keeps the inline expansion.
+        try:
+            parallel = get_parallel()
+            tp_group = parallel.tp_group if parallel.tp_size > 1 else None
+        except Exception:
+            return  # same on every rank: launch configuration
+
+        def moe_layers():
+            # The text decoder stack only: layer i's MoE must carry layer_idx i, the index
+            # its predecessor forks for.
+            found = []
+            for i, layer in enumerate(self.get_layers()):
+                mlp = getattr(layer, "mlp", None)
+                if isinstance(mlp, MuseSpark1xMoE):
+                    if mlp.layer_idx != i:
+                        raise ValueError(
+                            f"decoder layer {i} has MoE layer_idx {mlp.layer_idx}"
+                        )
+                    found.append((i, mlp.experts))
+            return found
+
+        try:
+            prepare_side_dequant(moe_layers, tp_group, vote_all_ranks)
+        except Exception as e:  # not expected: it handles its own failures
+            logger.warning(
+                "Disabling side-stream expert dequant (inline dequant stays in use): "
+                "hook failed: %r",
+                e,
+            )
 
     def forward(
         self,

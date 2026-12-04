@@ -136,6 +136,21 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
                 del layer._parameters[native]
             elif hasattr(layer, native):
                 delattr(layer, native)
+        # Compile and self-check the large-batch dequant MoE path at load time,
+        # so the first long prefill does not pay for it.
+        device = layer.w13_weight.device
+        if (
+            device.type == "cuda"
+            and torch.version.hip is None
+            and torch.cuda.get_device_capability(device)[0] >= 9
+        ):
+            from sglang.kernels.ops.moe.marlin_nvfp4_dequant_moe import (
+                warmup_marlin_nvfp4_dequant_moe,
+            )
+
+            warmup_marlin_nvfp4_dequant_moe(
+                device, layer.hidden_size, layer.intermediate_size_per_partition
+            )
         return result
 
     def process_weights_after_loading(self, layer):
