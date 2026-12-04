@@ -125,18 +125,37 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
     )
 
     def _process_weights_for_marlin(self, layer):
+        from sglang.srt.layers.muse_spark import muse_spark_wgmma_moe as wgmma_moe
+
         for alias, native in self._MARLIN_PARAM_ALIASES:
             setattr(layer, alias, getattr(layer, native))
+        wgmma = wgmma_moe.try_pack_before_marlin(layer)
+        if wgmma is not None and "pending" not in wgmma:
+            # This layer's experts live in the wgmma layout only.
+            self._drop_expert_params(layer, marlin=True)
+            layer._wgmma = wgmma
+            wgmma_moe.count_layer(wgmma)
+            return None
         result = super().process_weights_after_loading(layer)
         # Marlin repacks into freshly allocated parameters. Drop the native
         # names so the unpacked originals are freed instead of being kept
         # alive at full size alongside the repacked copies.
-        for _, native in self._MARLIN_PARAM_ALIASES:
-            if native in layer._parameters:
-                del layer._parameters[native]
-            elif hasattr(layer, native):
-                delattr(layer, native)
+        self._drop_expert_params(layer, marlin=False)
+        if wgmma is not None:
+            wgmma = wgmma_moe.confirm_first_layer(wgmma, layer)
+            if wgmma is not None:
+                self._drop_expert_params(layer, marlin=True)
+        layer._wgmma = wgmma
+        wgmma_moe.count_layer(wgmma)
         return result
+
+    def _drop_expert_params(self, layer, *, marlin: bool) -> None:
+        for alias, native in self._MARLIN_PARAM_ALIASES:
+            for name in (alias, native) if marlin else (native,):
+                if name in layer._parameters:
+                    del layer._parameters[name]
+                elif name in layer.__dict__:
+                    delattr(layer, name)
 
     def process_weights_after_loading(self, layer):
         """Prepare the TRT-LLM layout from native HF parameters in place."""

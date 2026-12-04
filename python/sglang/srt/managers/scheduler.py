@@ -1265,6 +1265,9 @@ class Scheduler(
             self.device, get_device().gpu_id, empty_cache=False
         )
         if get_parallel().tp_rank == 0:
+            from sglang.srt.layers.muse_spark import muse_spark_wgmma_moe
+
+            logger.info(muse_spark_wgmma_moe.status_line())
             logger.info(
                 f"max_total_num_tokens={self.max_total_num_tokens}, "
                 f"chunked_prefill_size={get_schedule().chunked_prefill_size}, "
