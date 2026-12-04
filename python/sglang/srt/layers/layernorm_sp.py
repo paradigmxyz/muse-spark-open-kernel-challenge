@@ -191,6 +191,9 @@ def sp_fused_matmul_eligible(linear) -> bool:
     path. Both require an unquantized, bias-free bf16/fp16 linear. The decision
     depends only on static layer properties and is identical across TP ranks.
     """
+    # okc_sp_prefill runs SP with the upstream flag off; it uses the plain collectives.
+    if not layernorm_sp_enabled():
+        return False
     if (
         not (_HAS_TORCH_SYMM_MEM_FUSED or getattr(linear, "_sp_use_cutlass", False))
         or linear.bias is not None

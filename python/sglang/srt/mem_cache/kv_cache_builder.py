@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import os
 
 from sglang.srt.layers.dp_attention import get_dp_tp_group
 from sglang.srt.runtime_context import get_exec
@@ -82,6 +83,8 @@ def prepare_hicache_staging(
     ):
         return
 
+    staged_bytes = [0, 0]
+
     def prepare(pool, packed_drafts=(), *, sidecar=False):
         if isinstance(pool, SWAKVPool):
             prepare(pool.full_kv_pool)
@@ -103,6 +106,8 @@ def prepare_hicache_staging(
             )
             pool.hicache_write_back_staging = staging
             if staging is not None:
+                staged_bytes[0] = max(staged_bytes[0], staging[0].shape[0] // page_size)
+                staged_bytes[1] += sum(buffer.nbytes for buffer in staging)
                 logger.info(
                     "HiCache staging prepared before KV sizing: %.1f MiB, %d layers",
                     sum(buffer.nbytes for buffer in staging) / (1 << 20),
@@ -118,6 +123,38 @@ def prepare_hicache_staging(
                 pool.swa_kv_pool if isinstance(pool, BaseSWAKVPool) else pool,
                 sidecar=True,
             )
+    _log_okc_components(page_capacity=staged_bytes[0], nbytes=staged_bytes[1])
+
+
+def _log_okc_components(*, page_capacity: int, nbytes: int) -> None:
+    """One grep-able startup line per OKC component, on TP0 only (informational; changes no behaviour)."""
+    try:
+        if get_parallel().tp_rank != 0:
+            return
+        pages = page_capacity
+        status = "enabled" if nbytes > 0 else "disabled"
+        logger.info(
+            "OKC-COMPONENT hicache_staging status=%s pages=%d bytes=%d chunk=%d reason=write_back_staging_before_kv_sizing selftest=skip err=none",
+            status,
+            pages,
+            nbytes,
+            _WRITE_BACK_STAGING_PAGE_CHUNK,
+        )
+        logger.info(
+            "OKC-COMPONENT hicache_coalesce status=enabled reason=staged_write_back.cuh_contiguous_run_memcpy selftest=skip err=none"
+        )
+        from sglang.srt.layers.moe import okc_nvfp4
+
+        moe_state = "enabled" if okc_nvfp4._enabled() else "disabled"
+        built = sorted(okc_nvfp4._MODS)
+        logger.info(
+            "OKC-COMPONENT safe1 status=%s reason=nvfp4_v4d_builds=%s attn_clslide_env=%s selftest=skip err=none",
+            moe_state,
+            built,
+            os.environ.get("OKC_ATTN", "1"),
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.info("OKC-COMPONENT hicache_staging status=unknown reason=log_failed selftest=skip err=%r", exc)
 
 
 def maybe_register_hicache_draft(

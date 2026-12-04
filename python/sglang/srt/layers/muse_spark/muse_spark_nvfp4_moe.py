@@ -136,6 +136,9 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
                 del layer._parameters[native]
             elif hasattr(layer, native):
                 delattr(layer, native)
+        from sglang.srt.layers.moe import okc_prefill
+
+        okc_prefill.selftest(layer)
         return result
 
     def process_weights_after_loading(self, layer):
