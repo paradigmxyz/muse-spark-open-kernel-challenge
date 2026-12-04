@@ -616,6 +616,7 @@ class SpFlags(_FlagGroupBase):
     config). See ``layers.layernorm_sp``."""
 
     enabled: bool = False
+    marlin: bool = False
 
 
 class Flags(_FlagGroupBase):

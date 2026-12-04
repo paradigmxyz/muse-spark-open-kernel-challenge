@@ -312,6 +312,12 @@ import sglang.srt.arg_groups.model_overrides  # noqa: F401
 def _muse_spark_overrides(server_args: Any, hf_config: Any) -> dict:
     cfg = resolving_view(server_args)
     overrides: Dict[str, Any] = {}
+    if (
+        cfg.speculative_algorithm == "DFLASH"
+        and cfg.speculative_dflash_history_lookup is None
+    ):
+        overrides["speculative_dflash_history_lookup"] = True
+        logger.info("Enable DFLASH history lookup by default for Muse Spark")
     if cfg.enable_tf32_matmul is None:
         overrides["enable_tf32_matmul"] = True
         logger.info("Enable TF32 matmul by default for Muse Spark")

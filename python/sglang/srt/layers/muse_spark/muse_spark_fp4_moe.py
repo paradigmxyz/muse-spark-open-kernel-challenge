@@ -96,6 +96,7 @@ class MuseSpark1xFp4Experts(nn.Module):
         top_k: int,
         quant_config: QuantizationConfig,
         params_dtype: Optional[torch.dtype] = None,
+        port_layer_idx: int = -1,
     ) -> None:
         super().__init__()
         # create_weights sizes the activation scales from ``num_experts``, so it
@@ -128,6 +129,8 @@ class MuseSpark1xFp4Experts(nn.Module):
             inplace=False,
         )
         self.dispatcher = _DirectDispatcher()
+        self.port_layer_idx = port_layer_idx
+        self.port_bank = None
 
         capability = get_device_capability() if is_cuda() else None
         self.use_marlin = self.moe_runner_backend.is_marlin()
@@ -233,6 +236,8 @@ class MuseSpark1xFp4Experts(nn.Module):
             )
         object.__setattr__(self, "_post_expert_norm", post_expert_norm)
         self._post_expert_norm_weight = weight.detach().to(torch.bfloat16)
+        if self.port_bank is not None:
+            self.port_bank.norm = weight.detach().to(torch.bfloat16).contiguous()
         eps = float(getattr(post_expert_norm, "eps", 1e-8))
         weight_first = isinstance(post_expert_norm, MuseSpark1xRMSNormWithInputScale)
         self._post_expert_norm_eps = eps
@@ -538,11 +543,35 @@ class MuseSpark1xFp4Experts(nn.Module):
             )
         if pre_expert_norm is not None:
             hidden_states = pre_expert_norm(hidden_states)
+        if self._post_expert_norm is not post_expert_norm:
+            self.set_post_expert_norm(post_expert_norm)
+        bank = self.port_bank
+        if bank is not None:
+            if not (
+                bank.norm is not None
+                and self._post_expert_norm_weight_first
+                and self._post_expert_norm_eps == 1e-8
+                and hidden_states.dtype == torch.bfloat16
+                and hidden_states.ndim == 2
+                and hidden_states.shape[1] == 4096
+                and topk_ids.shape == topk_scores.shape == (hidden_states.shape[0], 8)
+            ):
+                raise ValueError(
+                    "Repacked Muse experts require BF16 width 4096, eight routes, "
+                    "and a weight-first norm with eps=1e-8. Restart with "
+                    "SGLANG_MUSE_MOE_PORT=0 for stock Marlin."
+                )
+            if hidden_states.shape[0] == 0:
+                return hidden_states
+            return bank.forward(
+                hidden_states.contiguous(),
+                topk_scores,
+                topk_ids,
+                self.local_expert_offset,
+            )
         expert_outputs, local_topk_ids = self._marlin_expert_outputs(
             hidden_states, topk_scores, topk_ids
         )
-        if self._post_expert_norm is not post_expert_norm:
-            self.set_post_expert_norm(post_expert_norm)
         if self._post_expert_norm_weight is not None:
             return fused_post_expert_norm_weighted_sum(
                 expert_outputs,

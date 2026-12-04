@@ -29,12 +29,13 @@ Everything SP lives here so the feature stays decoupled from model code and from
   - the entry-scatter / exit-gather collectives, and
   - the fused matmul + collective fast-paths for the participant linears.
 
-SP runs for prefill (EXTEND) only and is off by default; with the flag off,
-nothing in this module executes.
+SP runs for prefill (EXTEND) only, when --enable-layernorm-sp is set.
+Muse Marlin on supported SM90 configurations uses SP for large prefill calls.
 """
 
 from __future__ import annotations
 
+import logging
 from typing import Optional
 
 import torch
@@ -43,6 +44,7 @@ from sglang.srt.runtime_context import (
     get_flags,
     get_forward,
     get_parallel,
+    get_exec,
 )
 from sglang.srt.utils.common import ceil_align
 
@@ -52,6 +54,9 @@ from sglang.srt.utils.common import ceil_align
 # The mechanism is generic; extend the allowlist as families are validated.
 MUSE_SP_ARCHITECTURES = frozenset({"MuseSparkForConditionalGeneration"})
 SP_SUPPORTED_ARCHITECTURES = MUSE_SP_ARCHITECTURES | frozenset({"Qwen3ForCausalLM"})
+logger = logging.getLogger(__name__)
+# Chosen conservatively to exclude small prefills; not a measured crossover.
+MARLIN_SP_MIN_TOKENS = 8192
 
 
 def is_muse_spark_architecture(architecture: Optional[str]) -> bool:
@@ -62,19 +67,39 @@ def initialize_layernorm_sp(*, model_config) -> None:
     """Materialize ``flags.sp.enabled``; runs once per worker after distributed
     setup, alongside ``initialize_dp_attention``."""
     architectures = model_config.hf_config.architectures
-    get_flags().sp.enabled = bool(
+    enabled = bool(
         get_parallel().enable_layernorm_sp
         and architectures
         and architectures[0] in SP_SUPPORTED_ARCHITECTURES
     )
+    marlin = bool(
+        enabled
+        and is_muse_spark_architecture(architectures[0])
+        and get_exec().moe.moe_runner_backend == "marlin"
+    )
+    if marlin:
+        enabled = bool(
+            torch.cuda.is_available() and torch.cuda.get_device_capability() == (9, 0)
+        )
+        logger.info(
+            "Muse Spark LayerNorm SP %s for Marlin prefill: requires SM90, BF16, "
+            "NVFP4 and matching TP/EP; row threshold %d.",
+            "on" if enabled else "off (unsupported device)",
+            MARLIN_SP_MIN_TOKENS,
+        )
+    get_flags().sp.marlin = marlin and enabled
+    get_flags().sp.enabled = enabled
 
 
 def layernorm_sp_enabled() -> bool:
     return get_flags().sp.enabled
 
 
-def runs_sp(forward_mode) -> bool:
+def runs_sp(forward_mode, num_tokens: Optional[int] = None) -> bool:
     """Whether this forward runs SP: an enabled model, prefill only.
+
+    Marlin uses the input shape, including any graph-bucket padding. Callers
+    in the eager tail must use the same static batch length as the body.
 
     Code outside the CUDA-graph-captured region must use this and not
     ``get_forward().sp_active``: Python writes made inside that region do not
@@ -82,7 +107,14 @@ def runs_sp(forward_mode) -> bool:
     """
     from sglang.srt.model_executor.forward_batch_info import ForwardMode
 
-    return layernorm_sp_enabled() and forward_mode == ForwardMode.EXTEND
+    return (
+        layernorm_sp_enabled()
+        and forward_mode == ForwardMode.EXTEND
+        and (
+            not get_flags().sp.marlin
+            or (num_tokens is not None and num_tokens >= MARLIN_SP_MIN_TOKENS)
+        )
+    )
 
 
 class _SPForwardState:
@@ -156,7 +188,7 @@ def maybe_exit_gather(
     and the predicate from ``runs_sp``, so this stays correct on CUDA graph
     replay, where the writes made inside the captured region do not re-execute.
     """
-    if not runs_sp(forward_mode) or input_ids is None:
+    if input_ids is None or not runs_sp(forward_mode, input_ids.shape[0]):
         return hidden_states, hidden_states_before_norm
     num_tokens = input_ids.shape[0]
     hidden_states = sp_exit_gather(hidden_states, num_tokens=num_tokens)
@@ -187,12 +219,14 @@ except Exception:
 def sp_fused_matmul_eligible(linear) -> bool:
     """Whether the selected fused matmul+collective path applies.
 
-    Muse Spark selects CUTLASS; other models keep the Torch symmetric-memory
-    path. Both require an unquantized, bias-free bf16/fp16 linear. The decision
+    Blackwell Muse Spark selects CUTLASS; other models keep the Torch symmetric-
+    memory path. Marlin uses separate matrix products and collectives. Fused
+    paths require an unquantized, bias-free bf16/fp16 linear. The decision
     depends only on static layer properties and is identical across TP ranks.
     """
     if (
-        not (_HAS_TORCH_SYMM_MEM_FUSED or getattr(linear, "_sp_use_cutlass", False))
+        get_flags().sp.marlin
+        or not (_HAS_TORCH_SYMM_MEM_FUSED or getattr(linear, "_sp_use_cutlass", False))
         or linear.bias is not None
     ):
         return False
