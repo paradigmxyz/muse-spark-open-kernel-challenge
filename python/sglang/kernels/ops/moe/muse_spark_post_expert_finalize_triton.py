@@ -1,10 +1,25 @@
+import os
 from typing import Optional
 
 import torch
 import triton
 import triton.language as tl
 
-_MIN_TOKENS_FOR_FUSED = 32
+# Stock SGLang keeps the eager fallback below 32 tokens. The kernel below is
+# per-token (its grid is (tokens,)) and masks slot_expert_ids < 0 itself, so it
+# is correct at any token count. Default to always fusing; set
+# OKC_FINALIZE_FUSE_MIN=32 to restore stock behaviour without a rebuild.
+_DEFAULT_MIN_TOKENS_FOR_FUSED = 1
+
+
+def _read_min_tokens_for_fused() -> int:
+    try:
+        return max(int(os.environ.get("OKC_FINALIZE_FUSE_MIN", "")), 1)
+    except ValueError:
+        return _DEFAULT_MIN_TOKENS_FOR_FUSED
+
+
+_MIN_TOKENS_FOR_FUSED = _read_min_tokens_for_fused()
 
 
 @triton.jit

@@ -79,6 +79,11 @@ from sglang.srt.layers.muse_spark.muse_spark_layers import (
     MuseSpark1xRMSNormWithInputScale,
     QKVOGateParallelLinear,
 )
+from sglang.srt.layers.muse_spark.muse_spark_moe_glue import (
+    OKC_MOE_GLUE as _OKC_MOE_GLUE,
+    routing_local_expert_mapping as _okc_routing_local_expert_mapping,
+    want_packed_topk as _okc_want_packed_topk,
+)
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.quantization.unquant import bf16_gemm_dispatch
 from sglang.srt.layers.quantization.utils import is_layer_skipped
@@ -613,6 +618,16 @@ class MuseSpark1xMoE(nn.Module):
         self.finalize_ar_workspace = None
         self.unpool_gather_boundary: Optional[FusedPostNormResidualPreNorm] = None
         self.side_stream = None
+        # Install the router's global->local map once at init so the kernel
+        # emits local ids directly.  _routing_op() rebuilds the op when
+        # Module._apply (.to()/.cuda()) swaps the bias buffer, and
+        # _forward_experts() refreshes the map when a consumer (the
+        # routed-experts capturer or the SP dispatcher) needs global ids.
+        self._routing_op().set_local_expert_mapping(
+            self.experts._expert_map
+            if _OKC_MOE_GLUE and getattr(self.experts, "use_marlin", False)
+            else None
+        )
 
     def set_sp_dispatcher(self, dispatcher) -> None:
         """Bind the model-scoped FlashInfer A2A workspace to this MoE layer."""
@@ -636,7 +651,7 @@ class MuseSpark1xMoE(nn.Module):
     def _routing_op(self) -> FusedMuseSparkRouting:
         """The fused router: sigmoid, biased top-k, gather, renormalise, scale.
 
-        Built lazily and rebound if ``expert_bias`` is replaced, because
+        Built at MoE init and rebound if ``expert_bias`` is replaced, because
         ``Module._apply`` (``.to()``, ``.cuda()``) swaps the buffer for a new
         tensor and the op holds a direct reference to it.
         """
@@ -823,6 +838,20 @@ class MuseSpark1xMoE(nn.Module):
             prepared_input = self.experts.prepare_input(
                 expert_input, self.pre_expert_norm
             )
+        capturer = get_global_experts_capturer()
+        use_marlin = getattr(self.experts, "use_marlin", False)
+        routing_op = self._routing_op()
+        # Let the router emit local ids only when every consumer of topk_ids
+        # this forward expects them; the capturer and the SP dispatcher need
+        # global ids and keep the stock gather path.
+        routing_map = _okc_routing_local_expert_mapping(
+            getattr(self.experts, "_expert_map", None),
+            use_marlin=use_marlin,
+            sp_enabled=layernorm_sp.layernorm_sp_enabled(),
+            capturer_active=capturer is not None,
+        )
+        if routing_op.local_expert_mapping is not routing_map:
+            routing_op.set_local_expert_mapping(routing_map)
         with (
             torch.cuda.stream(side_stream)
             if use_side_stream
@@ -833,9 +862,15 @@ class MuseSpark1xMoE(nn.Module):
                 if use_split2
                 else self.gate(router_input)
             )
-            topk_scores, topk_ids, packed_topk_ids = self._routing_op()(
-                None, router_logits, self.top_k, True, want_packed=True
+            want_packed = _okc_want_packed_topk(use_marlin)
+            routing_out = routing_op(
+                None, router_logits, self.top_k, True, want_packed=want_packed
             )
+            if want_packed:
+                topk_scores, topk_ids, packed_topk_ids = routing_out
+            else:
+                topk_scores, topk_ids = routing_out
+                packed_topk_ids = None
         if use_side_stream:
             main_stream.wait_stream(side_stream)
         if use_side_stream and not torch.cuda.is_current_stream_capturing():
@@ -848,7 +883,7 @@ class MuseSpark1xMoE(nn.Module):
                 if tensor is not None:
                     tensor.record_stream(main_stream)
 
-        if (capturer := get_global_experts_capturer()) is not None:
+        if capturer is not None:
             # Capture on main after the router join, in full unpadded token order.
             # SP experts below still consume the local ids.
             capture_topk_ids = topk_ids
@@ -870,6 +905,7 @@ class MuseSpark1xMoE(nn.Module):
                 pre_expert_norm=self.pre_expert_norm,
                 prepared_input=prepared_input,
                 packed_topk_ids=packed_topk_ids,
+                topk_ids_are_local=routing_map is not None,
                 ar_workspace=ar_workspace,
             )
         else:
