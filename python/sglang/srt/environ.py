@@ -2026,6 +2026,12 @@ class Envs:
     SGLANG_ENABLE_MUSE_SPARK_FINALIZE_AR = EnvBool(True)
     # Fuse the unpooler all-gather into the FFN-boundary norm-residual kernel.
     SGLANG_ENABLE_MUSE_SPARK_AG_NORM_FUSION = EnvBool(True)
+    # Serve routed experts of up to 256 tokens from the Marlin tensors with the MK kernels (moe/muse_mk_moe.py); off = stock Marlin MoE.
+    SGLANG_MUSE_MK_MOE = EnvBool(True)
+    # Serve the dense BF16 projections selected by SGLANG_MUSE_PROJ_MK_KINDS, of up to 256 tokens with the public compressed-weight kernels (layers/muse_proj_mk.py); off = stock.
+    SGLANG_MUSE_PROJ_MK = EnvBool(True)
+    # Comma-separated projection kinds served by those kernels (qkv_gate, o, pooler, unpooler, router); the default keeps the extra GPU memory small.
+    SGLANG_MUSE_PROJ_MK_KINDS = EnvStr("router")
     SGLANG_USE_CUSTOM_ROUTER_SUM = EnvBoolWithAlias(
         False, deprecated_name="SGLANG_USE_TRITON_ROUTER_SUM"
     )
