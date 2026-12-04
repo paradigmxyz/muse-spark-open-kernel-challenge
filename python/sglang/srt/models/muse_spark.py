@@ -104,6 +104,41 @@ _is_cpu = is_cpu()
 
 logger = logging.getLogger(__name__)
 
+# The two expert adapters are replicated on every TP rank. Above this many
+# tokens (chunked prefill, not verify batches) each rank computes one output
+# slice and the pieces are gathered, which removes tp_size-1 redundant GEMMs.
+_ADAPTER_SHARD_MIN_TOKENS = 512
+
+def _pf_moe_layer_ok(moe, exp, pf) -> bool:
+    """Preconditions for the fused expert kernel on one layer, this rank only."""
+    if not bool(getattr(exp, "use_marlin", False)):
+        return False
+    # prepare_serving reads both norm weights; a missing one would raise after
+    # earlier layers were already ported, so refuse the whole build here.
+    if exp.post_expert_norm is None or getattr(exp.post_expert_norm, "weight", None) is None:
+        return False
+    if getattr(moe, "pre_expert_norm", None) is None or getattr(
+        moe.pre_expert_norm, "weight", None
+    ) is None:
+        return False
+    if not pf.supported(
+        exp.gate_up_proj.data,
+        exp.gate_up_proj_weight_scale.data,
+        exp.gate_up_proj_weight_scale_2.data,
+        exp.down_proj.data,
+        exp.down_proj_weight_scale.data,
+        exp.down_proj_weight_scale_2.data,
+        exp.hidden_size,
+        int(getattr(exp, "top_k", 8)),
+        exp.num_local_experts,
+    ):
+        return False
+    return bool(pf.PRMT_SCALES) and bool(
+        pf._scales_prmt_exact(
+            exp.gate_up_proj_weight_scale.data, exp.down_proj_weight_scale.data
+        )
+    )
+
 # FusedMoE shard ids that expert weight loaders expect per checkpoint projection.
 _EXPERT_SHARD_IDS = {"gate_proj": "w1", "up_proj": "w3", "down_proj": "w2"}
 
@@ -712,6 +747,25 @@ class MuseSpark1xMoE(nn.Module):
         )
         return self._reduce_and_unpool(output, already_reduced=ar_workspace is not None)
 
+    def _shard_adapter_gemm(
+        self, x: torch.Tensor, weight: torch.Tensor
+    ) -> torch.Tensor:
+        """Column-shard a replicated expert adapter across TP, then gather.
+
+        ``pre_expert_proj`` and ``post_expert_proj`` exist in full on every
+        rank, so each rank recomputes the same GEMM. Computing one output slice
+        per rank and gathering the pieces leaves every rank with the same input
+        for 1/tp of the work. Only used for prefill-sized batches: at verify
+        sizes the extra collective costs more than the FLOPs it saves.
+        """
+        from sglang.srt.distributed.parallel_state import get_tp_group
+
+        tp = get_tp_group()
+        shard = weight.shape[0] // tp.world_size
+        start = tp.rank_in_group * shard
+        y = F.linear(x, weight[start : start + shard])
+        return tp.all_gather(y, -1)
+
     def _reduce_and_unpool(
         self, output: torch.Tensor, *, already_reduced: bool = False
     ) -> torch.Tensor:
@@ -735,7 +789,17 @@ class MuseSpark1xMoE(nn.Module):
                 if self._defers_unpool_gather(comm, output.shape[0]):
                     return gemm_local(comm, output, self.post_expert_proj.weight)
                 return gemm_ag(comm, output, self.post_expert_proj.weight)
-            output = bf16_gemm_dispatch(output, self.post_expert_proj.weight, None)
+            if (
+                self.tp_size > 1
+                and output.shape[0] >= _ADAPTER_SHARD_MIN_TOKENS
+                and self.post_expert_proj.weight.shape[0] % self.tp_size == 0
+                and not getattr(get_forward(), "sp_active", False)
+            ):
+                output = self._shard_adapter_gemm(output, self.post_expert_proj.weight)
+            else:
+                output = bf16_gemm_dispatch(
+                    output, self.post_expert_proj.weight, None
+                )
         return output
 
     def _defers_unpool_gather(self, comm, num_tokens: int) -> bool:
@@ -815,6 +879,15 @@ class MuseSpark1xMoE(nn.Module):
                 and gemm_ag_supported(comm, hidden_states, self.pre_expert_proj.weight)
             ):
                 expert_input = gemm_ag(comm, hidden_states, self.pre_expert_proj.weight)
+            elif (
+                not sp_active
+                and self.tp_size > 1
+                and hidden_states.shape[0] >= _ADAPTER_SHARD_MIN_TOKENS
+                and self.pre_expert_proj.weight.shape[0] % self.tp_size == 0
+            ):
+                expert_input = self._shard_adapter_gemm(
+                    hidden_states, self.pre_expert_proj.weight
+                )
             else:
                 expert_input = bf16_gemm_dispatch(
                     hidden_states, self.pre_expert_proj.weight, None
@@ -1635,6 +1708,106 @@ class MuseSparkTextForCausalLM(nn.Module):
                 and not self.int4_checkpoint
             ):
                 module.experts.prepare_trtllm_weights(module.experts.post_expert_norm)
+        try:
+            self._maybe_enable_moe_wgs_port()
+        except Exception:
+            # Never let the optional kernel take the server down: any problem
+            # here leaves the stock Marlin expert path in place.
+            logger.exception("Muse fused MoE setup failed; keeping stock Marlin.")
+
+    def _maybe_enable_moe_wgs_port(self) -> None:
+        """Route the MoE experts through the fused persistent NVFP4 kernel.
+
+        The kernel keeps one packed copy of each layer's local experts and
+        owns every token count (verify batches and chunked prefill), so the
+        Marlin layout is dropped: keeping both layouts would double the expert
+        weights and the rule allows 2 GB more per GPU.
+        """
+        from sglang.srt.distributed.parallel_state import get_tp_group
+        from sglang.srt.utils.common import get_device_capability
+
+        if get_device_capability()[0] < 9:
+            return
+        from sglang.kernels.ops.moe import muse_spark_moe_pf as pf
+
+        ok = 0
+        dev = None
+        try:
+            layers = [
+                layer
+                for layer in self.model.language_model.layers
+                if layer.is_moe_layer
+                and isinstance(layer.mlp.experts, MuseSpark1xFp4Experts)
+            ]
+            # Every check up to the collective below must run on every rank: an
+            # early return on one rank would leave the others in the all-reduce.
+            if not layers:
+                return
+            experts = [layer.mlp.experts for layer in layers]
+            dev = experts[0].gate_up_proj.device
+            ok = int(all(_pf_moe_layer_ok(layer.mlp, exp, pf) for layer, exp in zip(layers, experts)))
+        except Exception:
+            logger.exception("Muse fused MoE probe failed; keeping stock Marlin.")
+            ok = 0
+        if dev is None:
+            dev = torch.device("cuda", torch.cuda.current_device())
+        try:
+            flag = torch.tensor([ok], dtype=torch.int32, device=dev)
+            torch.distributed.all_reduce(
+                flag,
+                op=torch.distributed.ReduceOp.MIN,
+                group=get_tp_group().device_group,
+            )
+            ok = int(flag.item())
+        except Exception:
+            logger.exception("Muse fused MoE gate failed; keeping stock Marlin.")
+            return
+        if not ok:
+            logger.info(
+                "Muse fused MoE disabled by the load-time gate; keeping stock Marlin."
+            )
+            return
+        for layer, exp in zip(layers, experts):
+            st = pf.prepare_serving(
+                exp.gate_up_proj.data,
+                exp.gate_up_proj_weight_scale.data,
+                exp.gate_up_proj_weight_scale_2.data,
+                exp.down_proj.data,
+                exp.down_proj_weight_scale.data,
+                exp.down_proj_weight_scale_2.data,
+                layer.mlp.pre_expert_norm.weight.data,
+                exp.post_expert_norm.weight.data,
+                exp.local_expert_offset,
+            )
+            exp._port_state = st
+            exp._port_module = pf
+            exp._moe_wgs_port_active = True
+            # The packed slabs are the only copy of these weights now; the raw
+            # and Marlin tensors are same-size dead segments the caching
+            # allocator will not coalesce, so drop them before the next layer.
+            for name in (
+                "gate_up_proj",
+                "gate_up_proj_weight_scale",
+                "gate_up_proj_weight_scale_2",
+                "down_proj",
+                "down_proj_weight_scale",
+                "down_proj_weight_scale_2",
+                "w13_weight",
+                "w13_weight_scale",
+                "w13_weight_scale_2",
+                "w2_weight",
+                "w2_weight_scale",
+                "w2_weight_scale_2",
+            ):
+                t = getattr(exp, name, None)
+                if t is not None:
+                    t.data = torch.empty(0, dtype=t.dtype, device=t.device)
+            torch.cuda.empty_cache()
+        logger.info(
+            "Muse fused MoE active: %d layers run one persistent expert kernel",
+            len(layers),
+        )
+
 
 
 __all__ = [
