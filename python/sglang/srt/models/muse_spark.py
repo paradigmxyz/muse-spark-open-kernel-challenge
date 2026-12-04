@@ -53,6 +53,8 @@ from sglang.srt.layers.aux_hidden_states import pack_aux_hidden_states
 from sglang.srt.layers.communication.muse_spark_gemm_ag import (
     gemm_ag,
     gemm_local,
+    gemm_token_split,
+    gemm_token_split_supported,
     reserve_projection_workspace,
 )
 from sglang.srt.layers.cp.utils import is_cp_active
@@ -735,8 +737,22 @@ class MuseSpark1xMoE(nn.Module):
                 if self._defers_unpool_gather(comm, output.shape[0]):
                     return gemm_local(comm, output, self.post_expert_proj.weight)
                 return gemm_ag(comm, output, self.post_expert_proj.weight)
+            group = self._token_split_group(output, self.post_expert_proj.weight)
+            if group is not None:
+                return gemm_token_split(group, output, self.post_expert_proj.weight)
             output = bf16_gemm_dispatch(output, self.post_expert_proj.weight, None)
         return output
+
+    def _token_split_group(self, x: torch.Tensor, weight: torch.Tensor):
+        """The TP group to split a replicated projection's rows over, or None."""
+        if (
+            self.tp_size <= 1
+            or getattr(get_forward(), "sp_active", False)
+            or is_dp_attention_enabled()
+        ):
+            return None
+        group = get_parallel().tp_group
+        return group if gemm_token_split_supported(group, x, weight) else None
 
     def _defers_unpool_gather(self, comm, num_tokens: int) -> bool:
         boundary = self.unpool_gather_boundary
@@ -815,6 +831,14 @@ class MuseSpark1xMoE(nn.Module):
                 and gemm_ag_supported(comm, hidden_states, self.pre_expert_proj.weight)
             ):
                 expert_input = gemm_ag(comm, hidden_states, self.pre_expert_proj.weight)
+            elif (
+                group := self._token_split_group(
+                    hidden_states, self.pre_expert_proj.weight
+                )
+            ) is not None:
+                expert_input = gemm_token_split(
+                    group, hidden_states, self.pre_expert_proj.weight
+                )
             else:
                 expert_input = bf16_gemm_dispatch(
                     hidden_states, self.pre_expert_proj.weight, None
