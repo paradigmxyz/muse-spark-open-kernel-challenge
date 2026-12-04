@@ -22,6 +22,7 @@ from sglang.kernels.jit.utils import (
     load_jit,
     make_cpp_args,
 )
+from sglang.srt.environ import envs
 
 if TYPE_CHECKING:
     from tvm_ffi.module import Module
@@ -32,7 +33,23 @@ if TYPE_CHECKING:
 
 SMALL_PROJECTION_MAX_TOKENS = 8
 MAX_TOKENS = 512
+# Arbitrary until measured; set it to the SM90 M where split + all-gather stops beating
+# the full replicated GEMM.
+SM90_PROJECTION_MAX_TOKENS = 256
 _VEC = 8
+
+
+def projection_gather_max_tokens(device: Optional[torch.device] = None) -> int:
+    """Largest M at which a 4096/8192-wide projection is column-sliced and gathered."""
+    capability = torch.cuda.get_device_capability(device)
+    if capability == (10, 3):
+        return MAX_TOKENS
+    if (
+        capability == (9, 0)
+        and envs.SGLANG_ENABLE_MUSE_SPARK_SM90_PROJECTION_GATHER.get()
+    ):
+        return SM90_PROJECTION_MAX_TOKENS
+    return SMALL_PROJECTION_MAX_TOKENS
 
 
 @cache_once
@@ -72,7 +89,7 @@ def gemm_ag_supported(
             or (
                 comm.world_size in (4, 8)
                 and n in (4096, 8192)
-                and torch.cuda.get_device_capability(x.device) == (10, 3)
+                and m <= projection_gather_max_tokens(x.device)
             )
         )
         and weight.shape[1] == k

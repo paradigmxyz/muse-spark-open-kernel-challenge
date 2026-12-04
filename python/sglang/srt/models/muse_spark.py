@@ -21,7 +21,9 @@ from torch import nn
 
 from sglang.kernels.ops.attention.muse_spark_qk_norm_rope_store import FusedQKNorm
 from sglang.kernels.ops.communication.muse_spark_all_gather import (
+    SMALL_PROJECTION_MAX_TOKENS,
     gemm_ag_supported,
+    projection_gather_max_tokens,
 )
 from sglang.kernels.ops.communication.muse_spark_all_gather_norm_residual import (
     all_gather_norm_residual,
@@ -374,21 +376,33 @@ class MuseSpark1xAttention(nn.Module):
         # path, whose attention-backend cache writer supports these strides.
         if get_memory().enable_unified_memory:
             return None
+        # Prefill excluded: the fused store segfaults at breakable prefill replay.
+        if not (
+            forward_batch.forward_mode.is_decode()
+            or forward_batch.forward_mode.is_target_verify()
+        ):
+            return None
         backend = get_attn_backend()
+        if not isinstance(backend, TRTLLMHAAttnBackend):
+            buffers = backend.get_fused_kv_write_buffers(
+                self.attn, forward_batch, allow_fp8_e4m3=True
+            )
+            if buffers is None:
+                return None
+            k_cache, v_cache, cache_loc = buffers
+            return (
+                k_cache.view(k_cache.shape[0], -1),
+                v_cache.view(v_cache.shape[0], -1),
+                cache_loc,
+            )
         pool = get_token_to_kv_pool()
         if not (
-            isinstance(backend, TRTLLMHAAttnBackend)
-            and backend.data_type in (torch.bfloat16, torch.float8_e4m3fn)
+            backend.data_type in (torch.bfloat16, torch.float8_e4m3fn)
             and pool.dtype == backend.data_type
             and (pool.dtype == torch.bfloat16 or not backend.is_xqa_impl)
             and self.attn.k_scale is None
             and self.attn.v_scale is None
             and forward_batch.dcp_kv_mask is None
-            # Prefill excluded: the fused store segfaults at breakable prefill replay.
-            and (
-                forward_batch.forward_mode.is_decode()
-                or forward_batch.forward_mode.is_target_verify()
-            )
             and not is_cp_active(forward_batch)
         ):
             return None
@@ -543,16 +557,25 @@ class MuseSpark1xMoE(nn.Module):
         else:
             self.pre_expert_proj = None
             self.post_expert_proj = None
+        gather_max_tokens = (
+            projection_gather_max_tokens()
+            if torch.cuda.is_available()
+            else SMALL_PROJECTION_MAX_TOKENS
+        )
         if (
             self.pre_expert_proj is not None
             and self.tp_size in (4, 8)
-            and torch.cuda.is_available()
-            and torch.cuda.get_device_capability() == (10, 3)
+            and gather_max_tokens > SMALL_PROJECTION_MAX_TOKENS
         ):
+            # Up to SMALL_PROJECTION_MAX_TOKENS fits the default push slot.
             ca_comm = get_parallel().tp_group.ca_comm
             reserve_projection_workspace(
-                ca_comm, max(self.expert_hidden_size, self.hidden_size)
+                ca_comm,
+                max(self.expert_hidden_size, self.hidden_size),
+                gather_max_tokens,
             )
+        # Slice the pooler only where larger projections are sliced too (SM 10.3, SM90).
+        self.pooler_gather_arch = gather_max_tokens > SMALL_PROJECTION_MAX_TOKENS
         self.pre_expert_norm = MuseSpark1xRMSNorm(
             self.expert_hidden_size,
             eps=config.rms_norm_eps,
@@ -811,7 +834,7 @@ class MuseSpark1xMoE(nn.Module):
             if (
                 self.tp_size in (4, 8)
                 and not sp_active
-                and torch.cuda.get_device_capability(hidden_states.device) == (10, 3)
+                and self.pooler_gather_arch
                 and gemm_ag_supported(comm, hidden_states, self.pre_expert_proj.weight)
             ):
                 expert_input = gemm_ag(comm, hidden_states, self.pre_expert_proj.weight)

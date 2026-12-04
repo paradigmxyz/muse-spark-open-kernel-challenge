@@ -1438,9 +1438,21 @@ class FlashAttentionBackend(AttentionBackend):
             k_rope = k_rope.to(self.kv_cache_dtype) if k_rope is not None else None
         return q, q_rope, k_rope, k_descale, v_descale
 
-    def get_fused_kv_write_buffers(self, layer, forward_batch):
+    def get_fused_kv_write_buffers(
+        self, layer, forward_batch, *, allow_fp8_e4m3: bool = False
+    ):
+        # set_kv_buffer divides by k_scale/v_scale before its cast; a fused
+        # writer stores unscaled values, so a scaled FP8 cache stays on that path.
+        # FA4 extend keeps a BF16 query over an FP8 cache, unlike FA3.
+        fp8_ok = (
+            allow_fp8_e4m3
+            and self.fa_impl_ver == 3
+            and self.kv_cache_dtype == torch.float8_e4m3fn
+            and layer.k_scale is None
+            and layer.v_scale is None
+        )
         if (
-            self.kv_cache_dtype != torch.bfloat16
+            (self.kv_cache_dtype != torch.bfloat16 and not fp8_ok)
             or self.use_mla
             or layer.is_cross_attention
             or self.kv_index_translator.is_translating
