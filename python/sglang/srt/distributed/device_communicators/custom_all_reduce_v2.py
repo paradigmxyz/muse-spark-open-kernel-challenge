@@ -122,7 +122,7 @@ class CustomAllReduceV2:
         :param max_size: direction-agnostic memory cap. Each workspace is
                          sized to what the tuned config wants, clipped to
                          this bound. Defaults to
-                         ``SGLANG_CUSTOM_ALL_REDUCE_V2_MAX_SIZE_KB`` (16 MB).
+                         ``SGLANG_CUSTOM_ALL_REDUCE_V2_MAX_SIZE_KB`` (128 MB).
         :param max_pull_size: explicit pull buffer size; overrides both
                               the tuned size and ``max_size``. ``0`` builds a
                               push-only instance.

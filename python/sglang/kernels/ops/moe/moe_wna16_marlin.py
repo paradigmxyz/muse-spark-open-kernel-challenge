@@ -40,9 +40,56 @@ def _jit_moe_wna16_marlin_module(
             (
                 "moe_wna16_marlin_gemm",
                 f"moe_wna16_marlin_gemm<{args}>",
-            )
+            ),
+            (
+                "moe_wna16_marlin_launch_config",
+                f"moe_wna16_marlin_launch_config<{args}>",
+            ),
         ],
     )
+
+
+def moe_wna16_marlin_launch_config(
+    dtype: torch.dtype,
+    device: torch.device,
+    *,
+    moe_block_size: int,
+    top_k: int,
+    is_ep: bool,
+    b_q_type: ScalarType,
+    size_m: int,
+    size_n: int,
+    size_k: int,
+    group_size: int,
+    is_k_full: bool = True,
+    expert_ids_are_sorted: bool = False,
+    has_inactive_prefix_count: bool = False,
+) -> tuple[int, int, int, int]:
+    """(thread_k, thread_n, threads per block, thread blocks) of the matching
+    ``moe_wna16_marlin_gemm`` call without bias, act_order or zero points."""
+    module = _jit_moe_wna16_marlin_module(
+        dtype,
+        is_ep,
+        False,
+        expert_ids_are_sorted and not is_ep,
+        False,
+        has_inactive_prefix_count and expert_ids_are_sorted and not is_ep,
+    )
+    config = torch.empty(4, dtype=torch.int32)
+    module.moe_wna16_marlin_launch_config(
+        config,
+        torch.cuda.current_device() if device.index is None else device.index,
+        moe_block_size,
+        top_k,
+        b_q_type.id,
+        size_m,
+        size_n,
+        size_k,
+        group_size,
+        is_k_full,
+    )
+    thread_k, thread_n, num_threads, thread_blocks = config.tolist()
+    return thread_k, thread_n, num_threads, thread_blocks
 
 
 def _or_empty(

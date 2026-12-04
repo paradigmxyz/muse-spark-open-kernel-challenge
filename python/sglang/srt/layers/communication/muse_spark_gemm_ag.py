@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Optional
 import torch
 
 from sglang.kernels.ops.communication.muse_spark_all_gather import (
+    HOPPER_PREFILL_MAX_TOKENS,
     MAX_TOKENS,
     all_gather,
 )
@@ -35,14 +36,19 @@ def reserve_projection_workspace(comm: Optional[CustomAllReduceV2], n: int) -> N
         CustomAllReduceV2,
     )
 
-    if (
+    if not (
         isinstance(comm, CustomAllReduceV2)
         and not comm.disabled
         and comm.has_multicast
-        and comm.world_size in (4, 8)
         and n in (4096, 8192)
     ):
+        return
+    capability = torch.cuda.get_device_capability(comm.device)
+    if capability == (10, 3) and comm.world_size in (4, 8):
         comm.reserve_push_capacity(MAX_TOKENS * n * 2)
+    elif capability[0] == 9 and comm.world_size == 8:
+        # A phase half (world slots) holds the gathered rows of a whole prefill batch.
+        comm.reserve_push_capacity(HOPPER_PREFILL_MAX_TOKENS * n * 2 // comm.world_size)
 
 
 def gemm_local(

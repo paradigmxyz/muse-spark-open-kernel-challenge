@@ -1169,4 +1169,67 @@ void moe_wna16_marlin_gemm(
           is_zp_float);
 }
 
+/**
+ * \brief The launch moe_wna16_marlin_gemm picks for a problem without act_order or zero points.
+ *
+ * Its K and N tiles and its number of thread blocks fix how the FP32 sums are grouped.
+ *
+ * \param config int32 [4] on the host: thread_k, thread_n, threads per block, thread blocks.
+ */
+template <
+    typename scalar_t,
+    bool kIsEP,
+    bool kHasBias,
+    bool kExpertIdsAreSorted,
+    bool kZeroInactiveOutput,
+    bool kHasInactivePrefixCount>
+void moe_wna16_marlin_launch_config(
+    tvm::ffi::TensorView config,
+    int64_t device_id,
+    int64_t moe_block_size,
+    int64_t top_k,
+    int64_t b_q_type_id,
+    int64_t size_m,
+    int64_t size_n,
+    int64_t size_k,
+    int64_t group_size,
+    bool is_k_full) {
+  using namespace host;
+
+  TensorMatcher({4}).with_dtype<int32_t>().with_device<kDLCPU>().verify(config);
+  const int dev = static_cast<int>(device_id);
+  int sms = 0;
+  int max_shared_mem = 0;
+  RuntimeDeviceCheck(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev));
+  RuntimeDeviceCheck(cudaDeviceGetAttribute(&max_shared_mem, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev));
+  const ScalarType q_type = ScalarType::from_id(b_q_type_id);
+  const device::marlin_moe::exec_config_t exec_cfg = device::marlin_moe::determine_exec_config<
+      scalar_t,
+      kIsEP,
+      kHasBias,
+      kExpertIdsAreSorted,
+      kZeroInactiveOutput,
+      kHasInactivePrefixCount>(
+      q_type,
+      static_cast<int>(size_m),
+      static_cast<int>(size_n),
+      static_cast<int>(size_k),
+      static_cast<int>(top_k),
+      (static_cast<int>(moe_block_size) + 15) / 16,
+      moe_block_size == 8,
+      q_type.size_bits(),
+      static_cast<int>(group_size),
+      /*has_act_order=*/false,
+      is_k_full,
+      /*has_zp=*/false,
+      /*is_zp_float=*/false,
+      max_shared_mem,
+      sms);
+  auto* out = static_cast<int32_t*>(config.data_ptr());
+  out[0] = exec_cfg.tb_cfg.thread_k;
+  out[1] = exec_cfg.tb_cfg.thread_n;
+  out[2] = exec_cfg.tb_cfg.num_threads;
+  out[3] = sms * exec_cfg.blocks_per_sm;
+}
+
 }  // namespace sglang
