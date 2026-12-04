@@ -82,16 +82,20 @@ def moe_wna16_marlin_gemm(
     expert_ids_are_sorted: bool = False,
     zero_inactive_output: bool = False,
     has_inactive_prefix_count: bool = False,
+    *,
+    allow_sorted_ep: bool = False,
 ) -> torch.Tensor:
     """Project routes, preserving inactive rows in a caller-provided output.
 
     Inactive rows are zero when this function allocates the output. With
     ``zero_inactive_output=True``, the GEMM also zeros caller-owned rows present
     in inactive routing blocks; omitted routes remain untouched.
-    ``expert_ids_are_sorted`` certifies ascending block expert IDs within the
-    padded token count, with any -1 blocks first. Unused tail entries are ignored.
-    Leave it false after remapping that can produce scattered inactive blocks.
-    The sorted specialization is only used without expert parallelism.
+    ``expert_ids_are_sorted`` certifies that the used block expert IDs have
+    a contiguous -1 prefix followed by nondecreasing valid local expert IDs,
+    including under expert parallelism. Unused tail entries are ignored.
+    Leave it false if remapping can invalidate this ordering.
+    ``allow_sorted_ep`` opts into using this promise under expert parallelism;
+    by default, EP retains the generic specialization even for sorted IDs.
     ``has_inactive_prefix_count`` additionally certifies that a supporting
     producer wrote an aligned int32 pair ``[padded_tokens, inactive_blocks]``
     for these tables and this block size. It is ignored outside sorted non-EP.
@@ -168,7 +172,7 @@ def moe_wna16_marlin_gemm(
         a.dtype,
         is_ep,
         has_bias,
-        expert_ids_are_sorted and not is_ep,
+        expert_ids_are_sorted and (not is_ep or allow_sorted_ep),
         zero_inactive_output,
         has_inactive_prefix_count and expert_ids_are_sorted and not is_ep,
     )

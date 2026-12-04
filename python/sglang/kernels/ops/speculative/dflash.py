@@ -294,6 +294,15 @@ def _selector_walk_kernel(
         previous = index
 
 
+def _validate_selector_output(out, *, shape, dtype, device, name):
+    if out is None:
+        return
+    if tuple(out.shape) != shape or out.dtype != dtype or out.device != device:
+        raise ValueError(f"{name} must have shape {shape}, dtype {dtype}, device {device}")
+    if not out.is_contiguous():
+        raise ValueError(f"{name} must be contiguous")
+
+
 def selector_walk_triton(
     *,
     candidate_ids,
@@ -301,12 +310,27 @@ def selector_walk_triton(
     uniforms,
     temperatures,
     greedy_mask,
+    tokens_out=None,
+    q_rows_out=None,
 ):
+    """Walk into optional contiguous outputs, disjoint from inputs and each other."""
     batch, slots, top_k = candidate_ids.shape
-    tokens = torch.empty((batch, slots), dtype=torch.int64, device=scores.device)
-    q_rows = torch.empty(
-        (batch, slots, top_k), dtype=torch.float32, device=scores.device
+    _validate_selector_output(
+        tokens_out, shape=(batch, slots), dtype=torch.int64,
+        device=scores.device, name="tokens_out",
     )
+    _validate_selector_output(
+        q_rows_out, shape=(batch, slots, top_k), dtype=torch.float32,
+        device=scores.device, name="q_rows_out",
+    )
+    tokens = tokens_out
+    if tokens is None:
+        tokens = torch.empty((batch, slots), dtype=torch.int64, device=scores.device)
+    q_rows = q_rows_out
+    if q_rows is None:
+        q_rows = torch.empty(
+            (batch, slots, top_k), dtype=torch.float32, device=scores.device
+        )
     _selector_walk_kernel[(batch,)](
         scores.contiguous(),
         candidate_ids.contiguous(),

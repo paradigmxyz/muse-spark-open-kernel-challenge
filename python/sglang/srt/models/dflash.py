@@ -12,7 +12,10 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from sglang.kernels.ops.speculative.dflash import selector_walk_triton
+from sglang.kernels.ops.speculative.dflash import (
+    _validate_selector_output,
+    selector_walk_triton,
+)
 from sglang.kernels.ops.speculative.lilicorr import lilicorr_topk_lse
 from sglang.srt.configs.draft_parallel import DraftParallelSpec, DraftTPExecution
 from sglang.srt.configs.laguna import normalize_gating
@@ -1207,10 +1210,13 @@ class CandidateSelector(nn.Module):
         uniforms: torch.Tensor,
         temperatures: torch.Tensor,
         greedy_mask: torch.Tensor,
+        tokens_out: Optional[torch.Tensor] = None,
+        q_rows_out: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """Walk one path, with q over the K candidates for the verify. greedy_mask
         rows take the argmax, selected rather than branched, so one captured graph
-        serves greedy and sampling batches alike."""
+        serves greedy and sampling batches alike. Optional outputs must be
+        contiguous and disjoint from inputs and each other."""
         if scores.is_cuda:
             return selector_walk_triton(
                 candidate_ids=candidate_ids,
@@ -1218,7 +1224,18 @@ class CandidateSelector(nn.Module):
                 uniforms=uniforms,
                 temperatures=temperatures,
                 greedy_mask=greedy_mask,
+                tokens_out=tokens_out,
+                q_rows_out=q_rows_out,
             )
+        batch, slots, candidate_k = candidate_ids.shape
+        _validate_selector_output(
+            tokens_out, shape=(batch, slots), dtype=torch.int64,
+            device=scores.device, name="tokens_out",
+        )
+        _validate_selector_output(
+            q_rows_out, shape=(batch, slots, candidate_k), dtype=torch.float32,
+            device=scores.device, name="q_rows_out",
+        )
         top_k = self.top_k
         temps = temperatures.view(-1, 1)
         initial_probs = torch.softmax(scores[:, 0, 0].float() / temps, dim=-1)
@@ -1258,6 +1275,12 @@ class CandidateSelector(nn.Module):
         q_rows = torch.where(
             greedy_mask[:, None, None], F.one_hot(path_indices, top_k).float(), q_rows
         )
+        if tokens_out is not None:
+            tokens_out.copy_(tokens)
+            tokens = tokens_out
+        if q_rows_out is not None:
+            q_rows_out.copy_(q_rows)
+            q_rows = q_rows_out
         return tokens, q_rows
 
 
