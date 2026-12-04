@@ -13,6 +13,7 @@ from torch.nn.parameter import Parameter
 from sglang.kernels.fused_op import BaseFusedOp
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.environ import envs
+from sglang.srt.layers import muse_spark_dense_lt
 from sglang.srt.layers.amx_utils import (
     CPUQuantMethod,
     _amx_process_weight_after_loading,
@@ -455,6 +456,9 @@ def _bf16_gemm_dispatch_impl(
         assert bias is None
         return torch.addmm(addend, x, weight.t(), out=addend)
     else:
+        pinned = muse_spark_dense_lt.gemm(x, weight, bias)
+        if pinned is not None:
+            return pinned
         return F.linear(x, weight, bias)
 
     if addend is not None:
@@ -611,6 +615,9 @@ class UnquantizedLinearMethod(LinearMethodBase):
                 return bf16_gemm_dispatch(x, layer.weight, bias)
             return _bf16_gemm_dispatch_impl(x, layer.weight, bias)
 
+        pinned = muse_spark_dense_lt.gemm(x, layer.weight, bias)
+        if pinned is not None:
+            return pinned
         return F.linear(x, layer.weight, bias)
 
     def apply_with_addend(

@@ -29,6 +29,7 @@ from sglang.kernels.ops.layernorm.muse_spark_rmsnorm_nvfp4_quant import (
 from sglang.kernels.ops.moe.muse_spark_post_expert_finalize_triton import (
     fused_post_expert_norm_weighted_sum,
 )
+from sglang.srt.layers import muse_spark_wgs_moe
 from sglang.srt.layers.moe import MoeRunnerBackend, get_moe_runner_backend
 from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
 from sglang.srt.layers.muse_spark.muse_spark_nvfp4_moe import (
@@ -128,6 +129,9 @@ class MuseSpark1xFp4Experts(nn.Module):
             inplace=False,
         )
         self.dispatcher = _DirectDispatcher()
+        # Set by the NVFP4 method on SM90 when the experts run on muse_spark_wgs_moe instead of Marlin.
+        self.wgs_weights: Optional[muse_spark_wgs_moe.WgsWeights] = None
+        self._wgs_norm_src: Optional[nn.Module] = None
 
         capability = get_device_capability() if is_cuda() else None
         self.use_marlin = self.moe_runner_backend.is_marlin()
@@ -517,6 +521,43 @@ class MuseSpark1xFp4Experts(nn.Module):
             has_inactive_prefix_count=expert_map is None,
         ).view(num_tokens, topk, size_k), local_topk_ids
 
+    def _forward_wgs(
+        self,
+        hidden_states: torch.Tensor,
+        topk_scores: torch.Tensor,
+        topk_ids: torch.Tensor,
+        post_expert_norm: Optional[nn.Module],
+        pre_expert_norm: Optional[nn.Module] = None,
+    ) -> torch.Tensor:
+        from sglang.srt.layers.muse_spark.muse_spark_layers import (
+            MuseSpark1xRMSNormWithInputScale,
+        )
+
+        if self._wgs_norm_src is not post_expert_norm:
+            # The kernel applies rmsnorm((1 + w) * y) with eps NORM_EPS: weight first, as MuseSpark1xRMSNormWithInputScale.
+            # supported() read the layer's norm before the weights were repacked; this guards a norm swapped in since.
+            if (
+                not isinstance(post_expert_norm, MuseSpark1xRMSNormWithInputScale)
+                or post_expert_norm.eps != muse_spark_wgs_moe.NORM_EPS
+            ):
+                raise ValueError(
+                    "muse_spark_wgs_moe needs the weight-first post-expert norm with eps "
+                    f"{muse_spark_wgs_moe.NORM_EPS}"
+                )
+            effective = post_expert_norm._get_effective_weight().to(torch.bfloat16).float()
+            # 1 + (bf16(w_eff) - 1) is exact in FP32, so the kernel's weight equals stock's BF16 effective weight.
+            muse_spark_wgs_moe.set_norm_weight(self.wgs_weights, effective - 1.0)
+            self._wgs_norm_src = post_expert_norm
+        if pre_expert_norm is not None:
+            hidden_states = pre_expert_norm(hidden_states)
+        return muse_spark_wgs_moe.forward(
+            self.wgs_weights,
+            hidden_states,
+            topk_ids,
+            topk_scores,
+            self.local_expert_offset,
+        )
+
     def _forward_marlin(
         self,
         hidden_states: torch.Tensor,
@@ -645,6 +686,14 @@ class MuseSpark1xFp4Experts(nn.Module):
         *,
         ar_workspace: FinalizePushWorkspace | None = None,
     ) -> torch.Tensor:
+        if self.use_marlin and self.wgs_weights is not None:
+            return self._forward_wgs(
+                hidden_states,
+                topk_scores,
+                topk_ids,
+                post_expert_norm,
+                pre_expert_norm=pre_expert_norm,
+            )
         if self.use_marlin:
             return self._forward_marlin(
                 hidden_states,

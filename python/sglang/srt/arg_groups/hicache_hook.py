@@ -6,8 +6,10 @@ from __future__ import annotations
 import logging
 from typing import Any
 
+from sglang.srt.arg_groups.arg_utils import record_fields
 from sglang.srt.arg_groups.overrides import (
     declare_resolution,
+    model_config_of,
     resolving_view,
     use_mla_backend,
 )
@@ -69,6 +71,10 @@ def handle_hicache(server_args: Any):
         )
     ):
         return
+
+    # The model's own write-policy default, before the host-memory-mode
+    # validation below so buffer_only's write_through still wins.
+    resolve_muse_spark_write_policy(server_args)
 
     validate_hicache_host_memory_mode(server_args)
 
@@ -242,6 +248,66 @@ def resolve_unified_memory_layout_io(server_args: Any):
         "pool's strided KV rows, switching to the page_first layout with the "
         "kernel io backend"
     )
+
+
+def resolve_muse_spark_write_policy(server_args: Any):
+    """Default Muse Spark's hierarchical cache to write-back.
+
+    With the server's default prefill chunks for this model (16K tokens on
+    large-memory GPUs, as memory_hook resolves them), under write-through each
+    chunk's result processing waits for the host copies of its KV pages
+    before the next chunk is scheduled; write-back lets the chunk finish
+    and copies the pages when they are evicted. The default changes only
+    for this architecture, only with a host cache tier (buffer_only has no
+    tier to write back to), and only when the operator did not pass
+    --hicache-write-policy.
+    """
+    cfg = resolving_view(server_args)
+    if (
+        not cfg.enable_hierarchical_cache
+        or cfg.hicache_host_memory_mode != "cache"
+        or _flag_given(server_args, "hicache_write_policy")
+    ):
+        return
+    architectures = model_config_of(server_args).hf_config.architectures or []
+    if "MuseSpark1xForCausalLM" not in architectures:
+        return
+    declare_resolution(
+        server_args,
+        "_resolve_muse_spark_write_policy",
+        hicache_write_policy="write_back",
+    )
+    logger.info(
+        "Muse Spark under hierarchical cache resolves --hicache-write-policy to "
+        "write_back: a 16K prefill chunk's result processing otherwise waits on "
+        "write-through's host copies"
+    )
+
+
+def _flag_given(server_args: Any, field: str) -> bool:
+    """Whether the operator chose ``field`` themselves.
+
+    The launch command (the CLI line, or the Engine call) names every flag
+    the operator passed, as prepare_server_args reads --radix-eviction-policy
+    off argv. A record built without one is read against the field's
+    default, so an explicit default there counts as unset.
+    """
+    flag = "--" + field.replace("_", "-")
+    command = getattr(server_args, "_launch_command", None)
+    if command is not None:
+        tokens = command.replace("(", " ").replace(",", " ").split()
+        return any(
+            token == flag
+            or token.startswith(flag + "=")
+            or token.startswith(field + "=")
+            for token in tokens
+        )
+    raw = getattr(server_args, "_raw_input", None) or {}
+    default = next(
+        (f.default for f in record_fields(type(server_args)) if f.name == field),
+        None,
+    )
+    return field in raw and raw[field] != default
 
 
 def validate_hicache_host_memory_mode(server_args: Any):
