@@ -13,6 +13,7 @@ from sglang.kernels.jit.utils import (
     make_cpp_args,
 )
 from sglang.kernels.ops.layernorm.muse_spark_norm_residual_jit import (
+    _launch_config,
     norm_residual_launch_config,
 )
 
@@ -27,8 +28,8 @@ _VEC = 8
 
 
 @cache_once
-def _supports_clusters() -> bool:
-    return torch.cuda.get_device_capability()[0] >= 10
+def _supports_fused_gather() -> bool:
+    return torch.cuda.get_device_capability()[0] >= 9
 
 
 @cache_once
@@ -61,6 +62,18 @@ def _jit_module(
     )
 
 
+@cache_once
+def _pooler_jit_module(hidden_size: int, world_size: int, num_threads: int) -> Module:
+    args = make_cpp_args(hidden_size, world_size, num_threads, is_arch_support_pdl())
+    return load_jit(
+        "muse_spark_pooler_all_gather_rms",
+        *args,
+        cuda_files=["muse_spark/all_gather_norm_residual.cuh"],
+        cuda_wrappers=[("run", f"MuseSparkPoolerAllGatherRms<{args}>::run")],
+        extra_cuda_cflags=["-O3"],
+    )
+
+
 def all_gather_norm_residual_supported(
     comm: Optional[CustomAllReduceV2], num_tokens: int, hidden_size: int
 ) -> bool:
@@ -78,7 +91,7 @@ def all_gather_norm_residual_supported(
         or num_tokens * hidden_size * 2 > comm.max_push_size
     ):
         return False
-    if not _supports_clusters():
+    if not _supports_fused_gather():
         return False
     try:
         cluster_size, _, _ = norm_residual_launch_config(
@@ -134,3 +147,17 @@ def all_gather_norm_residual(
         pre_eps,
     )
     return output, new_stream
+
+
+def pooler_all_gather_rms(
+    comm: CustomAllReduceV2, local: torch.Tensor, weight: torch.Tensor, eps: float
+) -> torch.Tensor:
+    """RMSNorm with bf16 ``weight`` of the TP all-gather of column slices ``local``."""
+    num_tokens, n_local = local.shape
+    hidden_size = n_local * comm.world_size
+    output = local.new_empty(num_tokens, hidden_size)
+    num_threads, _ = _launch_config(hidden_size, 1)
+    _pooler_jit_module(hidden_size, comm.world_size, num_threads).run(
+        comm.obj, local.contiguous(), weight, output, eps
+    )
+    return output

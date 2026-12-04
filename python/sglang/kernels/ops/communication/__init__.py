@@ -69,14 +69,29 @@ register_kernel(
         capabilities=frozenset({CapabilityRequirement.cuda(min_sm=(9, 0))}),
     )
 )
-register_kernel(
-    KernelSpec(
-        op="communication.muse_spark_all_gather_norm_residual",
-        backend=KernelBackend.JIT,
-        target="sglang.kernels.ops.communication.muse_spark_all_gather_norm_residual:all_gather_norm_residual",
-        capabilities=frozenset({CapabilityRequirement.cuda(min_sm=(10, 0))}),
+for _op, _target in (
+    (
+        "muse_spark_all_gather_norm_residual",
+        "muse_spark_all_gather_norm_residual:all_gather_norm_residual",
+    ),
+    (
+        "muse_spark_pooler_all_gather_rms",
+        "muse_spark_all_gather_norm_residual:pooler_all_gather_rms",
+    ),
+    (
+        "moe_finalize_post_norm_all_reduce",
+        "all_reduce_fusion:moe_finalize_post_norm_all_reduce",
+    ),
+):
+    register_kernel(
+        KernelSpec(
+            op=f"communication.{_op}",
+            backend=KernelBackend.JIT,
+            target=f"sglang.kernels.ops.communication.{_target}",
+            capabilities=frozenset({CapabilityRequirement.cuda(min_sm=(9, 0))}),
+        )
     )
-)
+del _op, _target
 for _bk in ("torch", "cute_dsl", "helion"):
     register_kernel(
         KernelSpec(

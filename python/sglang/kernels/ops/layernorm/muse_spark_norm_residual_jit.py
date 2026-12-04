@@ -22,6 +22,7 @@ from sglang.kernels.jit.utils import (
     load_jit,
     make_cpp_args,
 )
+from sglang.srt.utils import is_sm90_supported
 
 if TYPE_CHECKING:
     from tvm_ffi.module import Module
@@ -87,7 +88,11 @@ def norm_residual_launch_config(
     hidden_size: int, num_tokens: int
 ) -> tuple[int, int, bool]:
     """Return (cluster size, threads, prefetch) for the automatic shape policy."""
-    cluster_size = _cluster_size_for_shape(hidden_size, num_tokens)
+    # Hopper stays on the one-CTA kernel: its pre-norm sum reads the BF16-rounded branch,
+    # where the cluster kernels expand that sum algebraically.
+    cluster_size = (
+        1 if is_sm90_supported() else _cluster_size_for_shape(hidden_size, num_tokens)
+    )
     threads, prefetch = _cluster_launch_config(hidden_size, num_tokens, cluster_size)
     return cluster_size, threads, prefetch
 
@@ -135,6 +140,65 @@ def _jit_module(
             ("run_scale_router", f"MuseSparkNormResidual<{args}, true, true>::run"),
         ],
     )
+
+
+@cache_once
+def rank_major_jit_module(
+    hidden_size: int, post_norm_is_input_scale: bool, n_local: int
+) -> Module:
+    # Rank-major branches only exist above the gather's 512-row limit, past the small-M config.
+    num_threads, prefetch_weights = _launch_config(hidden_size, _SMALL_M)
+    args = make_cpp_args(
+        hidden_size,
+        num_threads,
+        is_arch_support_pdl(),
+        prefetch_weights,
+        1,
+        post_norm_is_input_scale,
+        False,
+        n_local,
+    )
+    return load_jit(
+        "muse_spark_norm_residual_rank_major",
+        *args,
+        cuda_files=["muse_spark/norm_residual.cuh"],
+        cuda_wrappers=[("run", f"MuseSparkNormResidual<{args}>::run")],
+    )
+
+
+def rank_major_norm_residual(
+    branch: torch.Tensor,
+    stream: torch.Tensor,
+    post_eps: float,
+    pre_eps: float,
+    *,
+    post_norm_is_input_scale: bool,
+    post_weight: Optional[torch.Tensor],
+    pre_weight: Optional[torch.Tensor],
+    alpha: Optional[torch.Tensor],
+    beta: Optional[torch.Tensor],
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """``fused_norm_residual`` for a rank-major ``[world, M, H / world]`` branch."""
+    output = torch.empty_like(stream, dtype=branch.dtype)
+    new_stream = torch.empty_like(stream)
+    module = rank_major_jit_module(
+        stream.shape[1], post_norm_is_input_scale, branch.shape[-1]
+    )
+    module.run(
+        branch,
+        stream,
+        output,
+        new_stream,
+        None,
+        post_weight,
+        pre_weight,
+        alpha,
+        beta,
+        float(post_eps),
+        float(pre_eps),
+        False,
+    )
+    return output, new_stream
 
 
 def fused_norm_residual(

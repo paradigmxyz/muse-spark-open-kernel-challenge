@@ -118,3 +118,20 @@ for _op, _target, _backends in (
             )
         )
 del _op, _target, _backends, _bk
+# Muse Spark's rank-major ([world, T, H / world]) forms of the norm and of the boundary.
+register_kernel(
+    KernelSpec(
+        op="layernorm.muse_spark_rank_major_rms",
+        backend=KernelBackend.TRITON,
+        target="sglang.kernels.ops.layernorm.muse_spark_norm_residual:rank_major_rms",
+        capabilities=CUDA_ONLY,
+    )
+)
+register_kernel(
+    KernelSpec(
+        op="layernorm.muse_spark_rank_major_norm_residual",
+        backend=KernelBackend.JIT,
+        target="sglang.kernels.ops.layernorm.muse_spark_norm_residual_jit:rank_major_norm_residual",
+        capabilities=CUDA_ONLY,
+    )
+)

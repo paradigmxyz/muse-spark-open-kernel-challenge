@@ -29,12 +29,14 @@ from sglang.kernels.ops.layernorm.muse_spark_rmsnorm_nvfp4_quant import (
 from sglang.kernels.ops.moe.muse_spark_post_expert_finalize_triton import (
     fused_post_expert_norm_weighted_sum,
 )
+from sglang.srt.environ import envs
 from sglang.srt.layers.moe import MoeRunnerBackend, get_moe_runner_backend
 from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
 from sglang.srt.layers.muse_spark.muse_spark_nvfp4_moe import (
     MuseSparkNvFp4FusedMoEMethod,
 )
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
+from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils.common import get_device_capability, is_cuda
 
 if TYPE_CHECKING:
@@ -153,6 +155,18 @@ class MuseSpark1xFp4Experts(nn.Module):
                 "padding."
             )
 
+        # The bank replaces Marlin's repacked weights at load (muse_spark_nvfp4_moe.py).
+        self.use_hopper_bank = self.use_marlin and _hopper_bank_supported(
+            num_local_experts=num_local_experts,
+            hidden_size=hidden_size,
+            intermediate_size=intermediate_size,
+            params_dtype=self.params_dtype,
+            quant_config=quant_config,
+        )
+        self.hopper_banks = None
+        self.hopper_workspace = None
+        # Set on the model's last Hopper layer: it logs the rank's memory once all are packed.
+        self.logs_bank_memory = False
         # post_expert_norm is unknown until set_post_expert_norm; start with the
         # OSS default (standard, eps=1e-8) and rebuild when the real module arrives.
         self._post_expert_norm: Optional[nn.Module] = None
@@ -377,38 +391,43 @@ class MuseSpark1xFp4Experts(nn.Module):
         )
         return output.to(out_dtype)
 
+    def local_route_ids(self, topk_ids: torch.Tensor) -> torch.Tensor:
+        """The Marlin-backend engines' int32 expert ids; -1 marks another rank's expert."""
+        from sglang.srt.layers.moe.token_dispatcher.standard import (
+            _map_topk_ids_to_local_experts,
+        )
+
+        local_topk_ids = topk_ids.to(torch.int32)
+        if self._expert_map is not None:
+            local_topk_ids = _map_topk_ids_to_local_experts(
+                local_topk_ids, self._expert_map
+            )
+        return local_topk_ids.contiguous()
+
     def _marlin_expert_outputs(
         self,
         hidden_states: torch.Tensor,
         topk_scores: torch.Tensor,
-        topk_ids: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+        local_topk_ids: torch.Tensor,
+    ) -> torch.Tensor:
         """Project local routes; finalization skips undefined inactive slots."""
         from sgl_kernel.scalar_type import scalar_types
 
         from sglang.kernels.ops.activation.activation import silu_and_mul
         from sglang.kernels.ops.moe.moe_wna16_marlin import moe_wna16_marlin_gemm
         from sglang.srt.layers.moe.fused_moe_triton import moe_align_block_size
-        from sglang.srt.layers.moe.token_dispatcher.standard import (
-            _map_topk_ids_to_local_experts,
-        )
         from sglang.srt.layers.quantization.marlin_utils import marlin_make_workspace
 
         hidden_states = hidden_states.contiguous()
         num_tokens, size_k = hidden_states.shape
-        topk = topk_ids.shape[1]
+        topk = local_topk_ids.shape[1]
         size_n = self.intermediate_size_per_partition
         gemm1_n = 2 * size_n
         expert_map = self._expert_map
-
-        local_topk_ids = topk_ids.to(torch.int32)
-        if expert_map is not None:
-            local_topk_ids = _map_topk_ids_to_local_experts(local_topk_ids, expert_map)
-        local_topk_ids = local_topk_ids.contiguous()
         topk_weights = topk_scores.to(torch.float32).contiguous()
 
         for block_size_m in _MARLIN_BLOCK_SIZE_M_CANDIDATES:
-            if num_tokens * topk / self.num_local_experts / block_size_m < 0.9:
+            if num_tokens * topk / self.global_num_experts / block_size_m < 0.9:
                 break
 
         if num_tokens == 1 and topk <= 32 and expert_map is None:
@@ -515,7 +534,7 @@ class MuseSpark1xFp4Experts(nn.Module):
             is_zp_float=False,
             expert_ids_are_sorted=True,
             has_inactive_prefix_count=expert_map is None,
-        ).view(num_tokens, topk, size_k), local_topk_ids
+        ).view(num_tokens, topk, size_k)
 
     def _forward_marlin(
         self,
@@ -524,6 +543,9 @@ class MuseSpark1xFp4Experts(nn.Module):
         topk_ids: torch.Tensor,
         post_expert_norm: Optional[nn.Module],
         pre_expert_norm: Optional[nn.Module] = None,
+        *,
+        local_topk_ids: Optional[torch.Tensor] = None,
+        fuse_all_reduce: bool = False,
     ) -> torch.Tensor:
         if post_expert_norm is None:
             raise ValueError(
@@ -538,11 +560,37 @@ class MuseSpark1xFp4Experts(nn.Module):
             )
         if pre_expert_norm is not None:
             hidden_states = pre_expert_norm(hidden_states)
-        expert_outputs, local_topk_ids = self._marlin_expert_outputs(
-            hidden_states, topk_scores, topk_ids
-        )
+        if local_topk_ids is None:
+            local_topk_ids = self.local_route_ids(topk_ids)
+        if self.hopper_banks is not None:
+            from sglang.kernels.ops.moe.muse_spark_hopper_moe import nvfp4_experts
+
+            expert_outputs = nvfp4_experts(
+                hidden_states.contiguous(),
+                local_topk_ids,
+                self.hopper_banks,
+                self.hopper_workspace,
+            )
+        else:
+            expert_outputs = self._marlin_expert_outputs(
+                hidden_states, topk_scores, local_topk_ids
+            )
         if self._post_expert_norm is not post_expert_norm:
             self.set_post_expert_norm(post_expert_norm)
+        if fuse_all_reduce:
+            from sglang.kernels.ops.communication.all_reduce_fusion import (
+                moe_finalize_post_norm_all_reduce,
+            )
+
+            assert self._post_expert_norm_weight_first
+            return moe_finalize_post_norm_all_reduce(
+                expert_outputs.reshape(-1, self.hidden_size),
+                local_topk_ids.reshape(-1),
+                topk_scores.to(torch.float32).contiguous(),
+                self._post_expert_norm_weight,
+                self._post_expert_norm_eps,
+                get_parallel().tp_group.ca_comm.obj,
+            )
         if self._post_expert_norm_weight is not None:
             return fused_post_expert_norm_weighted_sum(
                 expert_outputs,
@@ -644,7 +692,12 @@ class MuseSpark1xFp4Experts(nn.Module):
         ] = None,
         *,
         ar_workspace: FinalizePushWorkspace | None = None,
+        local_topk_ids: Optional[torch.Tensor] = None,
+        fuse_all_reduce: bool = False,
     ) -> torch.Tensor:
+        """``fuse_all_reduce``: also reduce the Marlin-backend finalize across TP, the caller's
+        TP-uniform choice (``MuseSpark1xMoE._fuses_finalize_all_reduce``).
+        ``local_topk_ids``: ``local_route_ids(topk_ids)`` when the caller already has it."""
         if self.use_marlin:
             return self._forward_marlin(
                 hidden_states,
@@ -652,6 +705,8 @@ class MuseSpark1xFp4Experts(nn.Module):
                 topk_ids,
                 post_expert_norm,
                 pre_expert_norm=pre_expert_norm,
+                local_topk_ids=local_topk_ids,
+                fuse_all_reduce=fuse_all_reduce,
             )
 
         from flashinfer.fused_moe import trtllm_fp4_block_scale_routed_moe
@@ -726,6 +781,33 @@ class MuseSpark1xFp4Experts(nn.Module):
             out_dtype=hidden_states.dtype,
             ar_workspace=ar_workspace,
         )
+
+
+def _hopper_bank_supported(
+    *,
+    num_local_experts: int,
+    hidden_size: int,
+    intermediate_size: int,
+    params_dtype: torch.dtype,
+    quant_config: Optional[QuantizationConfig],
+) -> bool:
+    """Whether the Hopper engines serve this layer; config-only, so every rank agrees."""
+    if not (
+        envs.SGLANG_ENABLE_MUSE_SPARK_HOPPER_MOE.get()
+        and is_cuda()
+        and get_device_capability() == (9, 0)
+        and quant_config is not None
+        and quant_config.group_size == 16
+        and params_dtype == torch.bfloat16
+    ):
+        return False
+    from sglang.kernels.ops.moe import muse_spark_hopper_moe
+
+    return (
+        num_local_experts == muse_spark_hopper_moe.NUM_LOCAL_EXPERTS
+        and hidden_size == muse_spark_hopper_moe.HIDDEN
+        and intermediate_size == muse_spark_hopper_moe.HIDDEN
+    )
 
 
 def finalize_with_post_expert_norm(

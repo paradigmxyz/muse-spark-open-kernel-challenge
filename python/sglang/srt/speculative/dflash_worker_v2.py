@@ -31,7 +31,7 @@ from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.scheduler import GenerationBatchResult
 from sglang.srt.managers.tp_worker import TpModelWorker
 from sglang.srt.mem_cache.kv_loc_plan import KVLocPlan
-from sglang.srt.mem_cache.memory_pool import KVWriteLoc
+from sglang.srt.mem_cache.memory_pool import KVWriteLoc, MHATokenToKVPool
 from sglang.srt.model_executor.cuda_graph_config import Backend
 from sglang.srt.model_executor.forward_batch_info import (
     CaptureHiddenMode,
@@ -41,6 +41,7 @@ from sglang.srt.model_executor.forward_batch_info import (
     enable_num_token_non_padded,
 )
 from sglang.srt.model_executor.model_runner import SamplingPrewarmResult
+from sglang.srt.model_executor.runner import DecodeCudaGraphRunner
 from sglang.srt.model_executor.runner_utils.pool import (
     disable_graph_pool_borrow,
     graph_pool_borrow_enabled,
@@ -59,6 +60,7 @@ from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
 from sglang.srt.speculative.dflash_dp import gather_draft_embedding
 from sglang.srt.speculative.dflash_info import DFlashVerifyInput
 from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
+from sglang.srt.speculative.dflash_kv_append_graphs import DraftKVAppendGraphs
 from sglang.srt.speculative.dflash_utils import (
     _get_or_create_chain_verify_buffers,
     apply_dflash_simulated_acceptance,
@@ -108,7 +110,14 @@ from sglang.srt.speculative.spec_utils import (
     draft_pp_context,
     draft_tp_context,
 )
-from sglang.srt.utils import async_h2d, is_cuda, is_hip, is_npu, is_xpu
+from sglang.srt.utils import (
+    async_h2d,
+    is_cuda,
+    is_hip,
+    is_npu,
+    is_sm90_supported,
+    is_xpu,
+)
 
 _is_npu = is_npu()
 
@@ -596,6 +605,7 @@ class DFlashWorkerV2(BaseSpecWorker):
         self._draft_greedy_index_cap: int = 0
         self._use_fused_kv_materialize = is_cuda() or is_hip() or is_xpu()
         self._fused_kv_helper: Optional[object] = None
+        self._kv_append_graphs: Optional[DraftKVAppendGraphs] = None
         if self._use_fused_kv_materialize:
             self._init_fused_kv_helper()
 
@@ -697,6 +707,8 @@ class DFlashWorkerV2(BaseSpecWorker):
 
     def init_cuda_graphs(self):
         target_dp_enabled = get_parallel().attn_dp_enabled
+        self._kv_append_graphs = None
+        self._bind_fused_kv_pool_store()
         with (
             draft_pp_context(),
             draft_tp_context(self.draft_parallel_layout),
@@ -750,6 +762,13 @@ class DFlashWorkerV2(BaseSpecWorker):
             )
             if target_dp_enabled and not _is_npu and self.selector is not None:
                 self._warm_eager_selector()
+            if capture_decode_cuda_graph and self._can_graph_kv_append():
+                self._kv_append_graphs = DraftKVAppendGraphs(
+                    self,
+                    self._prewarm_batch_size(int(self.block_size)),
+                    verify_hidden=self._verify_hidden_buffer(),
+                )
+            self._log_kv_append_path()
 
     def _warm_eager_selector(self) -> None:
         # Build selector kernels before serving rather than under the watchdog.
@@ -766,6 +785,40 @@ class DFlashWorkerV2(BaseSpecWorker):
             lm_head=unwrap_lora_layer(self._target_worker.model_runner.model.lm_head),
             anchor_token_ids=torch.zeros((1,), dtype=torch.int64, device=self.device),
             sampling_info=None,
+        )
+
+    def _verify_hidden_buffer(self) -> Optional[torch.Tensor]:
+        """Where every target verify graph leaves its packed hidden states, if they share one."""
+        runner = self.model_runner.decode_cuda_graph_runner
+        if not isinstance(runner, DecodeCudaGraphRunner):
+            return None
+        return runner.buffers.aux_hidden_states
+
+    def _log_kv_append_path(self) -> None:
+        helper = self._fused_kv_helper
+        graphs = self._kv_append_graphs
+        logger.info(
+            "DFLASH draft KV append: fused store writes the pool directly=%s, "
+            "CUDA graphs=%s, verify hidden read in place=%s.",
+            helper is not None and helper._pool_table is not None,
+            graphs is not None,
+            graphs is not None and graphs.reads_verify_hidden,
+        )
+
+    def _can_graph_kv_append(self) -> bool:
+        """The post-verify KV append can run as CUDA graphs (DraftKVAppendGraphs)."""
+        helper = self._fused_kv_helper
+        return (
+            envs.SGLANG_ENABLE_DFLASH_KV_APPEND_GRAPH.get()
+            and is_sm90_supported()
+            and get_parallel().tp_group.world_size == 8
+            and self.lilicorr is None
+            and self._use_fused_kv_materialize
+            and helper is not None
+            and helper._pool_table is not None
+            and helper.max_position_hint is not None
+            # The graphs size their input from an unquantized fc.
+            and isinstance(self.draft_model.fc, torch.nn.Linear)
         )
 
     def _prewarm_batch_size(self, block_size: int) -> int:
@@ -1089,6 +1142,27 @@ class DFlashWorkerV2(BaseSpecWorker):
             )
             self._use_fused_kv_materialize = False
             self._fused_kv_helper = None
+
+    def _bind_fused_kv_pool_store(self) -> None:
+        """Let the fused KV kernel store into the draft pool, once the pool exists."""
+        if self._fused_kv_helper is None or not is_sm90_supported():
+            return
+        pool = self.draft_model_runner.token_to_kv_pool
+        # Exact class: subclasses relayout or quantize rows.
+        if (
+            type(pool) is not MHATokenToKVPool
+            or pool.kv_cache_layout != "nhd"
+            or pool.is_quantized_kv_cache
+        ):
+            return
+        attns = [layer.self_attn.attn for layer in self.draft_model.layers]
+        # The kernel has no divide, so even a near-unit scale stays on the pool path.
+        scales = [s for attn in attns for s in (attn.k_scale, attn.v_scale)]
+        if any(scale is not None and float(scale) != 1.0 for scale in scales):
+            return
+        self._fused_kv_helper.bind_pool_store(
+            [pool.get_kv_buffer(attn.layer_id) for attn in attns], pool.dtype
+        )
 
     def _ensure_draft_block_buffers(self, bs: int) -> None:
         cap = (
@@ -1926,6 +2000,14 @@ class DFlashWorkerV2(BaseSpecWorker):
             torch.inference_mode(),
             draft_tp_context(self.draft_parallel_layout),
         ):
+            if (
+                cache_loc_2d is not None
+                and self._kv_append_graphs is not None
+                and self._kv_append_graphs.try_replay(
+                    target_hidden, cache_loc, positions, commit_lens
+                )
+            ):
+                return
             ctx_hidden = self.draft_model.project_target_hidden(target_hidden)
             if self.lilicorr is not None:
                 self._lilicorr_anchor = publish_anchor(
@@ -2080,6 +2162,11 @@ class DFlashWorkerV2(BaseSpecWorker):
             ctx_hidden=ctx_hidden,
             positions=ctx_positions,
             write_layer_kv=_write_layer_kv,
+            cache_loc=ctx_cache_loc,
+            commit_lens=commit_lens,
+            commit_row_width=(
+                1 if ctx_cache_loc_2d is None else int(ctx_cache_loc_2d.shape[1])
+            ),
         )
 
     def _update_target_mamba_state_after_verify(

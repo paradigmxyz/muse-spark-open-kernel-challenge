@@ -147,6 +147,53 @@ def _fused_norm_residual_triton_kernel(
         )
 
 
+@triton.jit(do_not_specialize=["num_tokens"])
+def _rank_major_rms_kernel(
+    X,
+    WEIGHT,
+    OUTPUT,
+    num_tokens,
+    eps,
+    H: tl.constexpr,
+    N_LOCAL: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    cols = tl.arange(0, BLOCK_H)
+    mask = cols < H
+    src = ((cols // N_LOCAL) * num_tokens + row) * N_LOCAL + cols % N_LOCAL
+    x = tl.load(X + src, mask=mask, other=0.0).to(tl.float32)
+    rstd = tl.rsqrt(tl.sum(x * x) / H + eps)
+    weight = tl.load(WEIGHT + cols, mask=mask, other=0.0).to(tl.float32)
+    normed = (x * rstd * weight).to(OUTPUT.dtype.element_ty)
+    tl.store(OUTPUT + row * H + cols, normed, mask=mask)
+
+
+def rank_major_rms(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
+    """RMSNorm of a contiguous rank-major ``[world, T, H / world]`` as ``[T, H]``.
+
+    Rounds like both ``F.rms_norm`` and FlashInfer ``rmsnorm``: FP32 throughout, then
+    one rounding of ``x * rstd * weight`` to ``x.dtype``.
+    """
+    assert x.dim() == 3 and x.is_contiguous()
+    world, num_tokens, n_local = x.shape
+    hidden_size = world * n_local
+    assert weight.shape == (hidden_size,)
+    output = x.new_empty(num_tokens, hidden_size)
+    _rank_major_rms_kernel[(num_tokens,)](
+        x,
+        weight,
+        output,
+        num_tokens,
+        eps,
+        hidden_size,
+        n_local,
+        triton.next_power_of_2(hidden_size),
+        num_warps=8,
+    )
+    return output
+
+
 # ---------------------------------------------------------------------------
 # JIT compilation for the CUDA C kernel
 # ---------------------------------------------------------------------------
@@ -486,3 +533,25 @@ class FusedPostNormResidualPreNorm(BaseFusedOp):
             and BaseFusedOp.backend_eligible(self, KernelBackend.JIT)
             and _jit_launch_config_ok(self._hidden_size)
         )
+
+    def build_rank_major(self, world_size: int) -> None:
+        """Compile ``forward_rank_major``'s kernel, which no CUDA graph capture reaches."""
+        from sglang.kernels.ops.layernorm.muse_spark_norm_residual_jit import (
+            rank_major_jit_module,
+        )
+
+        rank_major_jit_module(
+            self._hidden_size,
+            self._post_norm_is_input_scale,
+            self._hidden_size // world_size,
+        )
+
+    def forward_rank_major(
+        self, stream: torch.Tensor, branch: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Apply the boundary to a rank-major ``[world, M, H / world]`` branch."""
+        from sglang.kernels.ops.layernorm.muse_spark_norm_residual_jit import (
+            rank_major_norm_residual,
+        )
+
+        return rank_major_norm_residual(branch, stream, **self.jit_kernel_kwargs())

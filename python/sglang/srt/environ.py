@@ -1494,6 +1494,8 @@ class Envs:
     SGLANG_MINICPM_FORCE_DENSE = EnvBool(False)
 
     SGLANG_USE_SGL_FA3_KERNEL = EnvBool(True)
+    # Share one FA3 schedule across a graph-replayed verify's sliding-window layers.
+    SGLANG_ENABLE_FA3_SWA_VERIFY_SCHEDULE = EnvBool(True)
     # Force every sglang.kernels BaseFusedOp onto one backend (a KernelBackend
     # value, e.g. "torch" / "torch_compile" / "triton" / "helion" / "aot"); unset =
     # auto-select by priority. "torch" flips all fused ops to their pure-torch
@@ -2026,6 +2028,19 @@ class Envs:
     SGLANG_ENABLE_MUSE_SPARK_FINALIZE_AR = EnvBool(True)
     # Fuse the unpooler all-gather into the FFN-boundary norm-residual kernel.
     SGLANG_ENABLE_MUSE_SPARK_AG_NORM_FUSION = EnvBool(True)
+    # Run the Marlin-backend NVFP4 experts on the Hopper decode and prefill engines.
+    SGLANG_ENABLE_MUSE_SPARK_HOPPER_MOE = EnvBool(True)
+    # Fuse Hopper's decode and verify NVFP4 MoE finalize into the push all-reduce (TP8).
+    SGLANG_ENABLE_MUSE_SPARK_AR_FUSION = EnvBool(True)
+    # Fuse Hopper's decode and verify o_proj all-reduce into the attention boundary (TP8).
+    SGLANG_ENABLE_MUSE_SPARK_ATTN_AR_FUSION = EnvBool(True)
+    # Schedule the shortest prefill first, with 4 decode steps between prefills; only
+    # over a launch that left the policy at fcfs and the interval at 0.
+    SGLANG_ENABLE_MUSE_SPARK_SCHED_TUNE = EnvBool(False)
+    # Replay DFlash's post-verify draft KV append (projection + fused KV store) as CUDA graphs.
+    SGLANG_ENABLE_DFLASH_KV_APPEND_GRAPH = EnvBool(True)
+    # Run a DFlash FA4 drafter's per-step attention-metadata prep through the metadata glue graph.
+    SGLANG_ENABLE_DFLASH_FA_DRAFT_METADATA_GLUE = EnvBool(False)
     SGLANG_USE_CUSTOM_ROUTER_SUM = EnvBoolWithAlias(
         False, deprecated_name="SGLANG_USE_TRITON_ROUTER_SUM"
     )

@@ -20,6 +20,7 @@ from sglang.kernels.ops.attention.trtllm_mha_page_table import (
 )
 from sglang.kernels.ops.attention.utils import assert_buffer_fits
 from sglang.srt.configs.model_config import AttentionArch
+from sglang.srt.environ import envs
 from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
 from sglang.srt.layers.attention.kv_shard_hooks import (
     get_kv_shard_pool,
@@ -47,7 +48,11 @@ from sglang.srt.runtime_context import (
     get_spec,
 )
 from sglang.srt.speculative.eagle_utils import per_step_draft_out_cache_loc
-from sglang.srt.speculative.ragged_verify import build_ragged_target_verify_geometry
+from sglang.srt.speculative.ragged_verify import (
+    RaggedVerifyMode,
+    build_ragged_target_verify_geometry,
+    read_ragged_verify_mode,
+)
 from sglang.srt.speculative.spec_info import SpecInput, SpeculativeAlgorithm
 from sglang.srt.speculative.spec_utils import resolve_num_tokens_per_req
 from sglang.srt.utils import get_compiler_backend
@@ -108,6 +113,8 @@ class FlashAttentionMetadata:
     swa_out_cache_loc: torch.Tensor = None
     # Precomputed FA3 scheduler metadata (avoids per-layer prepare_varlen_num_blocks)
     scheduler_metadata: torch.Tensor = None
+    # The same for a verify's sliding-window layers: FA3 sizes and tiles a local schedule differently.
+    swa_scheduler_metadata: Optional[torch.Tensor] = None
     # Per-forward-pass cache for the FA4 sheared-bias block schedule.
     # Created lazily by the first rel_bias layer; lives as long as this metadata
     # object, which for CUDA-graph captures keeps the buffers owned by the graph.
@@ -153,6 +160,8 @@ class FlashAttentionBackend(AttentionBackend):
     # Set from the pool type in __init__; the class default keeps the extend
     # metadata guard readable on instances built with __new__ (test stubs).
     _kv_shard_pool: Optional[PageInterleaveKVPoolMixin] = None
+    _share_verify_schedule: bool = False
+    _swa_sched_meta_buf: Optional[torch.Tensor] = None
 
     # Chunked-prefix attention reads the stable ForwardBatch cu-seqlens and
     # KV-index buffers directly, so it needs no backend-private replay state.
@@ -208,6 +217,12 @@ class FlashAttentionBackend(AttentionBackend):
         # The worker fetches the tree-mask scratch from the target backend
         # only; draft-side instances must not allocate it.
         self.is_draft_runner = model_runner.is_draft_worker
+        self.is_dflash_draft_runner = (
+            self.is_draft_runner
+            and SpeculativeAlgorithm.from_string(
+                get_spec().speculative_algorithm
+            ).is_dflash_family()
+        )
 
         self.use_sliding_window_kv_pool = (
             isinstance(model_runner.token_to_kv_pool, SWAKVPool)
@@ -379,6 +394,26 @@ class FlashAttentionBackend(AttentionBackend):
         self._disable_scheduler_metadata_precompute = (
             _should_disable_scheduler_metadata_precompute()
         )
+        # Metadata from sgl_kernel only fits sgl_kernel's forward; ragged verify rows
+        # break FA3's total_q estimate; get_scheduler_metadata takes only these dtypes.
+        self._share_verify_schedule = (
+            self.fa_impl_ver == 3
+            and device_capability == (9, 0)
+            and envs.SGLANG_USE_SGL_FA3_KERNEL.get()
+            and not self.use_mla
+            and not self.is_draft_runner
+            and self.topk <= 1
+            and self._kv_shard_pool is None
+            and read_ragged_verify_mode() is RaggedVerifyMode.STATIC
+            and self.kv_cache_dtype
+            in (torch.float16, torch.bfloat16, torch.float8_e4m3fn)
+        )
+        self._share_swa_verify_schedule = (
+            self._share_verify_schedule
+            and self.has_swa
+            and not self.is_prefill_aware_swa
+            and envs.SGLANG_ENABLE_FA3_SWA_VERIFY_SCHEDULE.get()
+        )
 
     def _maybe_init_local_attn_builder(
         self, model_runner: ModelRunner
@@ -407,9 +442,15 @@ class FlashAttentionBackend(AttentionBackend):
         )
 
     def _compute_scheduler_metadata(
-        self, batch_size, max_seq_len_k, cache_seqlens, cu_seqlens_q
+        self,
+        batch_size,
+        max_seq_len_k,
+        cache_seqlens,
+        cu_seqlens_q,
+        max_seqlen_q=1,
+        window_size=(-1, -1),
     ):
-        """Compute FA3 scheduler metadata for decode.
+        """Compute FA3 scheduler metadata for decode or a fixed-width verify.
 
         Returns the scheduler_metadata tensor, or None if not applicable.
         """
@@ -417,11 +458,11 @@ class FlashAttentionBackend(AttentionBackend):
             return None
         if self._disable_scheduler_metadata_precompute:
             return None
-        # Always use window_size=(-1, -1) because scheduler_metadata is only
+        # Decode keeps window_size=(-1, -1): its scheduler_metadata is only
         # consumed by non-SWA layers (SWA layers skip it in forward_decode).
         return self._get_scheduler_metadata(
             batch_size=batch_size,
-            max_seqlen_q=1,
+            max_seqlen_q=max_seqlen_q,
             max_seqlen_k=max_seq_len_k,
             num_heads=self.num_attention_heads,
             num_heads_k=self.num_kv_heads,
@@ -431,9 +472,92 @@ class FlashAttentionBackend(AttentionBackend):
             cu_seqlens_q=cu_seqlens_q,
             page_size=self.page_size,
             causal=True,
+            window_size=window_size,
             has_softcap=self.has_softcap,
             num_splits=self.num_splits,
         )
+
+    def _refresh_verify_schedule(self, metadata, bs: int) -> None:
+        """Share one FA3 schedule across a verify's full-attention layers, and one across
+        its sliding-window layers.
+
+        mha_fwd sizes its split-KV accumulators from page_table width * page_size, so
+        max_seqlen_k must be that width and never the live max. cu_seqlens_k_new stays
+        unset: forward_extend passes it with k=None, which mha_fwd ignores, while
+        here it would add every row's length to cache_seqlens a second time.
+        """
+        if not self._share_verify_schedule:
+            return
+        metadata.scheduler_metadata = self._verify_schedule(
+            metadata, bs, metadata.page_table, (-1, -1), self._sched_meta_buf
+        )
+        if self._swa_sched_meta_buf is not None:
+            # Only the table's width is read; forward_extend's SWA layers use this table.
+            table = (
+                metadata.swa_page_table
+                if self.use_sliding_window_kv_pool
+                else metadata.page_table
+            )
+            metadata.swa_scheduler_metadata = self._verify_schedule(
+                metadata,
+                bs,
+                table,
+                (self.sliding_window_size, 0),
+                self._swa_sched_meta_buf,
+            )
+
+    def _verify_schedule(
+        self, metadata, bs: int, table: torch.Tensor, window_size, buf: torch.Tensor
+    ) -> Optional[torch.Tensor]:
+        sched = self._compute_scheduler_metadata(
+            bs,
+            table.shape[1] * self.page_size,
+            metadata.cache_seqlens_int32,
+            metadata.cu_seqlens_q,
+            max_seqlen_q=metadata.max_seq_len_q,
+            window_size=window_size,
+        )
+        if sched is None:
+            return None
+        # FA3 checks the exact length: a local schedule has one vector fewer than a causal one.
+        n = sched.shape[0]
+        assert n <= buf.numel() and sched.dtype == buf.dtype, (n, sched.dtype)
+        buf[:n] = sched
+        buf[n:] = 0
+        return buf[:n]
+
+    def _layer_fits_verify_schedule(self, layer: RadixAttention, q_dtype) -> bool:
+        return (
+            layer.tp_q_head_num == self.num_attention_heads
+            and layer.tp_k_head_num == self.num_kv_heads
+            and layer.head_dim == self.head_dim
+            and layer.v_head_dim == self.head_dim
+            and (layer.logit_cap > 0) == self.has_softcap
+            and q_dtype == self.kv_cache_dtype
+        )
+
+    def glue_draft_metadata(self) -> str:
+        # A DFlash draft block's static-verify prep is one device kernel over the runner's
+        # slots, req_to_token and this backend's buffers (_set_decode_page_metadata);
+        # host-fed preps and the unaudited ones keep the eager path.
+        for bad, why in (
+            (
+                not envs.SGLANG_ENABLE_DFLASH_FA_DRAFT_METADATA_GLUE.get(),
+                "SGLANG_ENABLE_DFLASH_FA_DRAFT_METADATA_GLUE is off",
+            ),
+            (not self.is_dflash_draft_runner, "not a DFlash draft runner"),
+            (self.fa_impl_ver != 4, "not FlashAttention 4"),
+            (self.use_mla, "MLA"),
+            (self.is_encoder_decoder, "encoder lengths"),
+            (self.topk > 1, "tree drafting"),
+            (self.needs_cpu_seq_lens, "host sequence lengths"),
+            (self.kv_index_translator.is_translating, "a host-fed KV plan"),
+            (self.use_sliding_window_kv_pool, "a sliding-window pool"),
+            (self.is_prefill_aware_swa, "prefill-aware SWA"),
+        ):
+            if bad:
+                return why
+        return ""
 
     def validate_elastic_cuda_graph_recapture(self) -> None:
         if self.use_mla and self.fa_impl_ver != 3:
@@ -1786,6 +1910,26 @@ class FlashAttentionBackend(AttentionBackend):
                     **kwargs,
                 )
             else:
+                # Only metadata built by _refresh_verify_schedule is set on this path. It
+                # describes a plain causal layer of this backend: full attention, or the
+                # backend's own sliding window over the verify's shared inputs.
+                sched_meta = None
+                if (
+                    self._share_verify_schedule
+                    and causal
+                    and not use_local_attn
+                    and not use_cascade_attn
+                    and not layer.is_cross_attention
+                    and sinks is None
+                    and self._layer_fits_verify_schedule(layer, q.dtype)
+                ):
+                    if not is_swa_layer:
+                        sched_meta = metadata.scheduler_metadata
+                    elif (
+                        window_size == (self.sliding_window_size, 0)
+                        and metadata.swa_spec_metadata is None
+                    ):
+                        sched_meta = metadata.swa_scheduler_metadata
                 result = flash_attn_with_kvcache(
                     q=q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim),
                     k_cache=key_cache,
@@ -1803,6 +1947,7 @@ class FlashAttentionBackend(AttentionBackend):
                     num_splits=self.num_splits,
                     out=_fa_out,
                     ver=self.fa_impl_ver,
+                    scheduler_metadata=sched_meta,
                     **kwargs,
                 )
 
@@ -2459,6 +2604,8 @@ class FlashAttentionBackend(AttentionBackend):
             )
         else:
             self._sched_meta_buf = None
+        if self._sched_meta_buf is not None and self._share_swa_verify_schedule:
+            self._swa_sched_meta_buf = torch.zeros_like(self._sched_meta_buf)
 
         if self.local_attn_builder is not None:
             self.decode_cuda_graph_local_attn_metadata = (
@@ -3029,8 +3176,8 @@ class FlashAttentionBackend(AttentionBackend):
                     # When topk = 1, we use the normal decode metadata
                     metadata = self.decode_cuda_graph_metadata[bs]
                     # Page table built on-device (self-guards on cache_seqlens);
-                    # max_seq_len_k left unset -- unread here (scheduler_metadata
-                    # is normal-decode-only).
+                    # max_seq_len_k left unset -- unread here (draft decode has no
+                    # scheduler_metadata).
                     self._set_decode_page_metadata(
                         plan,
                         metadata,
@@ -3186,11 +3333,11 @@ class FlashAttentionBackend(AttentionBackend):
                     verify_delta = self.speculative_num_draft_tokens
 
                 # Page table built on-device (self-guards on cache_seqlens);
-                # max_seq_len_k left unset -- unread here (scheduler_metadata is
-                # normal-decode-only).
+                # max_seq_len_k left unset -- unread here.
                 self._set_decode_page_metadata(
                     plan, metadata, req_pool_indices, verify_lens, verify_delta
                 )
+                self._refresh_verify_schedule(metadata, bs)
             else:
                 # When topk > 1, we need two specific target verify metadata, and then merge states
                 # 1. The first half of metadata for prefix tokens

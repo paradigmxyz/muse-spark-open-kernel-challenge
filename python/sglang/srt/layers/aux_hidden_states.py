@@ -35,19 +35,33 @@ class AuxHiddenStatePacker:
 
     ``for_batch`` writes into a decode graph runner's buffer when the batch
     carries one, so every graph size aliases it instead of pinning its own.
+
+    ``dtype`` makes each copy convert captures to it; by default the buffer
+    takes the captures' dtype.
     """
 
-    def __init__(self, num_captures: int, out: Optional[torch.Tensor] = None) -> None:
+    def __init__(
+        self,
+        num_captures: int,
+        out: Optional[torch.Tensor] = None,
+        dtype: Optional[torch.dtype] = None,
+    ) -> None:
         self._num_captures = int(num_captures)
         self._buffer = out
+        self._dtype = dtype
         self._feature_size: Optional[int] = None
         self._idx = 0
 
     @classmethod
     def for_batch(
-        cls, forward_batch: ForwardBatch, num_captures: int
+        cls,
+        forward_batch: ForwardBatch,
+        num_captures: int,
+        dtype: Optional[torch.dtype] = None,
     ) -> AuxHiddenStatePacker:
-        return cls(num_captures, out=forward_batch.aux_hidden_states_buffer)
+        return cls(
+            num_captures, out=forward_batch.aux_hidden_states_buffer, dtype=dtype
+        )
 
     def slot(self, like: torch.Tensor) -> torch.Tensor:
         """Take the next capture's view of the packed buffer, shaped like ``like``,
@@ -56,12 +70,13 @@ class AuxHiddenStatePacker:
         if self._feature_size is None:
             self._feature_size = feature_size
             shape = (*like.shape[:-1], feature_size * self._num_captures)
+            dtype = like.dtype if self._dtype is None else self._dtype
             if self._buffer is None:
-                self._buffer = like.new_empty(shape)
-            elif self._buffer.shape != shape or self._buffer.dtype != like.dtype:
+                self._buffer = like.new_empty(shape, dtype=dtype)
+            elif self._buffer.shape != shape or self._buffer.dtype != dtype:
                 raise ValueError(
                     f"aux hidden output buffer is {tuple(self._buffer.shape)} "
-                    f"{self._buffer.dtype}, captures need {shape} {like.dtype}"
+                    f"{self._buffer.dtype}, captures need {shape} {dtype}"
                 )
         start = self._idx * self._feature_size
         self._idx += 1

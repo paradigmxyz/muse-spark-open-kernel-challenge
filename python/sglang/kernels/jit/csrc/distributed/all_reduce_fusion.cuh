@@ -31,6 +31,7 @@
 #include <sgl_kernel/tensor.h>
 #include <sgl_kernel/utils.h>
 
+#include <sgl_kernel/cta.cuh>
 #include <sgl_kernel/math.cuh>
 #include <sgl_kernel/runtime.cuh>
 #include <sgl_kernel/type.cuh>
@@ -97,6 +98,10 @@ struct MoeFinalizeAllReduceParams {
   const bf16_t* add_residual = nullptr;
   bf16_t* residual_out = nullptr;
   float norm_weight_offset = 0.0f;  // 1.0 for Gemma RMSNorm
+  // Muse Spark: gemm2 holds per-slot rows [T * kTopK, kHiddenDim] and idx their local
+  // expert ids; each live slot is RMS-normalized weight-first before the weighted sum.
+  const bf16_t* muse_post_weight = nullptr;  // [kHiddenDim]
+  float muse_post_eps = 0.0f;
 };
 
 template <uint32_t kHiddenDim, uint32_t kWorldSize, typename WeightT>
@@ -221,7 +226,7 @@ finalize_vec(const MoeFinalizeAllReduceParams<kWorldSize, WeightT>& params, uint
   WeightT w[kTopK];
 #pragma unroll
   for (uint32_t k = 0; k < kTopK; ++k) {
-    rows[k] = idx[k];
+    rows[k] = params.muse_post_weight != nullptr ? (idx[k] >= 0 ? int32_t(token * kTopK + k) : -1) : idx[k];
     w[k] = weights[k];
   }
 
@@ -243,6 +248,45 @@ finalize_vec(const MoeFinalizeAllReduceParams<kWorldSize, WeightT>& params, uint
 #pragma unroll
   for (uint32_t j = 0; j < 4; ++j) {
     acc[j] = fp32x2_t{0.0f, 0.0f};
+  }
+
+  // Muse Spark's post-expert finalize, in fused_post_expert_norm_weighted_sum's order:
+  // y = x * w, y * rsqrt(mean(y^2) + eps), FMA with the slot score, one BF16 rounding.
+  // The block is the whole row (cluster size 1, one vector per thread, checked on the host).
+  if constexpr (kHiddenDim == 4096 && kTopK == 8 && !kHasShared) {
+    if (params.muse_post_weight != nullptr) {
+      __shared__ float norm_scratch[kHiddenDim / 8 / kWarpThreads];
+      StageVec nw;
+      nw.load(params.muse_post_weight, hvec);
+#pragma unroll
+      for (uint32_t k = 0; k < kTopK; ++k) {
+        if (rows[k] < 0) continue;  // the same for the whole row
+        fp32x2_t y[4];
+        float sq = 0.0f;
+#pragma unroll
+        for (uint32_t j = 0; j < 4; ++j) {
+          const auto v = cast<fp32x2_t>(in[k][j]);
+          const auto g = cast<fp32x2_t>(nw[j]);
+          y[j] = fp32x2_t{v.x * g.x, v.y * g.y};
+          sq = __fadd_rn(sq, __fmul_rn(y[j].x, y[j].x));
+          sq = __fadd_rn(sq, __fmul_rn(y[j].y, y[j].y));
+        }
+        const float total = cta::reduce_sum<kHiddenDim / 8>(sq, norm_scratch);
+        __syncthreads();  // norm_scratch is reused by the next slot
+        const float inv = math::rsqrt(total * (1.0f / kHiddenDim) + params.muse_post_eps);
+        const float score = cast<fp32_t>(w[k]);
+#pragma unroll
+        for (uint32_t j = 0; j < 4; ++j) {
+          acc[j].x = fmaf(y[j].x * inv, score, acc[j].x);
+          acc[j].y = fmaf(y[j].y * inv, score, acc[j].y);
+        }
+      }
+      StageVec result;
+#pragma unroll
+      for (uint32_t j = 0; j < 4; ++j)
+        result[j] = cast<bf16x2_t>(acc[j]);
+      return result;
+    }
   }
 
 #pragma unroll
@@ -677,6 +721,49 @@ struct MoeFinalizeAllReduceKernel {
         shared_gate);
   }
 
+  /// out = allreduce over ranks of sum_k w[t, k] * RMSNorm_weight_first(slot_out[t * kTopK + k])
+  /// over the live slots (slot_ids >= 0), Muse Spark's post-expert finalize. `two_shot` picks the
+  /// owner-reduced push (see moe_finalize_all_reduce_kernel); both give the same bits.
+  static void run_muse_post_norm(
+      CommunicatorRef ref,
+      TensorView out,
+      TensorView slot_out,
+      TensorView slot_ids,
+      TensorView expert_weights,
+      TensorView post_norm_weight,
+      double eps,
+      bool two_shot) {
+    static_assert(!kMhc);
+    CHECK_HOST(kHiddenDim == 4096 && kTopK == 8 && kClusterSize == 1)
+        << "the Muse post-norm finalize is built for hidden 4096, top-8, one block per row";
+    run_impl(
+        ref,
+        out,
+        slot_out,
+        slot_ids,
+        expert_weights,
+        std::nullopt,
+        std::nullopt,
+        0.0,
+        false,
+        std::nullopt,
+        std::nullopt,
+        std::nullopt,
+        std::nullopt,
+        std::nullopt,
+        std::nullopt,
+        std::nullopt,
+        std::nullopt,
+        std::nullopt,
+        std::nullopt,
+        0.0,
+        two_shot,
+        1,
+        std::nullopt,
+        post_norm_weight,
+        eps);
+  }
+
   /// run() with the norm epilogue preceded by a residual add:
   /// residual_out = bf16(allreduce(...) + add_residual), out = RMSNorm(fp32 sum).
   /// `residual_out` may alias `add_residual`; `weight_offset` is 1.0 for Gemma RMSNorm.
@@ -883,7 +970,9 @@ struct MoeFinalizeAllReduceKernel {
       double weight_offset = 0.0,
       bool two_shot = false,
       int64_t vecs_per_thread = 1,
-      std::optional<TensorView> shared_gate = std::nullopt) {
+      std::optional<TensorView> shared_gate = std::nullopt,
+      std::optional<TensorView> muse_post_weight = std::nullopt,
+      double muse_post_eps = 0.0) {
     using namespace host;
     const auto& comm = *ref.get();
     const auto& push = comm.get_push_obj();
@@ -943,6 +1032,14 @@ struct MoeFinalizeAllReduceKernel {
           .with_dtype<bf16_t>()
           .with_device<kDLCUDA>(device)
           .verify(norm_weight.value());
+    }
+    if (muse_post_weight.has_value()) {
+      TensorMatcher({kHiddenDim})
+          .with_strides({1})
+          .with_dtype<bf16_t>()
+          .with_device<kDLCUDA>(device)
+          .verify(muse_post_weight.value());
+      CHECK_HOST(P.unwrap() == T.unwrap() * kTopK) << "Muse post-norm finalize reads one row per slot";
     }
     const auto num_tokens = static_cast<uint32_t>(T.unwrap());
     if constexpr (kQuant) {
@@ -1010,6 +1107,9 @@ struct MoeFinalizeAllReduceKernel {
             add_residual.has_value() ? static_cast<const bf16_t*>(add_residual.value().data_ptr()) : nullptr,
         .residual_out = add_residual.has_value() ? static_cast<bf16_t*>(residual_out.value().data_ptr()) : nullptr,
         .norm_weight_offset = static_cast<float>(weight_offset),
+        .muse_post_weight =
+            muse_post_weight.has_value() ? static_cast<const bf16_t*>(muse_post_weight.value().data_ptr()) : nullptr,
+        .muse_post_eps = static_cast<float>(muse_post_eps),
     };
 
     const auto has_shared = shared_output.has_value();

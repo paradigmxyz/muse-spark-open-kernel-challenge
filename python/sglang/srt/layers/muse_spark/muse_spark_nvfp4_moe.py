@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from typing import cast
 
 import torch
@@ -11,6 +12,8 @@ from sglang.srt.layers.quantization.modelopt_quant import (
     _compute_gemm1_alphas,
 )
 from sglang.srt.layers.utils import copy_or_rebind_param
+
+logger = logging.getLogger(__name__)
 
 
 def _align_fp4_moe_weights_for_flashinfer_trtllm(layer) -> None:
@@ -125,6 +128,8 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
     )
 
     def _process_weights_for_marlin(self, layer):
+        if layer.use_hopper_bank:
+            return self._process_weights_for_hopper(layer)
         for alias, native in self._MARLIN_PARAM_ALIASES:
             setattr(layer, alias, getattr(layer, native))
         result = super().process_weights_after_loading(layer)
@@ -137,6 +142,56 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
             elif hasattr(layer, native):
                 delattr(layer, native)
         return result
+
+    @torch.no_grad()
+    def _process_weights_for_hopper(self, layer):
+        """Repack the native expert tensors into the Hopper engines' banks, in their own storage."""
+        from sglang.kernels.ops.moe import muse_spark_hopper_moe as hopper_moe
+        from sglang.srt.layers.quantization.marlin_utils_fp4 import (
+            nvfp4_marlin_process_global_scale,
+        )
+
+        def global_scale(scale_2: torch.Tensor) -> torch.Tensor:
+            # As the Marlin path: one scale per expert (w13's gate column), BF16 first.
+            scale_2 = scale_2 if scale_2.dim() == 1 else scale_2[:, 0]
+            processed = nvfp4_marlin_process_global_scale(
+                scale_2.to(layer.params_dtype)
+            )
+            return processed.contiguous()
+
+        # A bank is larger than its weights, so one carved from a freed weight block strands
+        # the rest of it (measured: 13 GB per rank at TP8/EP8). The loader keeps a layer's
+        # native tensors alive until this method has returned, so the previous layer's are
+        # handed back to the driver here, before this layer's banks are allocated.
+        torch.cuda.synchronize(layer.gate_up_proj.device)
+        torch.cuda.empty_cache()
+        native = (
+            (layer.gate_up_proj, layer.gate_up_proj_weight_scale, True),
+            (layer.down_proj, layer.down_proj_weight_scale, False),
+        )
+        banks = [
+            hopper_moe.pack_nvfp4_bank(weight.data, scale.data, gate_up=gate_up)
+            for weight, scale, gate_up in native
+        ]
+        for bank, (weight, scale, _) in zip(banks, native):
+            hopper_moe.adopt_bank_storage(bank, weight, scale)
+        # Frees this layer's native blocks only for a caller that holds no reference to them.
+        torch.cuda.synchronize()  # the pack kernels still read the native tensors
+        torch.cuda.empty_cache()
+        layer.hopper_banks = (
+            *banks,
+            global_scale(layer.gate_up_proj_weight_scale_2.data),
+            global_scale(layer.down_proj_weight_scale_2.data),
+        )
+        layer.hopper_workspace = hopper_moe.decode_workspace(banks[0].device.index)
+        hopper_moe.build_modules()
+        if layer.logs_bank_memory:
+            # Reserved far above allocated means banks were carved from freed weight blocks.
+            logger.info(
+                "Muse Spark Hopper MoE banks packed: %.2f GiB allocated, %.2f GiB reserved.",
+                torch.cuda.memory_allocated(banks[0].device) / 2**30,
+                torch.cuda.memory_reserved(banks[0].device) / 2**30,
+            )
 
     def process_weights_after_loading(self, layer):
         """Prepare the TRT-LLM layout from native HF parameters in place."""

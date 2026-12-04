@@ -192,6 +192,7 @@ def inplace_fused_experts(
     gate_up_interleaved: bool = True,
     a1_q: Optional[torch.Tensor] = None,
     fuse_swiglu_interleaved: bool = False,
+    config_num_tokens: Optional[int] = None,
 ) -> None:
     fused_experts_impl(
         hidden_states,
@@ -226,6 +227,7 @@ def inplace_fused_experts(
         gate_up_interleaved=gate_up_interleaved,
         a1_q=a1_q,
         fuse_swiglu_interleaved=fuse_swiglu_interleaved,
+        config_num_tokens=config_num_tokens,
     )
 
 
@@ -263,6 +265,8 @@ def outplace_fused_experts(
     a1_q: Optional[torch.Tensor] = None,
     fuse_swiglu_interleaved: bool = False,
     no_combine_keep_router_weight: bool = False,
+    gate_up_concatenated: bool = False,
+    config_num_tokens: Optional[int] = None,
 ) -> torch.Tensor:
     return fused_experts_impl(
         hidden_states,
@@ -298,6 +302,8 @@ def outplace_fused_experts(
         a1_q=a1_q,
         fuse_swiglu_interleaved=fuse_swiglu_interleaved,
         no_combine_keep_router_weight=no_combine_keep_router_weight,
+        gate_up_concatenated=gate_up_concatenated,
+        config_num_tokens=config_num_tokens,
     )
 
 
@@ -323,7 +329,10 @@ def fused_experts(
     block_shape: Optional[List[int]] = None,
     a1_q: Optional[torch.Tensor] = None,
     fuse_swiglu_interleaved: bool = False,
+    gate_up_concatenated: bool = False,
+    config_num_tokens: Optional[int] = None,
 ):
+    """``config_num_tokens``: the token count to look the tile config up by (default: T)."""
     topk_weights, topk_ids, _ = topk_output
     filter_expert = (
         moe_runner_config.num_experts is None
@@ -331,6 +340,7 @@ def fused_experts(
     )
     if moe_runner_config.inplace:
         assert not moe_runner_config.no_combine, "no combine + inplace makes no sense"
+        assert not gate_up_concatenated, "only the outplace path remaps gate/up"
         inplace_fused_experts(
             hidden_states,
             w1,
@@ -362,6 +372,7 @@ def fused_experts(
             gate_up_interleaved=moe_runner_config.gate_up_interleaved,
             a1_q=a1_q,
             fuse_swiglu_interleaved=fuse_swiglu_interleaved,
+            config_num_tokens=config_num_tokens,
         )
         return hidden_states
     else:
@@ -398,6 +409,8 @@ def fused_experts(
             a1_q=a1_q,
             fuse_swiglu_interleaved=fuse_swiglu_interleaved,
             no_combine_keep_router_weight=moe_runner_config.no_combine_keep_router_weight,
+            gate_up_concatenated=gate_up_concatenated,
+            config_num_tokens=config_num_tokens,
         )
 
 
@@ -451,6 +464,7 @@ def _prepare_fused_moe_run(
     use_int4_w4a16: bool,
     per_channel_quant: bool,
     block_shape: Optional[List[int]],
+    config_num_tokens: Optional[int] = None,
 ):
     """Resolve config, down_config, TMA flag, and aligned expert routing ids.
 
@@ -476,7 +490,7 @@ def _prepare_fused_moe_run(
         (w2.shape[0], w2.shape[1], w2.shape[2] - padded_size),
         topk_ids.shape[1],
         config_dtype,
-        num_tokens,
+        num_tokens if config_num_tokens is None else config_num_tokens,
         block_shape=block_shape,
         per_channel_quant=per_channel_quant,
         return_down_config=True,
@@ -561,6 +575,7 @@ def _fused_moe_kernel_sequence(
     fuse_swiglu_interleaved: bool = False,
     defer_sum: bool = False,
     no_combine_keep_router_weight: bool = False,
+    gate_up_concatenated: bool = False,
 ) -> torch.Tensor:
     """Run the MoE kernel/activation/kernel/combine sequence in a single shot.
 
@@ -692,9 +707,10 @@ def _fused_moe_kernel_sequence(
         per_channel_quant=per_channel_quant,
         block_shape=block_shape,
         c_sorted=down_moe_use_tma,
-        b_use_tma=up_moe_use_tma,
+        b_use_tma=up_moe_use_tma and not gate_up_concatenated,
         filter_expert=filter_expert,
         fuse_swiglu=fuse_swiglu_interleaved,
+        gate_up_concatenated=gate_up_concatenated,
     )
 
     if hooks and hooks.after_gate_up:
@@ -871,11 +887,15 @@ def _fused_moe_kernel_sequence(
 
     del intermediate_cache1
 
-    intermediate_cache3 = torch.empty(
-        (num_tokens, topk, w2.shape[1]),
-        device=hidden_states.device,
-        dtype=hidden_states.dtype,
-    )
+    if no_combine and not hooks:
+        # GEMM2 writes the per-expert rows straight to out_hidden_states (same shape).
+        intermediate_cache3 = out_hidden_states
+    else:
+        intermediate_cache3 = torch.empty(
+            (num_tokens, topk, w2.shape[1]),
+            device=hidden_states.device,
+            dtype=hidden_states.dtype,
+        )
 
     # LoRA hooks force the second kernel to write to intermediate_cache3 so
     # hooks.after_down can inspect/modify it before reduction. Non-unit routed
@@ -1107,6 +1127,8 @@ def fused_experts_impl(
     fuse_swiglu_interleaved: bool = False,
     defer_sum: bool = False,
     no_combine_keep_router_weight: bool = False,
+    gate_up_concatenated: bool = False,
+    config_num_tokens: Optional[int] = None,
 ):
     padded_size = padding_size
     if not (use_fp8_w8a8 or use_int8_w8a8) or block_shape is not None or _use_aiter:
@@ -1144,6 +1166,7 @@ def fused_experts_impl(
         use_int4_w4a16=use_int4_w4a16,
         per_channel_quant=per_channel_quant,
         block_shape=block_shape,
+        config_num_tokens=config_num_tokens,
     )
 
     return _fused_moe_kernel_sequence(
@@ -1189,6 +1212,7 @@ def fused_experts_impl(
         fuse_swiglu_interleaved=fuse_swiglu_interleaved,
         defer_sum=defer_sum,
         no_combine_keep_router_weight=no_combine_keep_router_weight,
+        gate_up_concatenated=gate_up_concatenated,
     )
 
 
