@@ -24,6 +24,13 @@ MUSE_SPARK_ENV_DEFAULTS = (
     (envs.SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS, False),
 )
 
+# DFlash v2 reserves the next decode step's KV slots during the current step.
+# Run that preparation, and its length copies, on a private stream so it
+# overlaps the previous step's forward instead of serializing with it.
+MUSE_SPARK_DFLASH_ENV_DEFAULTS = (
+    (envs.SGLANG_ENABLE_OVERLAP_PLAN_STREAM, True),
+)
+
 
 def _muse_spark_arch_of(hf_config: Any) -> str | None:
     architectures = getattr(hf_config, "architectures", None) or []
@@ -51,7 +58,7 @@ def apply_muse_spark_env_defaults(server_args: Any) -> None:
         return
 
     applied = []
-    for field, value in MUSE_SPARK_ENV_DEFAULTS:
+    for field, value in (*MUSE_SPARK_ENV_DEFAULTS, *MUSE_SPARK_DFLASH_ENV_DEFAULTS):
         if not field.is_set():
             field.set(value)
             applied.append(f"{field.name}={value}")
