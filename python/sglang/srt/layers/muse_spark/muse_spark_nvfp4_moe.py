@@ -136,6 +136,13 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
                 del layer._parameters[native]
             elif hasattr(layer, native):
                 delattr(layer, native)
+        try:  # opt-in (MUSE_FAST_OWNMOE=1): in-place lossless conversion to the own-kernel layout, self-checked
+            from sglang.srt.layers.muse_fast import ownmoe as _muse_own
+
+            if _muse_own.ENABLED:
+                _muse_own.convert_layer(layer)
+        except ImportError:
+            pass
         return result
 
     def process_weights_after_loading(self, layer):

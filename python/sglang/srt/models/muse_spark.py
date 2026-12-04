@@ -188,8 +188,12 @@ def _split_bf16_router_supported() -> bool:
 
 
 def _use_split_bf16_router(num_tokens: int) -> bool:
-    if num_tokens <= ROUTER_GEMM_MAX_TOKENS or not _split_bf16_router_supported():
+    if not _split_bf16_router_supported():
         return False
+    if num_tokens <= ROUTER_GEMM_MAX_TOKENS:
+        # <= 8 tokens: SGLang's own hi/lo split math (used above 8 tokens) in the one-launch fast router
+        # (bf16_proj judge, router m=8: 26.2 us FP32 skinny GEMM vs 6.6 us), self-checked per bucket.
+        return num_tokens > 0 and _fast_router is not None and _fast_router.SMALL_M_ENABLED
     return True
 
 
@@ -207,6 +211,16 @@ def _fused_norm_boundary(
             residual_add, MuseSpark1xNormPreservingResidualConnection
         ),
     )
+
+
+try:  # lossless 12-bit pooler weights for <= 8 tokens (load-time bit-exact check; stock fallback)
+    from sglang.srt.layers.muse_fast import c12 as _fast_c12
+except Exception:  # noqa: BLE001
+    _fast_c12 = None
+try:  # single-launch hi/lo router (self-checked per token bucket; stock fallback)
+    from sglang.srt.layers.muse_fast import router as _fast_router
+except Exception:  # noqa: BLE001
+    _fast_router = None
 
 
 class MuseSpark1xRouter(nn.Module):
@@ -238,6 +252,15 @@ class MuseSpark1xRouter(nn.Module):
         self._split2_key = key
 
     def forward_split2(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        # Same math (bf16 x, hi + lo bf16 weights, FP32 accumulate) in one launch when its bucket self-checked.
+        if _fast_router is not None and hidden_states.dim() == 2:
+            fr = getattr(self, "_fast", None)
+            if fr is None:
+                fr = self._fast = _fast_router.FastRouter()
+            return fr(hidden_states, self.weight, lambda: self._forward_split2_stock(hidden_states))
+        return self._forward_split2_stock(hidden_states)
+
+    def _forward_split2_stock(self, hidden_states: torch.Tensor) -> torch.Tensor:
         self._build_split2()
         x = hidden_states.to(torch.bfloat16)
         acc = torch.mm(x, self._split2_hi, out_dtype=torch.float32)
@@ -816,9 +839,15 @@ class MuseSpark1xMoE(nn.Module):
             ):
                 expert_input = gemm_ag(comm, hidden_states, self.pre_expert_proj.weight)
             else:
-                expert_input = bf16_gemm_dispatch(
-                    hidden_states, self.pre_expert_proj.weight, None
+                expert_input = (
+                    _fast_c12.maybe_forward(self.pre_expert_proj, hidden_states)
+                    if _fast_c12 is not None
+                    else None
                 )
+                if expert_input is None:
+                    expert_input = bf16_gemm_dispatch(
+                        hidden_states, self.pre_expert_proj.weight, None
+                    )
         if prepare_early:
             prepared_input = self.experts.prepare_input(
                 expert_input, self.pre_expert_norm
@@ -1627,6 +1656,10 @@ class MuseSparkTextForCausalLM(nn.Module):
         for module in self.modules():
             if isinstance(module, MuseSpark1xRMSNorm):
                 module.precompute_effective_weight()
+        if _fast_c12 is not None and not _is_cpu:
+            for module in self.modules():
+                if isinstance(module, MuseSpark1xMoE) and isinstance(module.pre_expert_proj, nn.Linear):
+                    _fast_c12.prepare_module(module.pre_expert_proj)
         # Must follow precompute_effective_weight: the finalize op binds the weight.
         for module in self.modules():
             if (

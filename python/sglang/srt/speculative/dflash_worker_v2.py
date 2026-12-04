@@ -118,6 +118,11 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+from sglang.srt.speculative import dflash_ngram_assist as _ngram_assist
+
+# Prompt-lookup assistance for DFlash drafts (lossless: only candidate values change, see dflash_ngram_assist).
+_NGRAM_ASSIST_ENABLED = True
+
 _FusedKVMaterializeHelper = None
 
 
@@ -2184,6 +2189,61 @@ class DFlashWorkerV2(BaseSpecWorker):
             self._new_seq_lens_bufs[slot][:bs],
         )
 
+    def _ngram_history(self):
+        hist = getattr(self, "_ngram_hist_obj", None)
+        if hist is None:
+            r2t = self.model_runner.req_to_token_pool.req_to_token
+            if r2t.shape[0] * r2t.shape[1] * 4 > _ngram_assist.MAX_HISTORY_BYTES:
+                raise RuntimeError(f"history {tuple(r2t.shape)} too large")
+            hist = _ngram_assist.NgramHistory(r2t.shape[0], r2t.shape[1], r2t.device)
+            self._ngram_hist_obj = hist
+        return hist
+
+    def _ngram_disable(self, where: str, e: Exception) -> None:
+        global _NGRAM_ASSIST_ENABLED
+        _NGRAM_ASSIST_ENABLED = False
+        logger.warning("DFLASH n-gram assist disabled (%s): %s", where, e)
+
+    def _ngram_note_prefill(self, batch: ScheduleBatch) -> None:
+        """Host-side copy of each prefilled request's tokens (prompt + outputs so far) into the history."""
+        if not _NGRAM_ASSIST_ENABLED:
+            return
+        try:
+            hist = self._ngram_history()
+            for req in batch.reqs:
+                row = req.kv.req_pool_idx
+                if row is not None:
+                    hist.write_prefix(int(row), req.get_fill_ids())
+        except Exception as e:  # noqa: BLE001
+            self._ngram_disable("prefill", e)
+
+    def _ngram_propose(self, batch: ScheduleBatch, prefix_lens, block_ids, draft_next):
+        if not _NGRAM_ASSIST_ENABLED or self._selector_sample is not None:
+            return draft_next
+        try:
+            hist = self._ngram_history()
+            rows = batch.req_pool_indices.view(-1)
+            hist.write_current(rows, prefix_lens.view(-1), block_ids[:, 0])
+            lens = prefix_lens.view(-1) + 1
+            if _ngram_assist._HAVE_TRITON and draft_next.is_cuda:
+                out, _ = _ngram_assist.propose_fused(hist.hist, rows, lens, draft_next)
+            else:
+                out, _ = _ngram_assist.propose(hist.hist, rows, lens, draft_next)
+            return out
+        except Exception as e:  # noqa: BLE001
+            self._ngram_disable("propose", e)
+            return draft_next
+
+    def _ngram_commit(self, batch: ScheduleBatch, prefix_lens, out_tokens, commit_lens) -> None:
+        if not _NGRAM_ASSIST_ENABLED:
+            return
+        try:
+            self._ngram_history().commit(
+                batch.req_pool_indices.view(-1), prefix_lens.view(-1), out_tokens, commit_lens.view(-1)
+            )
+        except Exception as e:  # noqa: BLE001
+            self._ngram_disable("commit", e)
+
     def _accept_block(
         self,
         *,
@@ -2352,6 +2412,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                 return_kv_loc_plan=True,
             )
             kv_loc_plan, batch_output.kv_loc_plan = batch_output.kv_loc_plan, None
+            self._ngram_note_prefill(batch)
 
             logits_output, next_token_ids = (
                 batch_output.logits_output,
@@ -2807,6 +2868,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                     lm_head=lm_head,
                 ).view(bs, int(self.block_size) - 1)
 
+        draft_next = self._ngram_propose(batch, prefix_lens, block_ids, draft_next)
         draft_tokens = self._draft_block_tokens_buf[:bs]
         draft_tokens[:, 0].copy_(block_ids[:, 0])
         draft_tokens[:, 1:].copy_(draft_next)
@@ -2934,6 +2996,7 @@ class DFlashWorkerV2(BaseSpecWorker):
             bs=bs,
             target_predict=target_predict,
         )
+        self._ngram_commit(batch, prefix_lens, out_tokens, commit_lens)
 
         sampling_mask_capture = SpeculativeSamplingMaskCapture.from_logits(
             sampling_info,
