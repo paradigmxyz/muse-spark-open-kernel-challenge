@@ -517,6 +517,29 @@ class MuseSpark1xFp4Experts(nn.Module):
             has_inactive_prefix_count=expert_map is None,
         ).view(num_tokens, topk, size_k), local_topk_ids
 
+    def _forward_sm90(
+        self,
+        experts,
+        hidden_states: torch.Tensor,
+        topk_scores: torch.Tensor,
+        topk_ids: torch.Tensor,
+        post_expert_norm: nn.Module,
+    ) -> torch.Tensor:
+        """Experts, post-expert norm and weighted sum in one SM90 kernel (weights packed at load)."""
+        if self._post_expert_norm is not post_expert_norm:
+            self.set_post_expert_norm(post_expert_norm)
+        if (
+            not self._post_expert_norm_weight_first
+            or self._post_expert_norm_eps != 1e-8
+        ):
+            raise ValueError(
+                "The SM90 NVFP4 expert kernel implements the weight-first post-expert "
+                "norm with eps 1e-8; set SGLANG_MUSE_SPARK_SM90_MOE=0 for this model."
+            )
+        return experts(
+            hidden_states, topk_ids, topk_scores, self._post_expert_norm_weight
+        )
+
     def _forward_marlin(
         self,
         hidden_states: torch.Tensor,
@@ -538,6 +561,11 @@ class MuseSpark1xFp4Experts(nn.Module):
             )
         if pre_expert_norm is not None:
             hidden_states = pre_expert_norm(hidden_states)
+        sm90_experts = getattr(self, "sm90_experts", None)
+        if sm90_experts is not None:
+            return self._forward_sm90(
+                sm90_experts, hidden_states, topk_scores, topk_ids, post_expert_norm
+            )
         expert_outputs, local_topk_ids = self._marlin_expert_outputs(
             hidden_states, topk_scores, topk_ids
         )

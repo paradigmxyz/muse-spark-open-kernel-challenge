@@ -2026,6 +2026,12 @@ class Envs:
     SGLANG_ENABLE_MUSE_SPARK_FINALIZE_AR = EnvBool(True)
     # Fuse the unpooler all-gather into the FFN-boundary norm-residual kernel.
     SGLANG_ENABLE_MUSE_SPARK_AG_NORM_FUSION = EnvBool(True)
+    # On SM90 with FA3 and an FP8 KV cache, run Muse's speculative-verify attention (QK norm, KV store,
+    # attention, output norm-gate) as one Triton chain (kernels/ops/attention/muse_spark_gated_verify_attention.py).
+    SGLANG_MUSE_SPARK_VERIFY_ATTENTION = EnvBool(True)
+    # With --moe-runner-backend marlin on SM90, run the NVFP4 routed experts with the single-kernel
+    # W4A16 path (kernels/ops/moe/muse_spark_nvfp4_moe_sm90.py) instead of Marlin when a layer qualifies.
+    SGLANG_MUSE_SPARK_SM90_MOE = EnvBool(True)
     SGLANG_USE_CUSTOM_ROUTER_SUM = EnvBoolWithAlias(
         False, deprecated_name="SGLANG_USE_TRITON_ROUTER_SUM"
     )

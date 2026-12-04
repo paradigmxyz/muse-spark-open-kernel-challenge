@@ -6,11 +6,13 @@ from typing import cast
 
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.layers.quantization.modelopt_quant import (
     ModelOptNvFp4FusedMoEMethod,
     _compute_gemm1_alphas,
 )
 from sglang.srt.layers.utils import copy_or_rebind_param
+from sglang.srt.utils.common import print_info_once, print_warning_once
 
 
 def _align_fp4_moe_weights_for_flashinfer_trtllm(layer) -> None:
@@ -138,10 +140,66 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
                 delattr(layer, native)
         return result
 
+    def _process_weights_for_sm90_kernel(self, layer) -> bool:
+        """Pack the experts for the SM90 single-kernel W4A16 path instead of Marlin, if the layer qualifies.
+
+        Same math as the Marlin path, including its global scales: the gate column of
+        gate_up_proj_weight_scale_2 (the post-expert norm cancels the gate/up ratio) and
+        down_proj_weight_scale_2, both rounded to the activation dtype as Marlin does. The repack is
+        lossless (bit/byte permutations of the NVFP4 codes and scales), and the native tensors are freed
+        afterwards, as the Marlin branch frees them.
+        """
+        from sglang.kernels.ops.moe import muse_spark_nvfp4_moe_sm90 as nvfp4_moe_sm90
+
+        if not envs.SGLANG_MUSE_SPARK_SM90_MOE.get():
+            return False
+        w13 = layer.gate_up_proj
+        if not nvfp4_moe_sm90.supported(
+            w13.device,
+            w13.shape[0],
+            layer.hidden_size,
+            layer.intermediate_size_per_partition,
+            layer.top_k,
+        ):
+            return False
+        bits = nvfp4_moe_sm90.scale_bits(
+            layer.gate_up_proj_weight_scale, layer.down_proj_weight_scale
+        )
+        if bits is None:
+            print_warning_once(
+                "Muse Spark NVFP4 experts: block scales outside the positive normal "
+                "E4M3 range; keeping Marlin for these layers."
+            )
+            return False
+        # Earlier layers' natives are freed only after their hook returns, into cached blocks smaller
+        # than a packed w13; release them first so packed copies are not carved out of them, which
+        # pins the remainders (~12 GB per GPU on 8 x H200).
+        torch.cuda.empty_cache()
+        dtype = layer.params_dtype
+        layer.sm90_experts = nvfp4_moe_sm90.Nvfp4MoeSm90(
+            w13.data,
+            layer.gate_up_proj_weight_scale.data,
+            layer.gate_up_proj_weight_scale_2.data[:, 0].to(dtype).float(),
+            layer.down_proj.data,
+            layer.down_proj_weight_scale.data,
+            layer.down_proj_weight_scale_2.data.to(dtype).float(),
+            six_bit=bits == 6,
+            local_start=layer.local_expert_offset,
+        )
+        for _, native in self._MARLIN_PARAM_ALIASES:
+            del layer._parameters[native]
+        print_info_once(
+            f"Muse Spark NVFP4 experts: using the SM90 W4A16 kernel ({bits}-bit block "
+            "scales) instead of Marlin; set SGLANG_MUSE_SPARK_SM90_MOE=0 to disable."
+        )
+        return True
+
     def process_weights_after_loading(self, layer):
         """Prepare the TRT-LLM layout from native HF parameters in place."""
         backend = getattr(self, "_moe_runner_backend", None)
         if backend is not None and backend.is_marlin():
+            if self._process_weights_for_sm90_kernel(layer):
+                return None
             return self._process_weights_for_marlin(layer)
         input_scale = layer.gate_up_proj_input_scale.max().float()
         output_scale = layer.down_proj_input_scale.max().float()

@@ -98,7 +98,7 @@ from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.runtime_context import get_forward, get_memory, get_parallel
 from sglang.srt.state_capturer.routed_experts import get_global_experts_capturer
 from sglang.srt.utils import add_prefix, is_cpu, use_intel_amx_backend
-from sglang.srt.utils.common import get_device_capability, is_cuda
+from sglang.srt.utils.common import get_device_capability, is_cuda, print_info_once
 
 _is_cpu = is_cpu()
 
@@ -401,6 +401,92 @@ class MuseSpark1xAttention(nn.Module):
             cache_loc,
         )
 
+    def _verify_attention(
+        self,
+        positions: torch.Tensor,
+        qkv: torch.Tensor,
+        forward_batch: ForwardBatch,
+    ) -> Optional[torch.Tensor]:
+        """The attention between the QKV and output projections for a speculative verify
+        batch, as one Triton chain (QK norm and RoPE, the FP8 KV store, split-KV attention, output
+        norm-gate) on SM90 with FA3 and an FP8 KV cache; None keeps the stock path."""
+        from sglang.kernels.ops.attention import (
+            muse_spark_gated_verify_attention as gva,
+        )
+        from sglang.srt.layers.attention.flashattention_backend import (
+            FlashAttentionBackend,
+        )
+
+        if not envs.SGLANG_MUSE_SPARK_VERIFY_ATTENTION.get():
+            return None
+        backend = get_attn_backend()
+        if not (
+            isinstance(backend, FlashAttentionBackend)
+            and not backend.use_mla
+            and backend.topk <= 1
+            and backend.local_attn_builder is None
+            and not backend.kv_cache_is_mxfp8
+            and self.use_o_gate
+            and self._fused_qk_norm is not None
+            and self.attn.k_scale is None
+            and self.attn.v_scale is None
+            and forward_batch.dcp_kv_mask is None
+            and not is_cp_active(forward_batch)
+            and getattr(forward_batch.spec_info, "ragged_verify_layout", None) is None
+        ):
+            return None
+        metadata = backend.forward_metadata
+        q_len = metadata.max_seq_len_q
+        cache_seqlens = metadata.cache_seqlens_int32
+        if (
+            metadata.swa_spec_metadata is not None
+            or qkv.shape[0] != cache_seqlens.shape[0] * q_len
+        ):
+            return None
+        k_cache, v_cache = backend.get_paged_mha_kv_cache(self.attn)
+        if not (
+            gva.supported(
+                qkv.device,
+                self.num_heads,
+                self.num_kv_heads,
+                self.head_dim,
+                q_len,
+                k_cache.dtype,
+            )
+            and k_cache.is_contiguous()
+            and v_cache.is_contiguous()
+        ):
+            return None
+        sliding = self.attn.sliding_window_size > -1
+        page_table = metadata.page_table
+        cache_loc = forward_batch.out_cache_loc
+        if sliding and backend.use_sliding_window_kv_pool:
+            page_table = metadata.swa_page_table
+            cache_loc = metadata.swa_out_cache_loc
+            if page_table is None or cache_loc is None:
+                return None
+            cache_loc = cache_loc[: qkv.shape[0]]
+        print_info_once(
+            "Muse Spark verify attention: SM90 Triton chain instead of FA3; "
+            "set SGLANG_MUSE_SPARK_VERIFY_ATTENTION=0 to disable."
+        )
+        return gva.gated_verify_attention(
+            qkv,
+            positions,
+            cache_loc,
+            cache_seqlens,
+            k_cache,
+            v_cache,
+            page_table,
+            num_q_heads=self.num_heads,
+            num_kv_heads=self.num_kv_heads,
+            q_len=q_len,
+            window=self.attn.sliding_window_size + 1 if sliding else 0,
+            rope_theta=self.rotary_emb.base if self.rotary_emb is not None else 0.0,
+            softmax_scale=self.scaling,
+            eps=self.norm_eps,
+        )
+
     def forward(
         self,
         positions: torch.Tensor,
@@ -410,6 +496,11 @@ class MuseSpark1xAttention(nn.Module):
         if hidden_states.shape[0] == 0:
             return hidden_states
         qkv, _ = self.qkv_proj(hidden_states)
+        if forward_batch.forward_mode.is_target_verify():
+            output = self._verify_attention(positions, qkv, forward_batch)
+            if output is not None:
+                output, _ = self.o_proj(output)
+                return output
         split_sizes = [self.q_size, self.kv_size, self.kv_size]
         if self.use_o_gate:
             q, k, v, o_gate = qkv.split(split_sizes + [self.q_size], dim=-1)
