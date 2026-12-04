@@ -1,4 +1,9 @@
-"""Multicast all-gather fused with the FFN norm-residual boundary."""
+"""Multicast all-gather (or one-shot all-reduce) fused with a norm-residual boundary.
+
+The gather form takes each rank's ``[M, H / world]`` column slice (the deferred
+unpooler gather); the reduce form takes each rank's ``[M, H]`` partial sums (a
+row-parallel projection's all-reduce, e.g. ``o_proj``) and sums them in rank order.
+"""
 
 from __future__ import annotations
 
@@ -28,7 +33,8 @@ _VEC = 8
 
 @cache_once
 def _supports_clusters() -> bool:
-    return torch.cuda.get_device_capability()[0] >= 10
+    # Thread-block clusters and DSMEM need SM90+; non-portable size 16 is opted into at launch.
+    return torch.cuda.get_device_capability()[0] >= 9
 
 
 @cache_once
@@ -39,6 +45,7 @@ def _jit_module(
     post_norm_is_input_scale: bool,
     has_post_weight: bool,
     has_gate: bool,
+    reduce: bool,
 ) -> Module:
     cluster_size, num_threads, prefetch_weights = config
     args = make_cpp_args(
@@ -51,6 +58,7 @@ def _jit_module(
         prefetch_weights,
         has_post_weight,
         has_gate,
+        reduce,
     )
     return load_jit(
         "muse_spark_all_gather_norm_residual",
@@ -62,7 +70,11 @@ def _jit_module(
 
 
 def all_gather_norm_residual_supported(
-    comm: Optional[CustomAllReduceV2], num_tokens: int, hidden_size: int
+    comm: Optional[CustomAllReduceV2],
+    num_tokens: int,
+    hidden_size: int,
+    *,
+    reduce: bool = False,
 ) -> bool:
     from sglang.srt.distributed.device_communicators.custom_all_reduce_v2 import (
         CustomAllReduceV2,
@@ -75,6 +87,8 @@ def all_gather_norm_residual_supported(
         or comm.world_size < 2
         or num_tokens <= 0
         or hidden_size % (comm.world_size * _VEC)
+        # A phase half holds world slots; both forms lay [world][M][H / world or H]
+        # bf16 into it, so the gather is bounded by one slot and the reduce fills each.
         or num_tokens * hidden_size * 2 > comm.max_push_size
     ):
         return False
@@ -103,8 +117,13 @@ def all_gather_norm_residual(
     pre_weight: Optional[torch.Tensor] = None,
     alpha: Optional[torch.Tensor] = None,
     beta: Optional[torch.Tensor] = None,
+    reduce: bool = False,
+    router_out: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
-    """Return BF16 normalized output and FP32 residual for the gathered branch."""
+    """Return BF16 normalized output and FP32 residual for the gathered branch.
+
+    ``router_out`` (fp32 ``[M, H]``), when given, also receives the output in fp32.
+    """
     num_tokens, hidden_size = stream.shape
     config = norm_residual_launch_config(hidden_size=hidden_size, num_tokens=num_tokens)
     output = torch.empty(
@@ -119,6 +138,7 @@ def all_gather_norm_residual(
         post_norm_is_input_scale,
         post_weight is not None,
         alpha is not None,
+        reduce,
     )
     module.run(
         comm.obj,
@@ -130,6 +150,7 @@ def all_gather_norm_residual(
         pre_weight,
         alpha,
         beta,
+        router_out,
         post_eps,
         pre_eps,
     )

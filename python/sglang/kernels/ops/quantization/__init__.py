@@ -133,6 +133,14 @@ register_kernel(
     )
 )
 
+register_kernel(
+    KernelSpec(
+        op="quantization.muse_spark_hopper_nvfp4_repack",
+        backend=KernelBackend.TORCH,
+        target="sglang.kernels.ops.quantization.muse_spark_hopper_nvfp4_repack:repack_nvfp4_experts",
+    )
+)
+
 # act_quant also has a TileLang implementation (act_quant_tilelang, used on HIP);
 # KernelBackend has no TileLang provenance, so only the Triton one is inventoried.
 register_kernel(

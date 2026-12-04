@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from typing import cast
 
 import torch
@@ -11,6 +12,8 @@ from sglang.srt.layers.quantization.modelopt_quant import (
     _compute_gemm1_alphas,
 )
 from sglang.srt.layers.utils import copy_or_rebind_param
+
+logger = logging.getLogger(__name__)
 
 
 def _align_fp4_moe_weights_for_flashinfer_trtllm(layer) -> None:
@@ -138,10 +141,29 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
                 delattr(layer, native)
         return result
 
+    # Set by MuseSpark1xFp4Experts when the fused Hopper kernel can serve the layer.
+    _use_hopper_nvfp4_moe = False
+
+    def _process_weights_for_hopper(self, layer) -> bool:
+        """Repack the raw experts for the Hopper kernel; False if the checkpoint needs the Marlin layout."""
+        from sglang.srt.layers.muse_spark.muse_spark_hopper_moe import (
+            repack_experts_for_hopper,
+        )
+
+        try:
+            repack_experts_for_hopper(layer)
+        except ValueError as e:
+            logger.warning("Hopper NVFP4 MoE unavailable, using Marlin: %s", e)
+            layer.use_hopper_nvfp4 = False
+            return False
+        return True
+
     def process_weights_after_loading(self, layer):
         """Prepare the TRT-LLM layout from native HF parameters in place."""
         backend = getattr(self, "_moe_runner_backend", None)
         if backend is not None and backend.is_marlin():
+            if self._use_hopper_nvfp4_moe and self._process_weights_for_hopper(layer):
+                return None
             return self._process_weights_for_marlin(layer)
         input_scale = layer.gate_up_proj_input_scale.max().float()
         output_scale = layer.down_proj_input_scale.max().float()

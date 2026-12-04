@@ -1,4 +1,6 @@
 // Fused bf16 all-gather + post-norm + gated residual + pre-norm (MuseSpark v1.2 FFN boundary).
+// kReduce instead sums every rank's full-row partial (a one-shot push all-reduce, summed
+// in rank order in fp32 like all_reduce_1shot_push) before the same boundary.
 #include <sgl_kernel/distributed/communicator.cuh>
 
 #include <tvm/ffi/container/tensor.h>
@@ -22,7 +24,7 @@ struct Params {
   uint32_t half_bytes;    // world_size * slot_bytes
   uint32_t rank;
   uint32_t num_rows;
-  const bf16_t* local;  // [M, H / world]
+  const bf16_t* local;  // [M, H / world], or [M, H] partial sums under kReduce
   NormResidualParams norm;
 };
 
@@ -87,6 +89,45 @@ SGL_DEVICE uint4 take_gathered(bf16_t* gathered, uint32_t num_rows, uint32_t row
   return raw;
 }
 
+// Spins until every rank's partial of the vector at (row, col) arrived, clears the slots,
+// and returns their bf16 sum (fp32 accumulation in rank order, as all_reduce_1shot_push).
+template <uint32_t kWorld, uint32_t kHidden>
+SGL_DEVICE uint4 take_reduced(bf16_t* slots, uint32_t num_rows, uint32_t row, uint32_t col) {
+  using Vec = device::AlignedVector<bf16x2_t, kVec / 2>;
+  Vec parts[kWorld];
+  bool pending;
+  do {
+    pending = false;
+#pragma unroll
+    for (uint32_t r = 0; r < kWorld; ++r) {
+      device::ptx::ld_relaxed_16B(parts[r], slots + (r * num_rows + row) * kHidden + col, 0);
+      pending |= vector_pending(*reinterpret_cast<const uint4*>(&parts[r]));
+    }
+  } while (pending);
+  device::AlignedVector<uint32_t, 4> zero;
+  zero.fill(0);
+#pragma unroll
+  for (uint32_t r = 0; r < kWorld; ++r) {
+    zero.store(slots + (r * num_rows + row) * kHidden + col);
+  }
+  const Vec sum = device::reduce_vec(parts);
+  return *reinterpret_cast<const uint4*>(&sum);
+}
+
+// The fp32 copy of the bf16 boundary output the router consumes.
+template <int kPairs, int kFParts, typename BF16Vec>
+SGL_DEVICE void store_router(fp32_t* router, int idx, const BF16Vec& out_v) {
+  constexpr int kFPairs = kPairs / kFParts;
+#pragma unroll
+  for (int j = 0; j < kFParts; ++j) {
+    device::AlignedVector<fp32x2_t, kFPairs> v;
+#pragma unroll
+    for (int l = 0; l < kFPairs; ++l)
+      v[l] = device::cast<fp32x2_t>(out_v[j * kFPairs + l]);
+    v.store(router, idx * kFParts + j);
+  }
+}
+
 template <int kPacks, int kVectorStride, uint32_t kNLocal>
 SGL_DEVICE uint4
 receive_pack(bf16_t* gathered, uint32_t num_rows, uint32_t row, uint32_t col, int pack, uint4 (&cache)[2]) {
@@ -123,7 +164,8 @@ template <
     bool kUsePDL,
     bool kPostNormIsInputScale,
     bool kPostWeight,
-    bool kGate>
+    bool kGate,
+    bool kReduce>
 __global__ void __launch_bounds__(kNumThreads)
     muse_spark_all_gather_norm_residual_cluster_kernel(const __grid_constant__ muse_ag_norm::Params params) {
   using namespace device;
@@ -135,6 +177,7 @@ __global__ void __launch_bounds__(kNumThreads)
   constexpr int kNumWarps = kNumThreads / kWarpThreads;
   constexpr float kInvHidden = 1.0f / static_cast<float>(kHidden);
   constexpr uint32_t kNLocal = static_cast<uint32_t>(kHidden) / kWorld;
+  constexpr uint32_t kNPush = kReduce ? static_cast<uint32_t>(kHidden) : kNLocal;
   static_assert(kClusterSize == 2 || kClusterSize == 4 || kClusterSize == 8 || kClusterSize == 16);
   static_assert(kHidden % (kTotalThreads * kVec) == 0);
   static_assert(kNLocal % kVec == 0, "a vector must never cross a rank block");
@@ -167,7 +210,7 @@ __global__ void __launch_bounds__(kNumThreads)
   PDLWaitPrimary<kUsePDL>();
   const uint32_t phase = muse_ag_norm::begin_phase<kNumThreads>(params);
   const uint32_t half_off = phase * params.half_bytes;
-  muse_ag_norm::push_local_slice<kNLocal, kNumThreads>(params, half_off);
+  muse_ag_norm::push_local_slice<kNPush, kNumThreads>(params, half_off);
   PDLTriggerSecondary<kUsePDL>();
 
   const auto gathered = reinterpret_cast<bf16_t*>(params.ws_local + half_off);
@@ -210,8 +253,14 @@ __global__ void __launch_bounds__(kNumThreads)
         }
       }
     }
-    const uint4 raw = muse_ag_norm::take_gathered<kNLocal>(
-        gathered, params.num_rows, static_cast<uint32_t>(row), static_cast<uint32_t>(index) * kVec);
+    uint4 raw;
+    if constexpr (kReduce) {
+      raw = muse_ag_norm::take_reduced<kWorld, static_cast<uint32_t>(kHidden)>(
+          gathered, params.num_rows, static_cast<uint32_t>(row), static_cast<uint32_t>(index) * kVec);
+    } else {
+      raw = muse_ag_norm::take_gathered<kNLocal>(
+          gathered, params.num_rows, static_cast<uint32_t>(row), static_cast<uint32_t>(index) * kVec);
+    }
     const auto& branch_values = *reinterpret_cast<const BF16Vec*>(&raw);
 
 #pragma unroll
@@ -292,6 +341,9 @@ __global__ void __launch_bounds__(kNumThreads)
       output_values[pair] = cast<bf16x2_t>(normalized);
     }
     output_values.store(out, index);
+    if (norm.router_out != nullptr) {
+      muse_ag_norm::store_router<kPairs, kFParts>(static_cast<fp32_t*>(norm.router_out) + base, index, output_values);
+    }
 #pragma unroll
     for (int part = 0; part < kFParts; ++part) {
       new_stream_values[part].store(new_stream, index * kFParts + part);
@@ -312,7 +364,8 @@ template <
     bool kPrefetchWeights,
     bool kPostNormIsInputScale,
     bool kPostWeight,
-    bool kGate>
+    bool kGate,
+    bool kReduce>
 __global__ void __launch_bounds__(kNumThreads)
     muse_spark_all_gather_norm_residual_row_kernel(const __grid_constant__ muse_ag_norm::Params params) {
   using namespace device;
@@ -322,6 +375,7 @@ __global__ void __launch_bounds__(kNumThreads)
   constexpr int kNumWarps = kNumThreads / kWarpThreads;
   constexpr int kPreSlots = kPrefetchWeights ? kPacks : 1;
   constexpr uint32_t kNLocal = static_cast<uint32_t>(kHidden) / kWorld;
+  constexpr uint32_t kNPush = kReduce ? static_cast<uint32_t>(kHidden) : kNLocal;
   static_assert(kHidden % (kNumThreads * kVec) == 0);
   static_assert(kNLocal % kVec == 0, "a vector must never cross a rank block");
 
@@ -343,7 +397,7 @@ __global__ void __launch_bounds__(kNumThreads)
   PDLWaitPrimary<kUsePDL>();
   const uint32_t phase = muse_ag_norm::begin_phase<kNumThreads>(params);
   const uint32_t half_off = phase * params.half_bytes;
-  muse_ag_norm::push_local_slice<kNLocal, kNumThreads>(params, half_off);
+  muse_ag_norm::push_local_slice<kNPush, kNumThreads>(params, half_off);
   PDLTriggerSecondary<kUsePDL>();
 
   const auto gathered = reinterpret_cast<bf16_t*>(params.ws_local + half_off);
@@ -386,8 +440,14 @@ __global__ void __launch_bounds__(kNumThreads)
         for (int q = 0; q < kPairs; ++q)
           post_w[p][q] = cast<fp32x2_t>(weight_v[q]);
       }
-      const uint4 raw = muse_ag_norm::receive_pack<kPacks, kNumThreads, kNLocal>(
-          gathered, params.num_rows, row, idx * kVec, p, receive_cache);
+      uint4 raw;
+      if constexpr (kReduce) {
+        raw = muse_ag_norm::take_reduced<kWorld, static_cast<uint32_t>(kHidden)>(
+            gathered, params.num_rows, row, idx * kVec);
+      } else {
+        raw = muse_ag_norm::receive_pack<kPacks, kNumThreads, kNLocal>(
+            gathered, params.num_rows, row, idx * kVec, p, receive_cache);
+      }
       const auto& branch_v = *reinterpret_cast<const BF16Vec*>(&raw);
 #pragma unroll
       for (int q = 0; q < kPairs; ++q) {
@@ -493,6 +553,9 @@ __global__ void __launch_bounds__(kNumThreads)
         out_v[q] = cast<bf16x2_t>(v);
       }
       out_v.store(out, idx);
+      if (norm.router_out != nullptr) {
+        muse_ag_norm::store_router<kPairs, kFParts>(static_cast<fp32_t*>(norm.router_out) + base, idx, out_v);
+      }
     }
   }
 
@@ -511,10 +574,12 @@ template <
     bool kPostNormIsInputScale,
     bool kPrefetchWeights,
     bool kHasPostWeight,
-    bool kHasGate>
+    bool kHasGate,
+    bool kReduce>
 struct MuseSparkAllGatherNormResidual {
   static_assert(kClusterSize == 1 || kClusterSize == 2 || kClusterSize == 4 || kClusterSize == 8 || kClusterSize == 16);
   static constexpr int64_t kNLocal = kHidden / kWorld;
+  static constexpr int64_t kNPush = kReduce ? kHidden : kNLocal;
 
   static void
   run(CommunicatorRef ref,
@@ -526,6 +591,7 @@ struct MuseSparkAllGatherNormResidual {
       const tvm::ffi::Optional<tvm::ffi::TensorView> pre_weight,
       const tvm::ffi::Optional<tvm::ffi::TensorView> alpha,
       const tvm::ffi::Optional<tvm::ffi::TensorView> beta,
+      const tvm::ffi::Optional<tvm::ffi::TensorView> router_out,
       double post_eps,
       double pre_eps) {
     using namespace host;
@@ -538,7 +604,10 @@ struct MuseSparkAllGatherNormResidual {
     H.set_value(kHidden);
     device_.set_options<kDLCUDA>();
 
-    TensorMatcher({M, kNLocal}).with_dtype<bf16_t>().with_device(device_).verify(local);
+    TensorMatcher({M, kNPush}).with_dtype<bf16_t>().with_device(device_).verify(local);
+    if (router_out.has_value()) {
+      TensorMatcher({M, H}).with_dtype<fp32_t>().with_device(device_).verify(router_out.value());
+    }
     TensorMatcher({M, H}).with_dtype<fp32_t>().with_device(device_).verify(stream);
     TensorMatcher({M, H}).with_dtype<bf16_t>().with_device(device_).verify(output);
     TensorMatcher({M, H}).with_dtype<fp32_t>().with_device(device_).verify(new_stream);
@@ -592,7 +661,7 @@ struct MuseSparkAllGatherNormResidual {
                 .stream = stream.data_ptr(),
                 .output = output.data_ptr(),
                 .new_stream = new_stream.data_ptr(),
-                .router_out = nullptr,
+                .router_out = router_out.has_value() ? router_out.value().data_ptr() : nullptr,
                 .post_weight = post_weight.has_value() ? post_weight.value().data_ptr() : nullptr,
                 .pre_weight = pre_weight.has_value() ? pre_weight.value().data_ptr() : nullptr,
                 .alpha = gate ? alpha.value().data_ptr() : nullptr,
@@ -617,7 +686,8 @@ struct MuseSparkAllGatherNormResidual {
                   kPrefetchWeights,
                   kPostNormIsInputScale,
                   kHasPostWeight,
-                  kHasGate>,
+                  kHasGate,
+                  kReduce>,
               params);
     } else {
       constexpr auto kernel = muse_spark_all_gather_norm_residual_cluster_kernel<
@@ -628,7 +698,8 @@ struct MuseSparkAllGatherNormResidual {
           kUsePDL,
           kPostNormIsInputScale,
           kHasPostWeight,
-          kHasGate>;
+          kHasGate,
+          kReduce>;
       [[maybe_unused]] static const bool cluster_configured = [kernel] {
         if constexpr (kClusterSize > 8) {
           RuntimeDeviceCheck(cudaFuncSetAttribute(kernel, cudaFuncAttributeNonPortableClusterSizeAllowed, 1));

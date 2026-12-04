@@ -18,6 +18,9 @@ from sglang.srt.configs.draft_parallel import DraftParallelSpec, DraftTPExecutio
 from sglang.srt.configs.laguna import normalize_gating
 from sglang.srt.distributed.communication_op import tensor_model_parallel_all_gather
 from sglang.srt.layers.activation import SiluAndMul
+from sglang.srt.layers.communication.sharded_replicated_linear import (
+    sharded_replicated_linear,
+)
 from sglang.srt.layers.layernorm import GemmaRMSNorm, RMSNorm
 from sglang.srt.layers.linear import (
     ColumnParallelLinear,
@@ -144,14 +147,21 @@ def candidate_topk(
     if tp:
         return ids.long(), vals, lse
     global_ids = ids.long() + int(lm_head.shard_indices.org_vocab_start_index)
-    gathered_vals = tensor_model_parallel_all_gather(vals.float(), dim=-1)
-    gathered_ids = tensor_model_parallel_all_gather(global_ids, dim=-1)
+    # One gather instead of two or three: the ids ride as int32 bit patterns
+    # beside the fp32 values (vocab ids fit int32), the lse as one more column.
+    parts = [vals.float(), global_ids.to(torch.int32).view(torch.float32)]
+    if lse is not None:
+        parts.append(lse.float().unsqueeze(-1))
+    packed = torch.cat(parts, dim=-1)
+    num_rows, width, local_k = packed.shape[0], packed.shape[-1], vals.shape[-1]
+    gathered = tensor_model_parallel_all_gather(packed, dim=-1)
+    gathered = gathered.view(num_rows, -1, width)
+    gathered_vals = gathered[..., :local_k].reshape(num_rows, -1)
+    gathered_ids = gathered[..., local_k : 2 * local_k].reshape(num_rows, -1)
     top_vals, sel = torch.topk(gathered_vals, k, dim=-1)
     if lse is not None:
-        lse = torch.logsumexp(
-            tensor_model_parallel_all_gather(lse.unsqueeze(-1), dim=-1), dim=-1
-        )
-    return torch.gather(gathered_ids, -1, sel).long(), top_vals, lse
+        lse = torch.logsumexp(gathered[..., 2 * local_k], dim=-1)
+    return torch.gather(gathered_ids.view(torch.int32), -1, sel).long(), top_vals, lse
 
 
 def _get_dflash_attention_type(config, *, default: AttentionType) -> AttentionType:
@@ -839,9 +849,17 @@ class DFlashDraftModel(nn.Module):
                 "This usually means the target model is capturing a different number of layer features than "
                 "the draft checkpoint/config expects."
             )
-        projected = self.fc(target_hidden)
-        if self.quantizable:
-            projected = projected[0]
+        projected = None
+        if not self.quantizable:
+            # fc is replicated and K = num_context_features * hidden is wide, so each
+            # rank of the group sharing these tokens computes only its output columns.
+            projected = sharded_replicated_linear(
+                target_hidden, self.fc.weight, get_parallel().attn_tp_group
+            )
+        if projected is None:
+            projected = self.fc(target_hidden)
+            if self.quantizable:
+                projected = projected[0]
         return self.hidden_norm(projected)
 
     @torch.no_grad()

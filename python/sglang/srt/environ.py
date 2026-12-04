@@ -2026,6 +2026,18 @@ class Envs:
     SGLANG_ENABLE_MUSE_SPARK_FINALIZE_AR = EnvBool(True)
     # Fuse the unpooler all-gather into the FFN-boundary norm-residual kernel.
     SGLANG_ENABLE_MUSE_SPARK_AG_NORM_FUSION = EnvBool(True)
+    # Fuse o_proj's TP all-reduce into the attention-boundary norm-residual kernel
+    # (decode and target-verify, multicast-capable custom all-reduce).
+    SGLANG_ENABLE_MUSE_SPARK_ATTN_AR_NORM_FUSION = EnvBool(True)
+    # Run decode / target-verify attention (QK-norm, RoPE, FP8 KV store, attention and
+    # gated output norm) as one Hopper kernel on the FA3 backend.
+    SGLANG_ENABLE_MUSE_SPARK_GATED_ATTENTION = EnvBool(True)
+    # Run the NVFP4 routed experts with the fused Hopper kernel instead of Marlin
+    # (SM90 with --moe-runner-backend marlin; other shapes and devices stay on Marlin).
+    SGLANG_ENABLE_MUSE_SPARK_HOPPER_NVFP4_MOE = EnvBool(True)
+    # Keep only this TP rank's row block of the MoE pooler / unpooler (column-parallel GEMM
+    # plus all-gather at every batch size) on GPUs where the sliced GEMM is measured faster.
+    SGLANG_ENABLE_MUSE_SPARK_SHARDED_DENSE_PROJECTIONS = EnvBool(True)
     SGLANG_USE_CUSTOM_ROUTER_SUM = EnvBoolWithAlias(
         False, deprecated_name="SGLANG_USE_TRITON_ROUTER_SUM"
     )
