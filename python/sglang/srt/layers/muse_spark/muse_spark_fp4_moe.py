@@ -11,6 +11,15 @@ method, with Muse's gated TRT-LLM alignment substituted through an instance
 hook; the GEMMs come from public FlashInfer. The Torch finalize below remains
 as the no-post-norm fallback and reference.
 """
+# Serving patch (P0) adapted from hariappi/okc-muse-spark-kernels @ a3ebb0f2
+# (serving/patch.diff, Apache-2.0). Upstream builds on public work by alygg77,
+# vjeux, keell0renz, chenwainuo and SGLang per its README credits. Verified by
+# coder-1 seat web-88e914a1 on 2026-11-10 against base a55ab7d5 (file sha16
+# 1d377424e4c1f486): git apply --check CLEAN, py_compile PASS. Rebased
+# 2026-11-12 onto v0.5.23 base 297e54fd (tree restructure: file now at
+# python/sglang/srt/layers/muse_spark/muse_spark_fp4_moe.py, file sha16
+# 145f49706a272e38); semantic content unchanged from old-base bytes
+# 3306faad2441a6a9; git apply --check CLEAN, py_compile PASS.
 
 from __future__ import annotations
 
@@ -407,8 +416,11 @@ class MuseSpark1xFp4Experts(nn.Module):
         local_topk_ids = local_topk_ids.contiguous()
         topk_weights = topk_scores.to(torch.float32).contiguous()
 
+        # Under EP every rank routes all tokens, so a local expert expects
+        # num_tokens * topk / global_num_experts routes, not / num_local_experts.
+        routes_per_expert = num_tokens * topk / self.global_num_experts
         for block_size_m in _MARLIN_BLOCK_SIZE_M_CANDIDATES:
-            if num_tokens * topk / self.num_local_experts / block_size_m < 0.9:
+            if routes_per_expert / block_size_m < 0.9:
                 break
 
         if num_tokens == 1 and topk <= 32 and expert_map is None:
