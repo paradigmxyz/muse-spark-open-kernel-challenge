@@ -47,6 +47,11 @@ from sglang.srt.configs.muse_spark import (
 )
 from sglang.srt.distributed import tensor_model_parallel_all_reduce
 from sglang.srt.environ import envs
+from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
+from sglang.srt.eplb.expert_location import (
+    ModelConfigForExpertLocation,
+    get_global_expert_location_metadata,
+)
 from sglang.srt.layers import layernorm_sp
 from sglang.srt.layers.attention.trtllm_mha_backend import TRTLLMHAAttnBackend
 from sglang.srt.layers.aux_hidden_states import pack_aux_hidden_states
@@ -95,7 +100,13 @@ from sglang.srt.model_executor.forward_context import (
     get_token_to_kv_pool,
 )
 from sglang.srt.model_loader.weight_utils import default_weight_loader
-from sglang.srt.runtime_context import get_forward, get_memory, get_parallel
+from sglang.srt.runtime_context import (
+    get_exec,
+    get_forward,
+    get_memory,
+    get_parallel,
+    get_schedule,
+)
 from sglang.srt.state_capturer.routed_experts import get_global_experts_capturer
 from sglang.srt.utils import add_prefix, is_cpu, use_intel_amx_backend
 from sglang.srt.utils.common import get_device_capability, is_cuda
@@ -164,6 +175,19 @@ def _uses_nvfp4_experts(
         return False
     excluded = getattr(quant_config, "exclude_modules", None) or []
     return not is_layer_skipped(add_prefix("mlp.experts", layer_prefix), excluded)
+
+
+def _eplb_experts_of_layer(layers) -> dict:
+    """Experts EPLB records and moves, keyed by their real layer id.
+
+    Upstream EPLB sizes its per-layer tables by num_hidden_layers and leaves
+    layers it is not given at the trivial placement, as for dense layers.
+    """
+    return {
+        layer.layer_idx: layer.mlp.experts
+        for layer in layers
+        if getattr(layer, "is_moe_layer", False) and layer.mlp.supports_eplb
+    }
 
 
 def _uses_gptq_int4_experts(
@@ -609,7 +633,27 @@ class MuseSpark1xMoE(nn.Module):
             )
         self.experts.post_expert_norm = post_expert_norm
         self.experts.use_megamoe = self.use_megamoe
+        # Only NVFP4 experts on Marlin can be recorded and moved; other MoE
+        # layers (e.g. BF16 experts excluded from quantization) keep the
+        # trivial placement.
+        self.supports_eplb = nvfp4_checkpoint and self.experts.use_marlin
+        moe_args = get_exec().moe
+        if moe_args.ep_num_redundant_experts or (
+            moe_args.init_expert_location != "trivial"
+        ):
+            raise ValueError(
+                "Muse Spark loads each rank's experts as one contiguous block, so "
+                "it needs --ep-num-redundant-experts 0 and "
+                "--init-expert-location trivial; use --enable-eplb to move "
+                "experts at runtime."
+            )
+        self.records_expert_distribution = self.supports_eplb and (
+            moe_args.expert_distribution_recorder_mode is not None
+        )
         self.sp_dispatcher = None
+        # SP prefill without token dispatch: the experts see every token on
+        # every rank (see _forward_sp_gathered_experts).
+        self.sp_gather_experts = False
         self.finalize_ar_workspace = None
         self.unpool_gather_boundary: Optional[FusedPostNormResidualPreNorm] = None
         self.side_stream = None
@@ -705,12 +749,29 @@ class MuseSpark1xMoE(nn.Module):
                 )
                 ar_workspace.fallback_logged = True
             ar_workspace = None
+        # Placement only pays on extend batches, whose expert time follows the
+        # routed rows; decode and verify graphs stay free of recorder kernels.
+        record_routing = (
+            self.records_expert_distribution
+            and forward_batch is not None
+            and forward_batch.forward_mode.is_extend_without_speculative()
+        )
         output = self._forward_experts(
             hidden_states,
             router_input,
             ar_workspace=ar_workspace,
+            record_routing=record_routing,
         )
         return self._reduce_and_unpool(output, already_reduced=ar_workspace is not None)
+
+    def _record_routing(self, topk_ids: torch.Tensor) -> None:
+        """Count this layer's routes per physical expert, over all tokens."""
+        recorder = get_global_expert_distribution_recorder()
+        physical_ids = self.experts.logical_to_physical_map.index_select(
+            0, topk_ids.reshape(-1).to(torch.int32)
+        )
+        with recorder.with_current_layer(self.layer_idx):
+            recorder.on_select_experts(physical_ids)
 
     def _reduce_and_unpool(
         self, output: torch.Tensor, *, already_reduced: bool = False
@@ -774,6 +835,7 @@ class MuseSpark1xMoE(nn.Module):
         router_input: Optional[torch.Tensor] = None,
         *,
         ar_workspace=None,
+        record_routing: bool = False,
     ) -> torch.Tensor:
         if hidden_states.shape[0] == 0:
             return hidden_states.new_zeros((0, self.expert_hidden_size))
@@ -858,9 +920,15 @@ class MuseSpark1xMoE(nn.Module):
                 )
             capturer.capture(layer_id=self.layer_idx, topk_indices=capture_topk_ids)
         if getattr(get_forward(), "sp_active", False):
+            if self.sp_gather_experts:
+                return self._forward_sp_gathered_experts(
+                    expert_input, topk_scores, topk_ids, record_routing=record_routing
+                )
             return self._forward_sp_experts(
                 expert_input, topk_scores, topk_ids, router_logits
             )
+        if record_routing:
+            self._record_routing(topk_ids)
         if self.nvfp4_checkpoint:
             output = self.experts(
                 expert_input,
@@ -884,6 +952,39 @@ class MuseSpark1xMoE(nn.Module):
                 ar_workspace=ar_workspace,
             )
         return output
+
+    def _forward_sp_gathered_experts(
+        self,
+        expert_input: torch.Tensor,
+        topk_scores: torch.Tensor,
+        topk_ids: torch.Tensor,
+        *,
+        record_routing: bool = False,
+    ) -> torch.Tensor:
+        """SP prefill for experts that run on all tokens and sum local experts.
+
+        Each rank normalizes and routes its own sequence shard, all-gathers the
+        normalized expert input and the routing, runs its local experts over the
+        full sequence exactly as the all-reduce path does, and reduce-scatters
+        the partial sums back to its shard: the all-reduce, split into its two
+        halves around the token-parallel norms and projections.
+        """
+        if self.pre_expert_norm is not None:
+            expert_input = self.pre_expert_norm(expert_input)
+        num_tokens = layernorm_sp.sp_num_tokens()
+        expert_input = layernorm_sp.sp_exit_gather(expert_input, num_tokens=num_tokens)
+        topk_scores, topk_ids = layernorm_sp.sp_gather_topk(
+            topk_scores, topk_ids, num_tokens
+        )
+        if record_routing:
+            self._record_routing(topk_ids)
+        output = self.experts(
+            expert_input,
+            topk_scores,
+            topk_ids,
+            self.experts.post_expert_norm,
+        )
+        return layernorm_sp.sp_reduce_scatter(output)
 
     def _forward_sp_experts(
         self,
@@ -1104,7 +1205,19 @@ class MuseSpark1xModel(nn.Module):
             self.layers.append(layer)
         for layer, next_layer in zip(self.layers[:-1], self.layers[1:]):
             layer.bind_next_pre_attn_norm(next_layer.input_layernorm)
+        moe_args = get_exec().moe
+        if (
+            moe_args.enable_eplb or moe_args.expert_distribution_recorder_mode
+        ) and not _eplb_experts_of_layer(self.layers):
+            raise ValueError(
+                "Muse Spark supports EPLB and the expert distribution recorder "
+                "only with NVFP4 experts on --moe-runner-backend marlin, and no "
+                "MoE layer of this checkpoint has them."
+            )
         self._sp_moe_dispatcher = None
+        # SP participant linears that switch from NCCL to the Torch fused
+        # matmul + collective ops once their workspace is reserved.
+        self._sp_fused_candidates: List[nn.Module] = []
         self._finalize_ar_workspace = None
         if is_cuda() and envs.SGLANG_ENABLE_MUSE_SPARK_FINALIZE_AR.get():
             from sglang.srt.distributed.device_communicators.custom_all_reduce_v2 import (
@@ -1159,16 +1272,46 @@ class MuseSpark1xModel(nn.Module):
                 for moe_layer in moe_layers:
                     moe_layer.set_finalize_ar_workspace(self._finalize_ar_workspace)
         if layernorm_sp.layernorm_sp_enabled():
+            moe_layers = [layer.mlp for layer in self.layers if layer.is_moe_layer]
+            # Marlin experts cannot take dispatched tokens; they run on the
+            # all-gathered sequence and reduce-scatter their partial sums.
+            gather_experts = any(
+                getattr(moe_layer.experts, "use_marlin", False)
+                for moe_layer in moe_layers
+            )
             # Scope CUTLASS collectives to Muse; leave the generic Qwen SP
             # path unchanged. Decode never calls the SP participant hooks.
+            # The CUTLASS collectives are Blackwell kernels, so the Marlin
+            # variant starts on plain NCCL reduce-scatter / all-gather and
+            # moves to the Torch fused ops (the generic SP path, which overlaps
+            # the collective with the GEMM) when prepare_before_cuda_graph_capture
+            # reserves their workspace on every rank.
             for layer in self.layers:
                 linears = [layer.self_attn.qkv_proj, layer.self_attn.o_proj]
                 if not layer.is_moe_layer:
                     linears.extend([layer.mlp.gate_up_proj, layer.mlp.down_proj])
                 for linear in linears:
-                    linear._sp_use_cutlass = True
-            moe_layers = [layer.mlp for layer in self.layers if layer.is_moe_layer]
-            if moe_layers and not getattr(
+                    if gather_experts:
+                        linear._sp_disable_fused = True
+                        self._sp_fused_candidates.append(linear)
+                    else:
+                        linear._sp_use_cutlass = True
+            if gather_experts:
+                for moe_layer in moe_layers:
+                    moe_layer.sp_gather_experts = True
+                # Each SP layer issues five collectives where the all-reduce
+                # path issues two, so keep small extends, whose all-reduces
+                # fit the custom all-reduce, on that path.
+                min_tokens = layernorm_sp.min_tokens_past_custom_all_reduce(
+                    config.hidden_size * config.dtype.itemsize
+                )
+                layernorm_sp.set_sp_min_tokens(min_tokens)
+                logger.info(
+                    "Muse LayerNorm SP gathers tokens for the Marlin experts; "
+                    "extend batches of at least %d tokens run SP.",
+                    min_tokens,
+                )
+            elif moe_layers and not getattr(
                 get_parallel(), "enable_megamoe_for_layernorm_sp", False
             ):
                 from sglang.srt.layers.moe.token_dispatcher.flashinfer import (
@@ -1198,6 +1341,29 @@ class MuseSpark1xModel(nn.Module):
         # Layer indices whose output residual stream feeds the DFLASH draft context.
         self.layers_to_capture: List[int] = []
 
+    def prepare_before_cuda_graph_capture(self, model_runner) -> None:
+        """Move the SP participant linears to the fused matmul + collective ops.
+
+        Runs on every rank before any CUDA graph is captured. The workspace is
+        sized for the largest prefill forward; forwards beyond it keep NCCL.
+        """
+        if not self._sp_fused_candidates:
+            return
+        schedule = get_schedule()
+        max_num_tokens = max(
+            schedule.chunked_prefill_size or 0, schedule.max_prefill_tokens or 0
+        )
+        row_bytes = self.config.hidden_size * self.config.dtype.itemsize
+        if not layernorm_sp.prepare_fused_matmul_workspace(max_num_tokens, row_bytes):
+            return
+        for linear in self._sp_fused_candidates:
+            linear._sp_disable_fused = False
+        logger.info(
+            "Muse LayerNorm SP overlaps the qkv/o_proj all-gather and "
+            "reduce-scatter with their GEMMs for prefills up to %d tokens.",
+            max_num_tokens,
+        )
+
     def forward(
         self,
         input_ids: torch.Tensor,
@@ -1210,7 +1376,9 @@ class MuseSpark1xModel(nn.Module):
         )
         if input_embeds is None and self.embed_norm is not None:
             hidden_states = self.embed_norm(hidden_states)
-        sp_active = layernorm_sp.runs_sp(forward_batch.forward_mode)
+        sp_active = layernorm_sp.runs_sp(
+            forward_batch.forward_mode, hidden_states.shape[0]
+        )
         get_forward().set("sp_active", sp_active)
         if sp_active:
             hidden_states = layernorm_sp.sp_entry_scatter(hidden_states)
@@ -1224,6 +1392,11 @@ class MuseSpark1xModel(nn.Module):
                 aux_hidden_states.append(stream.to(self.operator_dtype))
         norm_input = stream.to(self.operator_dtype)
         hidden_states = self.norm(norm_input).to(self.operator_dtype)
+        if sp_active:
+            # Only the decoder layers read the flag. Clearing it here, not in the
+            # eager tail, also clears it after a prefill CUDA graph capture,
+            # which does not run that tail.
+            get_forward().set("sp_active", False)
         if aux_hidden_states:
             return hidden_states, aux_hidden_states
         return hidden_states
@@ -1300,15 +1473,16 @@ class MuseSparkTextForCausalLM(nn.Module):
         aux_hidden_states = None
         if self.capture_aux_hidden_states:
             hidden_states, aux_hidden_states = hidden_states
-        if aux_hidden_states is not None and layernorm_sp.runs_sp(
-            forward_batch.forward_mode
-        ):
+        num_tokens = (
+            input_ids.shape[0]
+            if input_ids is not None
+            else input_embeds.shape[0] if input_embeds is not None else None
+        )
+        sp_ran = layernorm_sp.runs_sp(forward_batch.forward_mode, num_tokens)
+        if aux_hidden_states is not None and sp_ran:
             # DFLASH consumes every prompt token in replicated token order.
             # Gather the taps before logits pruning applies full-token indices;
             # FULL capture also needs the entry-scatter padding removed.
-            num_tokens = (
-                input_ids.shape[0] if input_ids is not None else input_embeds.shape[0]
-            )
             # Pack while sequence-sharded so the logits processor does not
             # duplicate the full replicated draft context with torch.cat.
             # Release the tap list before allocating the gathered output.
@@ -1320,11 +1494,7 @@ class MuseSparkTextForCausalLM(nn.Module):
         # ``input_ids=None``. The generic logits processor cannot infer the full
         # token count in that form, so close the SP region here using the
         # replicated embedding length before it indexes last-token positions.
-        if (
-            input_ids is None
-            and input_embeds is not None
-            and layernorm_sp.runs_sp(forward_batch.forward_mode)
-        ):
+        if input_ids is None and input_embeds is not None and sp_ran:
             hidden_states = layernorm_sp.sp_exit_gather(
                 hidden_states, num_tokens=input_embeds.shape[0]
             )
@@ -1353,6 +1523,14 @@ class MuseSparkTextForCausalLM(nn.Module):
         self.capture_aux_hidden_states = True
         self.model.language_model.layers_to_capture = list(layer_ids)
 
+    def prepare_before_cuda_graph_capture(self, model_runner) -> None:
+        # An encoder-only omni build has no decoder to prepare.
+        prepare = getattr(
+            self.model.language_model, "prepare_before_cuda_graph_capture", None
+        )
+        if prepare is not None:
+            prepare(model_runner)
+
     def get_input_embeddings(self):
         return self.model.language_model.embed_tokens
 
@@ -1363,6 +1541,37 @@ class MuseSparkTextForCausalLM(nn.Module):
         if "sliding_attention" in self.config.layer_types:
             return self.config.sliding_window - 1
         return None
+
+    @classmethod
+    def get_model_config_for_expert_location(cls, config):
+        text_config = getattr(config, "text_config", config)
+        return ModelConfigForExpertLocation(
+            num_layers=text_config.num_hidden_layers,
+            num_logical_experts=text_config.num_local_experts,
+            num_groups=None,
+        )
+
+    def _routed_experts_of_layer(self) -> dict:
+        return _eplb_experts_of_layer(getattr(self.model.language_model, "layers", ()))
+
+    @property
+    def routed_experts_weights_of_layer(self) -> dict:
+        return {
+            layer_id: experts.get_moe_weights()
+            for layer_id, experts in self._routed_experts_of_layer().items()
+        }
+
+    def on_expert_location_updated(self, layer_ids: List[int]) -> None:
+        """Remap routing to the expert placement EPLB just moved weights to."""
+        metadata = get_global_expert_location_metadata()
+        experts_of_layer = self._routed_experts_of_layer()
+        ep_rank = get_parallel().moe_ep_rank
+        for layer_id in layer_ids:
+            experts = experts_of_layer.get(layer_id)
+            if experts is not None:
+                experts.set_physical_to_logical_map(
+                    metadata.physical_to_logical_map_cpu[layer_id], ep_rank
+                )
 
     def _copy_expert_stack(
         self, param: torch.Tensor, loaded_weight: torch.Tensor, name: str

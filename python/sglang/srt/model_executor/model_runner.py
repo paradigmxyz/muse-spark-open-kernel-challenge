@@ -1848,14 +1848,21 @@ class ModelRunner:
             if not self.is_draft_worker and ((c := self.canary_manager) is not None)
             else contextlib.nullcontext()
         )
+        # Draft models never record expert routing; opening a pass for them
+        # would push an empty count into the target's window.
+        recorder_ctx = (
+            contextlib.nullcontext({})
+            if self.is_draft_worker
+            else get_global_expert_distribution_recorder().with_forward_pass(
+                self.forward_pass_id,
+                forward_batch,
+            )
+        )
 
         with (
             canary_ctx,
             step_span_ctx,
-            get_global_expert_distribution_recorder().with_forward_pass(
-                self.forward_pass_id,
-                forward_batch,
-            ) as recorder_outputs,
+            recorder_ctx as recorder_outputs,
         ):
             output = self._forward_raw(
                 forward_batch,

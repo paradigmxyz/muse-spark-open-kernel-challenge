@@ -932,6 +932,10 @@ class ExecMoe(msgspec.Struct):
         float,
         "Minimum threshold for GPU average utilization to trigger EPLB rebalancing. Must be in the range [0.0, 1.0].",
     ] = 1.0
+    eplb_min_rebalancing_routes_per_expert: A[
+        int,
+        "Minimum routed tokens per logical expert per MoE layer, on average, that EPLB collects before it considers a rebalance; counts accumulate across rebalance iterations until reached. After each rebalance the minimum becomes twice the window the new placement was fitted on. 0 disables the check.",
+    ] = 0
     expert_distribution_recorder_mode: A[
         Optional[Literal["stat", "stat_approx", "per_pass", "per_token"]],
         "Mode of expert distribution recorder.",

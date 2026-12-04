@@ -31,6 +31,12 @@ the prompt is not scanned and no length threshold applies, and the ids of the
 text between them are cached per tokenizer: text that recurs across requests,
 like the system prompt, the tool list and earlier turns, is encoded once.
 
+``encode_rendered_prompt`` gives a rendered (Jinja) prompt the same cache. It
+cuts at the cut points above with a fixed chunk size, so the chunks of a
+prompt depend only on the text before them: the next turn of a conversation
+repeats the previous turn's chunks except the last, and only its new text is
+encoded.
+
 Gated by SGLANG_PARALLEL_PROMPT_ENCODE and SGLANG_PARALLEL_PROMPT_ENCODE_MIN_CHARS.
 """
 
@@ -41,6 +47,7 @@ import re
 import threading
 import time
 import weakref
+from array import array
 from collections import OrderedDict
 from itertools import chain
 
@@ -54,7 +61,9 @@ _MIN_CHUNK_CHARS = 2048
 _MAX_CHUNKS = 64
 
 # Per tokenizer; a text longer than the entry limit is encoded but not kept.
-_SEGMENT_CACHE_MAX_TOKENS = 1 << 20
+# Ids are stored as int32 arrays: 16 MiB, room for 32 conversations of 128K
+# tokens, so concurrent long conversations do not evict each other.
+_SEGMENT_CACHE_MAX_TOKENS = 1 << 22
 _SEGMENT_CACHE_MAX_ENTRY_TOKENS = _SEGMENT_CACHE_MAX_TOKENS // 8
 
 # Pre-tokenizers that act on each piece independently of its position in the
@@ -362,7 +371,20 @@ class _SegmentEncoder:
         if run:
             layout.append("".join(run))
 
-        texts = [item for item in layout if isinstance(item, str)]
+        known = self._known_ids([item for item in layout if isinstance(item, str)])
+        ids = []
+        for item in layout:
+            if isinstance(item, str):
+                ids.extend(known[item])
+            else:
+                ids.append(item)
+        return ids
+
+    def encode_chunks(self, chunks):
+        known = self._known_ids(chunks)
+        return list(chain.from_iterable(known[chunk] for chunk in chunks))
+
+    def _known_ids(self, texts):
         known = {}
         with self.lock:
             for text in texts:
@@ -373,14 +395,7 @@ class _SegmentEncoder:
         missing = list(dict.fromkeys(text for text in texts if text not in known))
         if missing:
             known.update(self._encode(missing))
-
-        ids = []
-        for item in layout:
-            if isinstance(item, str):
-                ids.extend(known[item])
-            else:
-                ids.append(item)
-        return ids
+        return known
 
     def _encode(self, texts):
         min_chars = envs.SGLANG_PARALLEL_PROMPT_ENCODE_MIN_CHARS.get()
@@ -396,8 +411,9 @@ class _SegmentEncoder:
         encodings = self.backend.encode_batch(chunks, add_special_tokens=False)
         encoded, start = {}, 0
         for text, count in zip(texts, counts):
-            encoded[text] = tuple(
-                chain.from_iterable(e.ids for e in encodings[start : start + count])
+            encoded[text] = array(
+                "i",
+                chain.from_iterable(e.ids for e in encodings[start : start + count]),
             )
             start += count
 
@@ -427,15 +443,12 @@ def _segment_encoder_for(tokenizer):
     return encoder
 
 
-def encode_prompt_segments(tokenizer, segments, encode_kwargs=None):
-    """Drop-in for ``parallel_prompt_encode(tokenizer, "".join(segments),
-    encode_kwargs)``."""
-    encode_kwargs = encode_kwargs or {}
-    encoder = None
-    if envs.SGLANG_PARALLEL_PROMPT_ENCODE.get() and not (
+def _usable_segment_encoder(tokenizer, encode_kwargs):
+    if not envs.SGLANG_PARALLEL_PROMPT_ENCODE.get() or (
         set(encode_kwargs) - {"add_special_tokens"}
     ):
-        encoder = _segment_encoder_for(tokenizer)
+        return None
+    encoder = _segment_encoder_for(tokenizer)
     if (
         encoder is None
         or (encode_kwargs.get("add_special_tokens", True) and encoder.specials_added)
@@ -443,5 +456,35 @@ def encode_prompt_segments(tokenizer, segments, encode_kwargs=None):
         or encoder.backend.padding is not None
         or encoder.backend.encode_special_tokens
     ):
+        return None
+    return encoder
+
+
+def encode_prompt_segments(tokenizer, segments, encode_kwargs=None):
+    """Drop-in for ``parallel_prompt_encode(tokenizer, "".join(segments),
+    encode_kwargs)``."""
+    encode_kwargs = encode_kwargs or {}
+    encoder = _usable_segment_encoder(tokenizer, encode_kwargs)
+    if encoder is None:
         return parallel_prompt_encode(tokenizer, "".join(segments), encode_kwargs)
     return encoder.encode(segments)
+
+
+def encode_rendered_prompt(tokenizer, text, encode_kwargs=None):
+    """Drop-in for ``parallel_prompt_encode(tokenizer, text, encode_kwargs)``
+    that reuses the ids of chunks seen in earlier prompts."""
+    encode_kwargs = encode_kwargs or {}
+    encoder = None
+    if (
+        isinstance(text, str)
+        and len(text) >= envs.SGLANG_PARALLEL_PROMPT_ENCODE_MIN_CHARS.get()
+    ):
+        encoder = _usable_segment_encoder(tokenizer, encode_kwargs)
+    if encoder is None:
+        return parallel_prompt_encode(tokenizer, text, encode_kwargs)
+    # max_chunks above len(text) pins the chunk size at _MIN_CHUNK_CHARS whatever
+    # the prompt length, which keeps a prompt's leading chunks stable as it grows.
+    chunks = split_prompt(
+        text, encoder.pattern, encoder.npattern, encoder.intra, len(text) + 1
+    )
+    return encoder.encode_chunks(chunks)

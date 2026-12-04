@@ -391,6 +391,9 @@ def _prewarm_eplb_p2p() -> None:
         )
     for work in dist.batch_isend_irecv(ops):
         work.wait()
+    # The recorder all-reduces its expert counts on this group before each
+    # rebalance; connect the collective transports now as well.
+    dist.all_reduce(recv)
     current_platform.synchronize()
     del ops, send, recv
     current_platform.empty_cache()

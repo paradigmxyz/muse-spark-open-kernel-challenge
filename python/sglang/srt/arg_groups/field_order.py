@@ -552,5 +552,6 @@ POSITIONAL_FIELD_ORDER = (
     "enable_return_aux_hidden_states",
     "aux_hidden_state_capture",
     "return_aux_hidden_state_layer_ids",
+    "eplb_min_rebalancing_routes_per_expert",
 )
 # fmt: on
