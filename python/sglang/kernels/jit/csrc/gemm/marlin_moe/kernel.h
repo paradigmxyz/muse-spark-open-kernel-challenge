@@ -37,7 +37,8 @@ template <
     const bool kHasBias,                 // has per-expert bias
     const bool kExpertIdsAreSorted,      // sorted block expert IDs
     const bool kZeroInactiveOutput,      // zero rows in inactive routing blocks
-    const bool kHasInactivePrefixCount   // producer-published padded-token/prefix pair
+    const bool kHasInactivePrefixCount,  // producer-published padded-token/prefix pair
+    const bool kShortPipeline = false    // use a non-unrolled outer main pipeline loop
     >
 __global__ void Marlin(MARLIN_KERNEL_PARAMS);
 

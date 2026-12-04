@@ -410,6 +410,16 @@ class MuseSpark1xFp4Experts(nn.Module):
         for block_size_m in _MARLIN_BLOCK_SIZE_M_CANDIDATES:
             if num_tokens * topk / self.num_local_experts / block_size_m < 0.9:
                 break
+        # Retain the stock floor (up to 16) to avoid too many small M blocks
+        # when expert routes are concentrated.
+        stock_floor = min(block_size_m, 16)
+        num_tile_experts = max(self.num_local_experts, self.global_num_experts // 2)
+        for block_size_m in _MARLIN_BLOCK_SIZE_M_CANDIDATES:
+            if num_tokens * topk / num_tile_experts / block_size_m < 0.9:
+                break
+        block_size_m = max(block_size_m, stock_floor)
+
+        pipeline_stages = 6 if block_size_m < 64 else 4
 
         if num_tokens == 1 and topk <= 32 and expert_map is None:
             from sglang.kernels.ops.moe.moe_align_single_token import (
@@ -466,6 +476,7 @@ class MuseSpark1xFp4Experts(nn.Module):
             num_tokens_post_padded,
             topk_weights,
             moe_block_size=block_size_m,
+            pipeline_stages=pipeline_stages,
             top_k=topk,
             mul_topk_weights=False,
             is_ep=expert_map is not None,
@@ -502,6 +513,7 @@ class MuseSpark1xFp4Experts(nn.Module):
             num_tokens_post_padded,
             topk_weights,
             moe_block_size=block_size_m,
+            pipeline_stages=pipeline_stages,
             top_k=1,
             mul_topk_weights=False,
             is_ep=expert_map is not None,

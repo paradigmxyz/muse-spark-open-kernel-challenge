@@ -325,7 +325,8 @@ template <
     const bool kHasBias,                 // has per-expert bias
     const bool kExpertIdsAreSorted,      // sorted block expert IDs
     const bool kZeroInactiveOutput,      // zero rows in inactive routing blocks
-    const bool kHasInactivePrefixCount   // producer-published padded-token/prefix pair
+    const bool kHasInactivePrefixCount,  // producer-published padded-token/prefix pair
+    const bool kShortPipeline            // use a non-unrolled outer main pipeline loop
     >
 __global__ void Marlin(
     const int4* __restrict__ A,  // fp16 input matrix of shape mxk
@@ -1782,29 +1783,58 @@ __global__ void Marlin(
     // index 0.
 
     for (int stage_group_id = 0; stage_group_id < max_num_stage_groups; stage_group_id++) {
+      // Separate loops preserve the stock fallback pragma and generated code.
+      if constexpr (kShortPipeline) {
+#pragma unroll 1
+        for (int pipe = 0; pipe < stages;) {
 #pragma unroll
-      for (int pipe = 0; pipe < stages;) {
-#pragma unroll
-        for (int k = 0; k < b_sh_wr_iters; k++) {
-          int idx = (pipe >= stages && stage_group_id == max_num_stage_groups - 1) ? (pipe - stages)
-                                                                                   : (pipe + stage_group_id * stages);
-          fetch_to_registers(k + 1, pipe % stages, idx);
-          fetch_scales_to_registers(k + 1, pipe);
-          fetch_zp_to_registers(k + 1, pipe);
-          if (k == b_sh_wr_iters - 2) {
-            int idx = (pipe >= 1 && stage_group_id == max_num_stage_groups - 1)
-                          ? (pipe - 1)
-                          : (pipe + (stage_group_id + 1) * stages - 1);
-            fetch_to_shared((pipe + stages - 1) % stages, pipe, slice_iters >= stages, idx);
-            pipe++;
-            wait_for_stage();
-            init_same_group(pipe % stages);
+          for (int k = 0; k < b_sh_wr_iters; k++) {
+            int idx = (pipe >= stages && stage_group_id == max_num_stage_groups - 1) ? (pipe - stages)
+                                                                                     : (pipe + stage_group_id * stages);
+            fetch_to_registers(k + 1, pipe % stages, idx);
+            fetch_scales_to_registers(k + 1, pipe);
+            fetch_zp_to_registers(k + 1, pipe);
+            if (k == b_sh_wr_iters - 2) {
+              int idx = (pipe >= 1 && stage_group_id == max_num_stage_groups - 1)
+                            ? (pipe - 1)
+                            : (pipe + (stage_group_id + 1) * stages - 1);
+              fetch_to_shared((pipe + stages - 1) % stages, pipe, slice_iters >= stages, idx);
+              pipe++;
+              wait_for_stage();
+              init_same_group(pipe % stages);
+            }
+            matmul(k);
           }
-          matmul(k);
+          slice_iters--;
+          if (slice_iters == 0) {
+            break;
+          }
         }
-        slice_iters--;
-        if (slice_iters == 0) {
-          break;
+      } else {
+#pragma unroll
+        for (int pipe = 0; pipe < stages;) {
+#pragma unroll
+          for (int k = 0; k < b_sh_wr_iters; k++) {
+            int idx = (pipe >= stages && stage_group_id == max_num_stage_groups - 1) ? (pipe - stages)
+                                                                                     : (pipe + stage_group_id * stages);
+            fetch_to_registers(k + 1, pipe % stages, idx);
+            fetch_scales_to_registers(k + 1, pipe);
+            fetch_zp_to_registers(k + 1, pipe);
+            if (k == b_sh_wr_iters - 2) {
+              int idx = (pipe >= 1 && stage_group_id == max_num_stage_groups - 1)
+                            ? (pipe - 1)
+                            : (pipe + (stage_group_id + 1) * stages - 1);
+              fetch_to_shared((pipe + stages - 1) % stages, pipe, slice_iters >= stages, idx);
+              pipe++;
+              wait_for_stage();
+              init_same_group(pipe % stages);
+            }
+            matmul(k);
+          }
+          slice_iters--;
+          if (slice_iters == 0) {
+            break;
+          }
         }
       }
 
