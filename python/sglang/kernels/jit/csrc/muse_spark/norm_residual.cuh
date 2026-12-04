@@ -45,6 +45,8 @@ struct NormResidualParams {
   bool gate_channel_wise;
   bool has_pre_weight;
   bool pre_norm_bf16;
+  void* __restrict__ aux_out = nullptr;
+  int64_t aux_stride = 0;
 };
 
 namespace device::norm_residual {
@@ -79,7 +81,8 @@ template <
     bool kPostNormIsInputScale,
     bool kHasRouter,
     bool kPostWeight,
-    bool kGate>
+    bool kGate,
+    bool kWriteAux = false>
 __global__ void __launch_bounds__(kNumThreads)
     muse_spark_norm_residual_kernel(const __grid_constant__ NormResidualParams params) {
   using namespace device;
@@ -194,6 +197,7 @@ __global__ void __launch_bounds__(kNumThreads)
       }
     }
     F32Vec new_stream_v[kFParts];
+    BF16Vec aux_v;
 #pragma unroll
     for (int q = 0; q < kPairs; ++q) {
       const int h = q / kFPairs;
@@ -218,6 +222,7 @@ __global__ void __launch_bounds__(kNumThreads)
         new_s.y = s.y + normed_b.y;
       }
       new_stream_v[h][l] = new_s;
+      if constexpr (kWriteAux) aux_v[q] = cast<bf16x2_t>(new_s);
       const fp32x2_t pre_v = pre_bf16 ? round_bf16(new_s) : new_s;
       vals[p][q] = pre_v;
       pre_sum_sq = fmaf(pre_v.x, pre_v.x, pre_sum_sq);
@@ -226,6 +231,10 @@ __global__ void __launch_bounds__(kNumThreads)
 #pragma unroll
     for (int j = 0; j < kFParts; ++j)
       new_stream_v[j].store(new_stream, idx * kFParts + j);
+    if constexpr (kWriteAux) {
+      auto* aux = static_cast<bf16_t*>(params.aux_out) + int64_t(blockIdx.x) * params.aux_stride;
+      aux_v.store(aux, idx);
+    }
   }
 
   pre_sum_sq = cta::reduce_sum<kNumThreads>(pre_sum_sq, kNumWarps == 1 ? smem : smem + kNumWarps);
@@ -616,9 +625,12 @@ template <
     bool kPrefetchWeights,
     int kClusterSize,
     bool kPostNormIsInputScale,
-    bool kHasRouter>
+    bool kHasRouter,
+    bool kWriteAux = false>
 struct MuseSparkNormResidual {
   static_assert(kClusterSize == 1 || kClusterSize == 2 || kClusterSize == 4 || kClusterSize == 8 || kClusterSize == 16);
+
+  static_assert(!kWriteAux || kClusterSize == 1);
 
   static void
   run(const tvm::ffi::TensorView branch,
@@ -632,7 +644,8 @@ struct MuseSparkNormResidual {
       const tvm::ffi::Optional<tvm::ffi::TensorView> beta,
       double post_eps,
       double pre_eps,
-      bool pre_norm_bf16) {
+      bool pre_norm_bf16,
+      const tvm::ffi::Optional<tvm::ffi::TensorView> aux_out) {
     using namespace host;
 
     auto M = SymbolicSize{"num_tokens"};
@@ -668,6 +681,18 @@ struct MuseSparkNormResidual {
       gate_channel_wise = (n == kHidden);
     }
 
+    RuntimeCheck(aux_out.has_value() == kWriteAux, "aux_out presence must match the specialization");
+    if constexpr (kWriteAux) {
+      const auto aux_stride = aux_out.value().stride(0);
+      RuntimeCheck(aux_stride >= kHidden && aux_stride % 8 == 0, "aux_out needs aligned row starts");
+      TensorMatcher({M, H})
+          .with_strides({aux_stride, 1})
+          .with_dtype<bf16_t>()
+          .with_device(device_)
+          .ensure_alignment(16)
+          .verify(aux_out.value());
+    }
+
     const auto num_rows = static_cast<int>(M.unwrap());
     if (num_rows == 0) return;
 
@@ -687,6 +712,8 @@ struct MuseSparkNormResidual {
         .gate_channel_wise = gate_channel_wise,
         .has_pre_weight = pre_weight.has_value(),
         .pre_norm_bf16 = pre_norm_bf16,
+        .aux_out = kWriteAux ? aux_out.value().data_ptr() : nullptr,
+        .aux_stride = kWriteAux ? aux_out.value().stride(0) : 0,
     };
     const auto device = device_.unwrap();
 
@@ -704,7 +731,8 @@ struct MuseSparkNormResidual {
                     kPostNormIsInputScale,
                     kHasRouter,
                     kHasPostWeight,
-                    kHasGate>,
+                    kHasGate,
+                    kWriteAux>,
                 params);
       } else {
         constexpr auto kernel = muse_spark_norm_residual_cluster<

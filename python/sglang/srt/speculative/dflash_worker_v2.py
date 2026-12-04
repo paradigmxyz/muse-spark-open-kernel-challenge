@@ -1,3 +1,4 @@
+import collections
 import logging
 import math
 import os
@@ -31,7 +32,7 @@ from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.scheduler import GenerationBatchResult
 from sglang.srt.managers.tp_worker import TpModelWorker
 from sglang.srt.mem_cache.kv_loc_plan import KVLocPlan
-from sglang.srt.mem_cache.memory_pool import KVWriteLoc
+from sglang.srt.mem_cache.memory_pool import KVWriteLoc, MHATokenToKVPool
 from sglang.srt.model_executor.cuda_graph_config import Backend
 from sglang.srt.model_executor.forward_batch_info import (
     CaptureHiddenMode,
@@ -45,6 +46,7 @@ from sglang.srt.model_executor.runner_utils.pool import (
     disable_graph_pool_borrow,
     graph_pool_borrow_enabled,
 )
+from sglang.srt.models.dflash import DFlashDraftModel
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import (
     get_exec,
@@ -375,12 +377,37 @@ class _DominoDraftSampler:
         self.out[: bs * (self.block_size - 1)].copy_(proposals.reshape(-1))
 
 
+def _log_w4a16_expert_kernels(*, model: torch.nn.Module, tp_rank: int) -> None:
+    # Muse kernel imports stay off the generic DFLASH worker import path.
+    from sglang.srt.layers.muse_spark import muse_spark_fp4_grouped as fp4_grouped
+    from sglang.srt.layers.muse_spark.muse_spark_fp4_moe import MuseSpark1xFp4Experts
+
+    experts = [m for m in model.modules() if isinstance(m, MuseSpark1xFp4Experts)]
+    # First line only: a failed kernel build carries the compiler output.
+    failures = [
+        (reason.partition("\n")[0][:200], layers)
+        for reason, layers in fp4_grouped.preparation_failures().items()
+    ]
+    logger.info(
+        "W4A16 expert kernels TP%d: %s; grouped candidates %d of %d MoE layers; "
+        "unexpected failures: %s",
+        tp_rank,
+        dict(collections.Counter(m.w4a16_kernel for m in experts)),
+        sum(m.w4a16_grouped_candidate for m in experts),
+        len(experts),
+        failures,
+    )
+
+
 class DFlashWorkerV2(BaseSpecWorker):
     """DFLASH speculative decoding worker (spec-v2).
 
     Drives both overlap and non-overlap scheduling, same as EAGLE: the
     scheduler runs it synchronously when overlap is disabled.
     """
+
+    # Set in __init__; the class default covers workers built without __init__.
+    _muse_spark_target: bool = False
 
     def weight_update_runners(self) -> List[Tuple[str, "ModelRunner"]]:
         return [("draft", self.draft_model_runner)]
@@ -399,6 +426,10 @@ class DFlashWorkerV2(BaseSpecWorker):
         self.nccl_port = nccl_port
         self._target_worker = target_worker
         self.model_runner = target_worker.model_runner
+        # Muse Spark ranks log their W4A16 expert kernels after the sampling pre-warm.
+        self._muse_spark_target = "MuseSparkForConditionalGeneration" in (
+            target_worker.model_runner.model_config.hf_config.architectures or ()
+        )
         self._need_mamba_verify_commit = False
         self.page_size = get_schedule().page_size
         # Normalized in arg_groups.speculative_hook.handle_speculative_decoding.
@@ -614,6 +645,69 @@ class DFlashWorkerV2(BaseSpecWorker):
         self._out_tokens_bufs: List[torch.Tensor] = []
         self._new_seq_lens_bufs: List[torch.Tensor] = []
         self._target_logits_processor = self._defer_target_verify_gather()
+        self._fc_shard_rows = self._resolve_fc_shard_rows()
+
+    def _resolve_fc_shard_rows(self) -> Optional[int]:
+        """Shard only the plain, replicated BF16 context projection."""
+        # TP-sharded draft-fc idea: wookjeHan, SGLang PR #45895.
+        # This implementation uses different collective plumbing; it is not a cherry-pick.
+        parallel = get_parallel()
+        world = parallel.tp_group.world_size
+        if (
+            not is_cuda()
+            or world == 1
+            or self.draft_parallel_layout.tp_group is not None
+            or parallel.attn_dp_enabled
+            or parallel.attn_tp_size != world
+            or parallel.attn_cp_size != 1
+            or parallel.enable_layernorm_sp
+            or type(self.draft_model).project_target_hidden
+            is not DFlashDraftModel.project_target_hidden
+        ):
+            return None
+        fc = self.draft_model.fc
+        if (
+            type(fc) is not torch.nn.Linear
+            or fc.bias is not None
+            or not fc.weight.is_cuda
+            or fc.weight.dtype != torch.bfloat16
+            or not fc.weight.is_contiguous()
+            or fc.out_features % world != 0
+        ):
+            return None
+        return fc.out_features // world
+
+    def _project_target_hidden(self, target_hidden: torch.Tensor) -> torch.Tensor:
+        model = self.draft_model
+        rows = self._fc_shard_rows
+        # Unsharded drafts need not have an fc module; never read it for them.
+        if rows is None:
+            return model.project_target_hidden(target_hidden)
+        fc = model.fc
+        if (
+            target_hidden.ndim != 2
+            or target_hidden.shape[-1] != fc.in_features
+            or not target_hidden.is_cuda
+            or target_hidden.dtype != torch.bfloat16
+            or target_hidden.device != fc.weight.device
+        ):
+            # Preserve the stock shape error and custom/quantized projections.
+            return model.project_target_hidden(target_hidden)
+        group = get_parallel().tp_group
+        start = group.rank_in_group * rows
+        # Normalize only after gathering the complete feature vector across TP.
+        local = torch.nn.functional.linear(
+            target_hidden, fc.weight[start : start + rows]
+        )
+        from sglang.kernels.ops.speculative.dflash_rank_major_norm import (
+            can_normalize_gathered,
+            normalize_gathered,
+        )
+
+        norm = model.hidden_norm
+        if can_normalize_gathered(local, norm, group.world_size):
+            return normalize_gathered(group.all_gather(local, dim=0), norm)
+        return norm(group.all_gather(local, dim=-1))
 
     def _defer_target_verify_gather(self) -> Optional[LogitsProcessor]:
         processors = [
@@ -879,6 +973,10 @@ class DFlashWorkerV2(BaseSpecWorker):
             peak_bytes,
             result.sampling_headroom_bytes,
         )
+        if self._muse_spark_target:
+            _log_w4a16_expert_kernels(
+                model=self.model_runner.model, tp_rank=self._target_tp_rank
+            )
         return result
 
     def _maybe_build_draft_sampler(self):
@@ -1926,7 +2024,7 @@ class DFlashWorkerV2(BaseSpecWorker):
             torch.inference_mode(),
             draft_tp_context(self.draft_parallel_layout),
         ):
-            ctx_hidden = self.draft_model.project_target_hidden(target_hidden)
+            ctx_hidden = self._project_target_hidden(target_hidden)
             if self.lilicorr is not None:
                 self._lilicorr_anchor = publish_anchor(
                     draft_sampler=self._draft_sampler,
@@ -1990,6 +2088,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                         ctx_hidden=ctx_hidden,
                         ctx_positions=positions,
                         ctx_cache_loc=cache_loc,
+                        flat_prefill=extend_lens is not None,
                     )
                     return
                 except Exception as e:
@@ -2037,6 +2136,59 @@ class DFlashWorkerV2(BaseSpecWorker):
                 attn.attn.v_scale,
             )
 
+    def _direct_draft_write(
+        self, pool, ctx_hidden, locations, commit_lens,
+    ):
+        if locations is None:
+            return None
+        if commit_lens is None:
+            if locations.ndim != 1:
+                return None
+        elif (
+            locations.ndim != 2
+            or not locations.shape[1]
+            or commit_lens.shape != (locations.shape[0],)
+            or commit_lens.dtype != torch.int32
+            or not commit_lens.is_contiguous()
+            or commit_lens.device != locations.device
+        ):
+            return None
+        helper = self._fused_kv_helper
+        if (
+            not is_cuda()
+            or type(pool) is not MHATokenToKVPool
+            or pool.kv_cache_layout != "nhd"
+            or pool.is_quantized_kv_cache
+            or pool.dtype != torch.bfloat16
+            or pool.store_dtype != torch.bfloat16
+            or pool.layer_num != helper.n_layers
+            or pool.start_layer != helper.prefix_write_start_layer
+            or pool.k_data_ptrs is None
+            or pool.v_data_ptrs is None
+            or locations.numel() != ctx_hidden.shape[0]
+            or locations.dtype != torch.int64
+            or not locations.is_contiguous()
+            or not (
+                locations.device == ctx_hidden.device
+                == pool.k_data_ptrs.device == pool.v_data_ptrs.device
+            )
+            or helper.rotary_dim % 2 != 0
+        ):
+            return None
+        # Exact MHATokenToKVPool allocates all layers with the same row
+        # shape and strides. Mapping order was checked while stacking weights.
+        k, v = pool.k_buffer[0], pool.v_buffer[0]
+        size_limit = pool.size + pool.page_size
+        if (
+            k.shape[1:] != (helper.num_kv_heads, helper.head_dim)
+            or v.shape != k.shape
+            or k.shape[0] < size_limit
+            or not k.is_contiguous()
+            or not v.is_contiguous()
+        ):
+            return None
+        return pool.k_data_ptrs, pool.v_data_ptrs, locations, commit_lens, size_limit
+
     def _append_target_hidden_fused(
         self,
         ctx_hidden: torch.Tensor,
@@ -2044,6 +2196,8 @@ class DFlashWorkerV2(BaseSpecWorker):
         ctx_cache_loc: torch.Tensor,
         ctx_cache_loc_2d: Optional[torch.Tensor] = None,
         commit_lens: Optional[torch.Tensor] = None,
+        *,
+        flat_prefill: bool = False,
     ) -> None:
         """Fused KV materialization using batched projection + Triton kernel."""
         token_to_kv_pool = self.draft_model_runner.token_to_kv_pool
@@ -2076,10 +2230,16 @@ class DFlashWorkerV2(BaseSpecWorker):
                     attn.v_scale,
                 )
 
+        direct_locations = ctx_cache_loc_2d
+        if direct_locations is None and flat_prefill:
+            direct_locations = ctx_cache_loc
         self._fused_kv_helper.materialize(
             ctx_hidden=ctx_hidden,
             positions=ctx_positions,
             write_layer_kv=_write_layer_kv,
+            direct_write=self._direct_draft_write(
+                token_to_kv_pool, ctx_hidden, direct_locations, commit_lens,
+            ),
         )
 
     def _update_target_mamba_state_after_verify(

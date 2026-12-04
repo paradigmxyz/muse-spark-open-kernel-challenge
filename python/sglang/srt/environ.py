@@ -2024,6 +2024,11 @@ class Envs:
     # Muse Spark
     # ===================================================================
     SGLANG_ENABLE_MUSE_SPARK_FINALIZE_AR = EnvBool(True)
+    SGLANG_MUSE_SPARK_MARLIN_INDEXED_SWIGLU = EnvBool(True)
+    SGLANG_MUSE_SPARK_MARLIN_SORTED_EP = EnvBool(True)
+    # NVFP4 W4A16 expert kernel: "auto" (sm90_grouped where supported and validated,
+    # else marlin), "marlin", or "sm90_grouped" (raise instead of falling back).
+    SGLANG_MUSE_SPARK_NVFP4_W4A16_KERNEL = EnvStr("auto")
     # Fuse the unpooler all-gather into the FFN-boundary norm-residual kernel.
     SGLANG_ENABLE_MUSE_SPARK_AG_NORM_FUSION = EnvBool(True)
     SGLANG_USE_CUSTOM_ROUTER_SUM = EnvBoolWithAlias(

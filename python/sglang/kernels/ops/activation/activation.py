@@ -43,6 +43,10 @@ def activation_module(dtype: torch.dtype, *, fast_math: bool = True) -> Module:
                 f"ActivationKernel<{args}>::run_activation_filtered",
             ),
             (
+                "run_activation_indexed_silu",
+                f"ActivationKernel<{args}>::run_activation_indexed_silu",
+            ),
+            (
                 "run_activation_sorted_filtered",
                 f"ActivationKernel<{args}>::run_activation_sorted_filtered",
             ),
@@ -104,6 +108,28 @@ def _run_activation_filtered_inplace(
     input_2d = input.view(-1, hidden_size * 2)
     out_2d = out.view(-1, hidden_size)
     module.run_activation_filtered(input_2d, out_2d, expert_ids, expert_step, op_name)
+
+
+@register_custom_op(mutates_args=["out"])
+def silu_and_mul_marlin_indexed(
+    input: torch.Tensor,
+    out: torch.Tensor,
+    expert_ids: torch.Tensor,
+    expert_step: int,
+    sorted_token_ids: torch.Tensor,
+    num_tokens_post_padded: torch.Tensor,
+    max_route_ctas: int,
+) -> None:
+    """Apply SwiGLU to live rows of an ascending Marlin expert block table."""
+    activation_module(input.dtype).run_activation_indexed_silu(
+        input,
+        out,
+        expert_ids,
+        expert_step,
+        sorted_token_ids,
+        num_tokens_post_padded,
+        max_route_ctas,
+    )
 
 
 @register_custom_op(mutates_args=["out"])

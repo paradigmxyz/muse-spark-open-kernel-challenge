@@ -457,6 +457,28 @@ class FusedPostNormResidualPreNorm(BaseFusedOp):
             pre_norm_bf16=pre_norm_dtype is torch.bfloat16,
         )
 
+    def forward_with_aux(
+        self, stream: torch.Tensor, branch: torch.Tensor, aux_out: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if (
+            branch.is_cuda
+            and branch.shape[0] >= 1024
+            and self.jit_selected()
+            and self._triton_supported(stream, branch, torch.bfloat16, None, None)
+            and torch.cuda.get_device_capability(branch.device) == (9, 0)
+        ):
+            from sglang.kernels.ops.layernorm.muse_spark_norm_residual_jit import (
+                fused_norm_residual,
+            )
+
+            output, new_stream, _ = fused_norm_residual(
+                branch, stream, **self.jit_kernel_kwargs(), aux_out=aux_out
+            )
+            return output, new_stream
+        output, new_stream, _ = self(stream, branch, branch_dtype=torch.bfloat16)
+        aux_out.copy_(new_stream)
+        return output, new_stream
+
     def jit_kernel_kwargs(self, branch_dtype: torch.dtype = torch.bfloat16) -> dict:
         """Norm and residual-gate arguments of the JIT kernels for this boundary.
 

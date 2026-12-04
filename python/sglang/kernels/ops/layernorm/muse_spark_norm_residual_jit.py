@@ -116,6 +116,7 @@ def _jit_module(
     num_threads: int,
     prefetch_weights: bool,
     cluster_size: int,
+    write_aux: bool = False,
 ) -> Module:
     args = make_cpp_args(
         hidden_size,
@@ -124,6 +125,16 @@ def _jit_module(
         prefetch_weights,
         cluster_size,
     )
+    if write_aux:
+        return load_jit(
+            "muse_spark_norm_residual_aux",
+            *args,
+            cuda_files=["muse_spark/norm_residual.cuh"],
+            cuda_wrappers=[
+                ("run_std", f"MuseSparkNormResidual<{args}, false, false, true>::run"),
+                ("run_scale", f"MuseSparkNormResidual<{args}, true, false, true>::run"),
+            ],
+        )
     return load_jit(
         "muse_spark_norm_residual",
         *args,
@@ -154,6 +165,7 @@ def fused_norm_residual(
     router_out: Optional[torch.Tensor] = None,
     launch_config: Optional[tuple[int, bool]] = None,
     cluster_size: Optional[int] = None,
+    aux_out: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
     """Return ``(output, new_stream, router_out)`` for a ``[M, H]`` row batch.
 
@@ -203,7 +215,9 @@ def fused_norm_residual(
             raise ValueError("launch_config only applies to cluster_size=1")
         if pre_norm_bf16:
             raise ValueError("cluster kernel requires FP32 pre-norm input")
-    module = _jit_module(hidden_size, num_threads, prefetch_weights, cluster_size)
+    if aux_out is not None and (cluster_size != 1 or want_router):
+        raise ValueError("Aux tap output requires a one-CTA boundary without router output")
+    module = _jit_module(hidden_size, num_threads, prefetch_weights, cluster_size, aux_out is not None)
     fn = getattr(
         module,
         ("run_scale" if post_norm_is_input_scale else "run_std")
@@ -222,5 +236,6 @@ def fused_norm_residual(
         float(post_eps),
         float(pre_eps),
         bool(pre_norm_bf16),
+        aux_out,
     )
     return output, new_stream_out, router_out

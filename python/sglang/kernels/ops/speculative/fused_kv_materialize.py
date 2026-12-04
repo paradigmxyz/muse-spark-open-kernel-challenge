@@ -50,6 +50,11 @@ def _fused_norm_rope_kernel_stacked(
     rotary_dim: tl.constexpr,
     half_rotary_dim: tl.constexpr,
     BLOCK_HD: tl.constexpr,
+    write_locs=None,
+    commit_lens=None,
+    size_limit=0,
+    DIRECT_WRITE: tl.constexpr = False,
+    PREFIX_WIDTH: tl.constexpr = 0,
 ):
     """Fused RMSNorm(K) + RoPE(K) materialization. Grid: (total_ctx, num_kv_heads, n_layers)."""
     ctx_id = tl.program_id(0)
@@ -63,18 +68,35 @@ def _fused_norm_rope_kernel_stacked(
     kv_base = kv_ptr + ctx_id * kv_stride_ctx + layer_id * kv_stride_layer
     k_base = kv_base + head_id * head_dim
     v_base = kv_base + kv_size + head_id * head_dim
-    k_write = (
-        k_out_ptr
-        + layer_id * k_out_stride_layer
-        + ctx_id * k_out_stride_ctx
-        + head_id * k_out_stride_head
-    )
-    v_write = (
-        v_out_ptr
-        + layer_id * v_out_stride_layer
-        + ctx_id * v_out_stride_ctx
-        + head_id * v_out_stride_head
-    )
+    live = True
+    if DIRECT_WRITE:
+        if PREFIX_WIDTH:
+            length = tl.load(commit_lens + ctx_id // PREFIX_WIDTH)
+            live = ctx_id % PREFIX_WIDTH < length
+        slot = tl.load(write_locs + ctx_id, mask=live, other=0).to(tl.int64)
+        in_bounds = (slot >= 0) & (slot < size_limit)
+        tl.device_assert((not live) | in_bounds, "Draft KV slot out of bounds")
+        live = live & in_bounds
+        # The pool owns both layer pointer tables and uses contiguous NHD
+        # BF16 rows. Keep the existing projection, RMSNorm and RoPE arithmetic.
+        k_dst = tl.load(k_out_ptr + layer_id).to(tl.pointer_type(tl.bfloat16))
+        v_dst = tl.load(v_out_ptr + layer_id).to(tl.pointer_type(tl.bfloat16))
+        offset = slot * kv_size + head_id * head_dim
+        k_write = k_dst + offset
+        v_write = v_dst + offset
+    else:
+        k_write = (
+            k_out_ptr
+            + layer_id * k_out_stride_layer
+            + ctx_id * k_out_stride_ctx
+            + head_id * k_out_stride_head
+        )
+        v_write = (
+            v_out_ptr
+            + layer_id * v_out_stride_layer
+            + ctx_id * v_out_stride_ctx
+            + head_id * v_out_stride_head
+        )
 
     offs = tl.arange(0, BLOCK_HD)
     mask_hd = offs < head_dim
@@ -114,12 +136,13 @@ def _fused_norm_rope_kernel_stacked(
     k_rot_first = k_first * cos_v - k_second * sin_v
     k_rot_second = k_second * cos_v + k_first * sin_v
 
-    tl.store(v_write + offs, v_raw, mask=mask_hd)
-    tl.store(k_write + offs, k_rot_first.to(v_raw.dtype), mask=mask_half)
+    tl.store(v_write + offs, v_raw, mask=mask_hd & live)
+    tl.store(k_write + offs, k_rot_first.to(v_raw.dtype), mask=mask_half & live)
     tl.store(
-        k_write + half_rotary_dim + offs, k_rot_second.to(v_raw.dtype), mask=mask_half
+        k_write + half_rotary_dim + offs, k_rot_second.to(v_raw.dtype),
+        mask=mask_half & live,
     )
-    mask_pass = (offs >= rotary_dim) & (offs < head_dim)
+    mask_pass = (offs >= rotary_dim) & (offs < head_dim) & live
     tl.store(k_write + offs, k_normed.to(v_raw.dtype), mask=mask_pass)
 
 
@@ -325,6 +348,13 @@ class FusedKVMaterializeHelper:
             k_norm_weights.append(attn.k_norm.weight)
             eps_values.append(float(attn.k_norm.variance_epsilon))
 
+        self.prefix_write_start_layer = None
+        if layers:
+            start_layer = layers[0].self_attn.attn.layer_id
+            if all(layer.self_attn.attn.layer_id == start_layer + index
+                   for index, layer in enumerate(layers)):
+                self.prefix_write_start_layer = start_layer
+
         flat_kv_weight = torch.stack(kv_weights).reshape(
             self.n_layers * self.layer_out_dim, -1
         )
@@ -358,39 +388,48 @@ class FusedKVMaterializeHelper:
             cos_sin_cache = cos_sin_cache.to(self.device)
         return cos_sin_cache
 
-    def _ensure_workspace(self, total_ctx: int, dtype: torch.dtype) -> None:
+    def _ensure_workspace(
+        self, total_ctx: int, dtype: torch.dtype, *, need_kv: bool
+    ) -> None:
         if (
-            self._workspace_capacity >= total_ctx
-            and self._workspace_dtype == dtype
-            and self._proj_workspace is not None
-            and self._k_workspace is not None
-            and self._v_workspace is not None
+            self._workspace_capacity < total_ctx
+            or self._workspace_dtype != dtype
+            or self._proj_workspace is None
         ):
+            new_capacity = max(1, total_ctx, self._workspace_capacity * 2)
+            self._proj_workspace = torch.empty(
+                (new_capacity, self.n_layers * self.layer_out_dim),
+                dtype=dtype,
+                device=self.device,
+            )
+            self._workspace_capacity = new_capacity
+            self._workspace_dtype = dtype
+        if not need_kv:
             return
 
-        new_capacity = max(1, total_ctx)
-        if self._workspace_capacity > 0:
-            new_capacity = max(new_capacity, self._workspace_capacity * 2)
-
-        self._proj_workspace = torch.empty(
-            (new_capacity, self.n_layers * self.layer_out_dim),
-            dtype=dtype,
-            device=self.device,
-        )
-        self._k_workspace = torch.empty(
-            (self.n_layers, new_capacity, self.num_kv_heads, self.head_dim),
-            dtype=dtype,
-            device=self.device,
-        )
-        self._v_workspace = torch.empty_like(self._k_workspace)
-        self._workspace_capacity = new_capacity
-        self._workspace_dtype = dtype
+        # Direct writes use only the projection workspace. Keep fallback
+        # capacity independent so a small fallback after prefill stays small.
+        current_k = self._k_workspace
+        if (
+            current_k is None
+            or self._v_workspace is None
+            or current_k.dtype != dtype
+            or current_k.shape[1] < total_ctx
+        ):
+            capacity = 0 if current_k is None else current_k.shape[1]
+            self._k_workspace = torch.empty(
+                (self.n_layers, max(1, total_ctx, 2 * capacity), self.num_kv_heads, self.head_dim),
+                dtype=dtype,
+                device=self.device,
+            )
+            self._v_workspace = torch.empty_like(self._k_workspace)
 
     def materialize(
         self,
         ctx_hidden: torch.Tensor,
         positions: torch.Tensor,
         write_layer_kv: Callable[[int, torch.Tensor, torch.Tensor], None],
+        direct_write=None,
     ) -> None:
         """Materialize KV cache for all layers using batched projection."""
         total_ctx = ctx_hidden.shape[0]
@@ -423,10 +462,9 @@ class FusedKVMaterializeHelper:
         )
         cos_sin_cache = self._ensure_rope_cache(max_position)
 
-        self._ensure_workspace(total_ctx, ctx_hidden.dtype)
+        use_direct = direct_write is not None and ctx_hidden.dtype == torch.bfloat16
+        self._ensure_workspace(total_ctx, ctx_hidden.dtype, need_kv=not use_direct)
         assert self._proj_workspace is not None
-        assert self._k_workspace is not None
-        assert self._v_workspace is not None
 
         proj_out_2d = self._proj_workspace[:total_ctx]
         if self._mm_out_supported:
@@ -439,6 +477,39 @@ class FusedKVMaterializeHelper:
             proj_out_2d = torch.mm(ctx_hidden, self.flat_kv_weight_t)
 
         proj_out = proj_out_2d.view(total_ctx, self.n_layers, self.layer_out_dim)
+        if use_direct:
+            k_ptrs, v_ptrs, locations, commit_lens, size_limit = direct_write
+            _fused_norm_rope_kernel_stacked[(total_ctx, self.num_kv_heads, self.n_layers)](
+                proj_out,
+                self.k_norm_weights,
+                self.eps_values,
+                cos_sin_cache,
+                positions,
+                k_ptrs,
+                v_ptrs,
+                proj_out.stride(0),
+                proj_out.stride(1),
+                self.k_norm_weights.stride(0),
+                cos_sin_cache.stride(0),
+                0, 0, 0, 0, 0, 0,
+                total_ctx,
+                self.n_layers,
+                self.num_kv_heads,
+                self.head_dim,
+                self.num_kv_heads * self.head_dim,
+                self.rotary_dim,
+                self.rotary_dim // 2,
+                triton.next_power_of_2(self.head_dim),
+                write_locs=locations,
+                commit_lens=commit_lens,
+                size_limit=size_limit,
+                DIRECT_WRITE=True,
+                PREFIX_WIDTH=locations.shape[1] if commit_lens is not None else 0,
+                debug=True,
+            )
+            return
+        assert self._k_workspace is not None
+        assert self._v_workspace is not None
         tmp_k = self._k_workspace[:, :total_ctx]
         tmp_v = self._v_workspace[:, :total_ctx]
         cache_k, cache_v = _fused_norm_rope_stacked(
