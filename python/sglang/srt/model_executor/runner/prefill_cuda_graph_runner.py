@@ -865,6 +865,11 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         )
         set_is_extend_in_batch(False)
 
+        # Dummy autotune forwards also need a plan; capture_one_shape already
+        # set it before entering capture, so never overwrite its dynamic mask.
+        prepare_sp = getattr(getattr(self, "layer_model", None), "prepare_sp_forward", None)
+        if prepare_sp is not None and not hasattr(forward_batch, "muse_sp_plan"):
+            prepare_sp(forward_batch, num_tokens)
         with self._prefill_forward_context(forward_batch):
             pp_proxy_tensors = self._capture_pp_proxy_tensors(num_tokens)
             if self._uses_eager_prefill_tail():
@@ -1079,6 +1084,10 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             and self._select_prefix_capture_chunks(max_prefix_len) is None
         )
 
+    def _sp_graph_variant(self, num_tokens):
+        selector = getattr(getattr(self, "layer_model", None), "sp_graph_variant", None)
+        return selector(num_tokens) if selector is not None else None
+
     def _shape_key(self, num_tokens: int, forward_batch: ForwardBatch) -> ShapeKey:
         variant = None
         if self._capture_chunked_prefix:
@@ -1096,7 +1105,8 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                     "prefix batch has no captured FullCG variant"
                 )
                 variant = _chunked_prefix_variant(captured_n)
-        return ShapeKey(size=num_tokens, variant_label=variant)
+        return ShapeKey(size=num_tokens, variant_label=variant,
+                        attention_variant=self._sp_graph_variant(num_tokens))
 
     def _create_chunked_prefix_buffers(self) -> _ChunkedPrefixCaptureBuffers:
         """Allocate the stable chunk-metadata tensors shared by all variants."""
@@ -1372,6 +1382,8 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         # schedule-time vote derives this from enable_lora alone.
         if lora_ineligible:
             return False
+        if is_mixed and self._sp_graph_variant(self.max_num_tokens) is not None:
+            return False
         if is_mixed and getattr(self, "prefer_eager_mixed_prefill", False):
             return False
         if input_embeds is not None:
@@ -1416,6 +1428,8 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         # No exact-shape check: load_batch bucket-pads; only reject
         # disproportionate padding waste.
         padded_num_tokens = self._pad_to_bucket(num_tokens, self.capture_num_tokens)
+        if self._sp_graph_variant(num_tokens) != self._sp_graph_variant(padded_num_tokens):
+            return False
         if padded_num_tokens > num_tokens * _MAX_PREFILL_CUDA_GRAPH_PADDING_FACTOR:
             return False
         return True
@@ -1747,6 +1761,9 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         """
         num_tokens = size
         forward_batch, attn_backend = self.capture_prepare(num_tokens)
+        prepare_sp = getattr(getattr(self, "layer_model", None), "prepare_sp_forward", None)
+        if prepare_sp is not None:
+            prepare_sp(forward_batch, num_tokens)
         # Recapture can follow decode replay, which may change model-owned storage.
         prepare = getattr(self.model_runner.model, "prepare_for_forward", None)
         if prepare is not None:
@@ -1771,6 +1788,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             lora_manager.prepare_lora_batch(forward_batch)
         shape_key = ShapeKey(
             size=num_tokens,
+            attention_variant=self._sp_graph_variant(num_tokens),
             variant_label=(
                 _chunked_prefix_variant(prefix_num_chunks)
                 if prefix_num_chunks
@@ -2183,6 +2201,9 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         # BCG / Full: replay the captured body, run the LM head +
         # logits_processor eagerly.
         full_path = self._is_full_backend
+        prepare_sp = getattr(self.layer_model, "prepare_sp_forward", None)
+        if prepare_sp is not None:
+            prepare_sp(static_forward_batch, static_num_tokens, raw_num_tokens)
 
         def replay_layer_forward(*args, **layer_kwargs):
             prepared_ids = layer_kwargs.get("input_ids", args[0] if args else None)

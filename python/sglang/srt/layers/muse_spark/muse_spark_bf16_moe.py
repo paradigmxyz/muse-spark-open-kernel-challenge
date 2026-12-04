@@ -376,6 +376,24 @@ class MuseSpark1xBf16Experts(nn.Module):
         )
         return output.to(out_dtype)
 
+    def local_expert_forward(
+        self,
+        gathered_input: torch.Tensor,
+        global_expert_ids: torch.Tensor,
+        routing_weights: torch.Tensor,
+        workspace=None,
+    ) -> torch.Tensor:
+        """Stock BF16 expert contribution; the caller owns pre-norm and RS.
+
+        ModelOpt's excluded layers retain BF16 weights, including on SM80/90.
+        The stock forward maps global IDs, normalizes each expert, then combines
+        locally. Do not use the Blackwell-only dispatched path or reduce here.
+        """
+        return self.forward(
+            gathered_input, routing_weights, global_expert_ids,
+            self.post_expert_norm,
+        )
+
     def forward(
         self,
         hidden_states: torch.Tensor,

@@ -9,7 +9,7 @@ import os
 import pathlib
 import shutil
 import uuid
-from typing import TYPE_CHECKING, List, Tuple
+from typing import TYPE_CHECKING, Callable, List, Tuple
 
 import torch
 
@@ -58,6 +58,7 @@ def load_jit(
     extra_include_paths: List[str] | None = None,
     extra_dependencies: List[str] | None = None,
     header_only: bool = True,
+    post_build: Callable[[pathlib.Path], None] | None = None,
 ) -> Module:
     """Load a JIT module, compiling it if no cached build still applies.
 
@@ -76,6 +77,7 @@ def load_jit(
     :param extra_ldflags: Extra linker flags.
     :param extra_include_paths: Extra include paths.
     :param extra_dependencies: Registered header-only dependencies, e.g. cutlass.
+    :param post_build: Validate a fresh binary before loading or publishing it.
     :param header_only: Compile through a generated wrapper that exports the
                         given entry points. Otherwise the sources must export
                         from the C++ side themselves.
@@ -187,6 +189,8 @@ def load_jit(
         staging = scope / f".staging-{uuid.uuid4().hex}"
         try:
             library = ninja.build(spec=spec, build_dir=staging, build_file=build_file)
+            if post_build is not None:
+                post_build(library)
             # Loaded before publishing, so a broken artifact never becomes a
             # leaf that later runs have to discover and discard.
             module = _load(library)
