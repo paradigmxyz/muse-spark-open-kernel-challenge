@@ -350,3 +350,16 @@ register_kernel(
         capabilities=CUDA_ONLY,
     )
 )
+
+# Fused NVFP4 Marlin-bank MoE blocks for Muse Spark on SM90 (the wrappers refuse other GPUs).
+_SM90 = frozenset({CapabilityRequirement.cuda(min_sm=(9, 0), max_sm=(9, 0))})
+for _name in ("marlin_moe_small_batch", "marlin_moe_large_m"):
+    register_kernel(
+        KernelSpec(
+            op=f"moe.muse_spark_{_name}",
+            backend=KernelBackend.JIT,
+            target=f"sglang.kernels.ops.moe.muse_spark_{_name}:forward",
+            capabilities=_SM90,
+        )
+    )
+del _name

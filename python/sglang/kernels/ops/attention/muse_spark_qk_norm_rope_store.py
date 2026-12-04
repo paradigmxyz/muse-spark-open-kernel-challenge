@@ -333,7 +333,10 @@ class FusedQKNorm(BaseFusedOp):
         has_kv = kv_store is not None
         heads = self._num_q_heads + self._num_kv_heads * (2 if has_kv else 1)
         n_rows = tokens * heads
-        block_m, num_warps = _triton_config(n_rows)
+        # Size the block by the q and k rows alone: a cache store adds the V
+        # rows, which would otherwise change the norms' reduction blocking.
+        qk_rows = tokens * (self._num_q_heads + self._num_kv_heads)
+        block_m, num_warps = _triton_config(qk_rows)
         has_rope = positions is not None
         pdl = {"USE_PDL": True, "launch_pdl": True} if is_arch_support_pdl() else {}
         if has_rope:

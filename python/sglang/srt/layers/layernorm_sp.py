@@ -30,21 +30,34 @@ Everything SP lives here so the feature stays decoupled from model code and from
   - the fused matmul + collective fast-paths for the participant linears.
 
 SP runs for prefill (EXTEND) only and is off by default; with the flag off,
-nothing in this module executes.
+nothing in this module executes. The exception is Muse Spark on Hopper (SM90)
+with the Marlin MoE runner, where SP turns on without the flag
+(SGLANG_OPT_MUSE_SPARK_PREFILL_SP) for large extend batches only, at the sizes a
+startup check of the model binds (``set_sp_prefill_sizes``). There the
+participant linears use the plain NCCL all-gather / reduce-scatter around the
+stock GEMMs and the MoE all-gathers its input instead of the expert all-to-all.
 """
 
 from __future__ import annotations
 
-from typing import Optional
+import logging
+from typing import Iterable, Optional
 
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.runtime_context import (
+    get_disagg,
+    get_exec,
     get_flags,
     get_forward,
+    get_lora,
     get_parallel,
+    get_spec,
 )
-from sglang.srt.utils.common import ceil_align
+from sglang.srt.utils.common import ceil_align, get_device_capability, is_cuda
+
+logger = logging.getLogger(__name__)
 
 # Architectures whose decoder layers route attention/MLP through
 # layer boundaries with the standard participant linears, and for which SP
@@ -54,35 +67,183 @@ MUSE_SP_ARCHITECTURES = frozenset({"MuseSparkForConditionalGeneration"})
 SP_SUPPORTED_ARCHITECTURES = MUSE_SP_ARCHITECTURES | frozenset({"Qwen3ForCausalLM"})
 
 
+# Adapted from https://github.com/ZhimaoL/sglang commits efbc609c, 8d1527c2 (Apache-2.0)
+# Muse Spark on Hopper runs SP for extend batches of at least this many tokens.
+# Derived at TP8 on H200 (other TP sizes are unmeasured): from 8 x 192 = 1536 on,
+# every rank's shard launches the norm-residual boundaries with the full batch's
+# configuration (the kernel switches at 192 rows). Smaller batches gain little
+# over the collectives. Above it SP runs only at the sizes set_sp_prefill_sizes
+# publishes: those where the startup check of the MoE projection sharding
+# (layers/communication/muse_spark_proj_shard.py) found every rank's row share of
+# the pooler and unpooler GEMMs bit for bit equal to the full GEMM's rows.
+MUSE_SPARK_HOPPER_SP_MIN_TOKENS = 1536
+# How the row-parallel outputs (g-bar) are reduced when no fused collective GEMM
+# applies, as on the plain-collective path. False: reduce-scatter, except where the
+# unsharded path would sum the tensor in the custom all-reduce (FP32 accumulation),
+# which SP then takes too. True: always the unsharded path's all-reduce, keeping
+# this rank's rows; the same summation as without SP for twice the traffic.
+SP_REDUCE_WITH_ALL_REDUCE = False
+
+
 def is_muse_spark_architecture(architecture: Optional[str]) -> bool:
     return architecture in MUSE_SP_ARCHITECTURES
 
 
 def initialize_layernorm_sp(*, model_config) -> None:
-    """Materialize ``flags.sp.enabled``; runs once per worker after distributed
-    setup, alongside ``initialize_dp_attention``."""
+    """Materialize ``flags.sp``; runs once per worker after distributed setup,
+    alongside ``initialize_dp_attention``."""
     architectures = model_config.hf_config.architectures
-    get_flags().sp.enabled = bool(
+    architecture = architectures[0] if architectures else None
+    sp = get_flags().sp
+    sp.enabled = bool(
         get_parallel().enable_layernorm_sp
-        and architectures
-        and architectures[0] in SP_SUPPORTED_ARCHITECTURES
+        and architecture in SP_SUPPORTED_ARCHITECTURES
     )
+    sp.min_tokens = 0
+    sp.plain_collectives = False
+    sp.sizes = frozenset()
+    if (
+        sp.enabled
+        or not is_muse_spark_architecture(architecture)
+        or not envs.SGLANG_OPT_MUSE_SPARK_PREFILL_SP.get()
+    ):
+        return
+    reason = _muse_spark_hopper_refusal(model_config)
+    if reason is not None:
+        logger.info("Muse Spark sequence-parallel prefill stays off: %s.", reason)
+        return
+    sp.enabled = True
+    sp.min_tokens = MUSE_SPARK_HOPPER_SP_MIN_TOKENS
+    sp.plain_collectives = True
+    logger.info(
+        "Muse Spark sequence-parallel prefill on Hopper for extend batches of "
+        "%d+ tokens at the sizes its startup check binds (NCCL collectives, "
+        "all-gathered experts).",
+        sp.min_tokens,
+    )
+
+
+def _muse_spark_hopper_refusal(model_config) -> Optional[str]:
+    """Why Muse Spark cannot run the plain-collective SP prefill, or None.
+
+    Reads only the resolved configuration and the device model, which are the
+    same on every TP rank, so every rank decides alike.
+    """
+    from sglang.srt.model_executor.cuda_graph_config import Backend
+
+    parallel = get_parallel()
+    exec_config = get_exec()
+    if not is_cuda() or get_device_capability() != (9, 0):
+        return "requires a Hopper (SM90) CUDA device"
+    if model_config.quantization != "modelopt_fp4":
+        return "requires the NVFP4 (modelopt_fp4) checkpoint"
+    # "auto" resolves to Marlin for these experts below SM100.
+    if exec_config.moe.moe_runner_backend not in ("auto", "marlin"):
+        return "requires the Marlin MoE runner"
+    if parallel.tp_size <= 1:
+        return "requires tensor parallelism"
+    if parallel.moe_ep_size != parallel.tp_size or parallel.moe_tp_size != 1:
+        return "requires expert parallelism over the whole TP group"
+    if parallel.attn_dp_size != 1 or parallel.attn_cp_size != 1:
+        return "attention data / context parallelism"
+    if parallel.pp_size != 1:
+        return "pipeline parallelism"
+    # The full backend's eager tail sees the raw token count while its captured
+    # body decided at the padded bucket; breakable graphs replay at the bucket.
+    prefill_backend = exec_config.graph.cuda_graph_config.prefill.backend
+    if prefill_backend not in (Backend.BREAKABLE, Backend.DISABLED):
+        return "the prefill CUDA graph backend must be breakable or disabled"
+    if exec_config.deterministic.enable_deterministic_inference:
+        return "deterministic inference"
+    if (
+        exec_config.overlap.enable_two_batch_overlap
+        or exec_config.overlap.enable_single_batch_overlap
+        or get_disagg().enable_pdmux
+    ):
+        return "batch overlap or PD multiplexing"
+    # SP reduces the row-parallel outputs with NCCL's reduce-scatter, which sums
+    # as stock's NCCL all-reduce does, or with the custom all-reduce where stock
+    # would use it (sp_reduce_scatter). The other all-reduce backends can sum in
+    # FP32 and round once, where the reduce-scatter rounds at every hop.
+    comm = exec_config.comm
+    if (
+        comm.enable_torch_symm_mem
+        or comm.enable_symm_mem
+        or comm.enable_mscclpp
+        or comm.enable_nccl_nvls
+        or comm.flashinfer_allreduce_fusion_backend is not None
+    ):
+        return "a non-default all-reduce backend"
+    if get_lora().enable_lora:
+        return "LoRA"
+    algorithm = get_spec().speculative_algorithm
+    if algorithm is not None and str(algorithm).upper() not in ("NONE", "DFLASH"):
+        return "only DFLASH gathers the sequence-sharded draft context"
+    return None
 
 
 def layernorm_sp_enabled() -> bool:
     return get_flags().sp.enabled
 
 
-def runs_sp(forward_mode) -> bool:
+def sp_plain_collectives() -> bool:
+    return get_flags().sp.plain_collectives
+
+
+def runs_sp(forward_mode, num_tokens: Optional[int] = None) -> bool:
     """Whether this forward runs SP: an enabled model, prefill only.
 
     Code outside the CUDA-graph-captured region must use this and not
     ``get_forward().sp_active``: Python writes made inside that region do not
     re-execute on graph replay, so the flag is stale there.
+
+    With a token floor (``flags.sp.min_tokens``) only batches of at least that
+    many tokens run SP, and only at the sizes in ``flags.sp.sizes`` (published by
+    ``set_sp_prefill_sizes``; empty until then), so the Muse Spark sites pass the
+    row count of the batch they run on: the entry scatter and the exit gathers
+    then decide alike. A call without a count (the stock layer-boundary entry)
+    never runs a floored SP.
     """
     from sglang.srt.model_executor.forward_batch_info import ForwardMode
 
-    return layernorm_sp_enabled() and forward_mode == ForwardMode.EXTEND
+    sp = get_flags().sp
+    if not (sp.enabled and forward_mode == ForwardMode.EXTEND):
+        return False
+    return sp.min_tokens == 0 or (
+        num_tokens is not None
+        and num_tokens >= sp.min_tokens
+        and num_tokens in sp.sizes
+    )
+
+
+def set_sp_prefill_sizes(sizes: Iterable[int]) -> None:
+    """Publish the extend batch sizes the floored (plain-collective) SP runs at.
+
+    Muse Spark calls this once after load, before CUDA graph capture, with the
+    captured prefill sizes where its startup check matched every rank's row share
+    of the pooler / unpooler GEMMs bit for bit against the full GEMM (the bound
+    table is the same on every rank, so every rank decides alike). Under SP each
+    rank computes exactly those row shares. Any other size keeps the unsharded
+    path."""
+    sp = get_flags().sp
+    if sp.enabled and sp.min_tokens > 0:
+        sp.sizes = frozenset(int(t) for t in sizes if int(t) >= sp.min_tokens)
+
+
+def sp_prefill_summary() -> Optional[str]:
+    """One startup log line: how many captured prefill sizes run the floored SP,
+    and which of them do not."""
+    sp = get_flags().sp
+    if not (sp.enabled and sp.min_tokens > 0):
+        return None
+    captured = get_exec().graph.cuda_graph_config.prefill.bs or ()
+    sizes = sorted({int(t) for t in captured if int(t) >= sp.min_tokens})
+    off = [t for t in sizes if t not in sp.sizes]
+    return (
+        f"Muse Spark sequence-parallel prefill at {len(sizes) - len(off)} of "
+        f"{len(sizes)} captured prefill sizes of {sp.min_tokens}+ tokens; off at: "
+        f"{', '.join(map(str, off)) or 'none'}"
+    )
 
 
 class _SPForwardState:
@@ -156,7 +317,7 @@ def maybe_exit_gather(
     and the predicate from ``runs_sp``, so this stays correct on CUDA graph
     replay, where the writes made inside the captured region do not re-execute.
     """
-    if not runs_sp(forward_mode) or input_ids is None:
+    if input_ids is None or not runs_sp(forward_mode, input_ids.shape[0]):
         return hidden_states, hidden_states_before_norm
     num_tokens = input_ids.shape[0]
     hidden_states = sp_exit_gather(hidden_states, num_tokens=num_tokens)
@@ -194,6 +355,7 @@ def sp_fused_matmul_eligible(linear) -> bool:
     if (
         not (_HAS_TORCH_SYMM_MEM_FUSED or getattr(linear, "_sp_use_cutlass", False))
         or linear.bias is not None
+        or sp_plain_collectives()
     ):
         return False
     from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
@@ -279,7 +441,33 @@ def row_parallel_gbar_matmul(linear, input_: torch.Tensor, bias) -> torch.Tensor
             scatter_dim=0,
             group_name=group_name,
         )
-    full = linear.quant_method.apply(linear, x, bias)
+    return sp_reduce_scatter(linear.quant_method.apply(linear, x, bias))
+
+
+def _custom_all_reduce_takes(tp_group, full: torch.Tensor) -> bool:
+    """Whether the unsharded path's all-reduce would sum ``full`` in the custom
+    all-reduce, which accumulates the ranks in FP32 and rounds once. NCCL's
+    reduce-scatter rounds each hop's partial sum to the tensor's dtype, as NCCL's
+    all-reduce does, so SP keeps stock's summation only by taking the same
+    all-reduce wherever stock would."""
+    ca_comm = getattr(tp_group, "ca_comm", None)
+    return (
+        ca_comm is not None and not ca_comm.disabled and ca_comm.should_custom_ar(full)
+    )
+
+
+def sp_reduce_scatter(full: torch.Tensor) -> torch.Tensor:
+    """g-bar's collective: this rank's ``[M_pad/tp, ...]`` rows of the sum of
+    ``full`` over the TP group, padding the rows to a multiple of tp_size."""
+    tp_group = get_parallel().tp_group
+    tp_size = tp_group.world_size
+    num_tokens = full.shape[0]
+    padded = ceil_align(num_tokens, tp_size)
+    if padded != num_tokens:
+        full = torch.nn.functional.pad(full, (0, 0, 0, padded - num_tokens))
+    full = full.contiguous()
+    if SP_REDUCE_WITH_ALL_REDUCE or _custom_all_reduce_takes(tp_group, full):
+        return tp_group.all_reduce(full).tensor_split(tp_size)[tp_group.rank_in_group]
     output = full.new_empty((padded // tp_size, *full.shape[1:]))
-    get_parallel().tp_group.reduce_scatter_tensor(output, full)
+    tp_group.reduce_scatter_tensor(output, full)
     return output

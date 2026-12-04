@@ -1438,9 +1438,21 @@ class FlashAttentionBackend(AttentionBackend):
             k_rope = k_rope.to(self.kv_cache_dtype) if k_rope is not None else None
         return q, q_rope, k_rope, k_descale, v_descale
 
-    def get_fused_kv_write_buffers(self, layer, forward_batch):
+    def get_fused_kv_write_buffers(self, layer, forward_batch, allow_fp8=False):
+        # allow_fp8: also lend an FP8 E4M3 cache, where prepare_paged_mha_query
+        # would cast q to it at unit scale; the writer then returns FP8 q.
+        fp8_cache = (
+            allow_fp8
+            and self.kv_cache_dtype == torch.float8_e4m3fn
+            and self.kv_cache_dtype_str != "auto"
+            and not self.kv_cache_is_mxfp8
+            and self.fa_impl_ver == 3
+            and layer.head_dim <= 256
+            and layer.k_scale is None
+            and layer.v_scale is None
+        )
         if (
-            self.kv_cache_dtype != torch.bfloat16
+            (self.kv_cache_dtype != torch.bfloat16 and not fp8_cache)
             or self.use_mla
             or layer.is_cross_attention
             or self.kv_index_translator.is_translating
@@ -1469,7 +1481,12 @@ class FlashAttentionBackend(AttentionBackend):
             (layer.tp_v_head_num, layer.v_head_dim),
         )
         for buffer, shape in zip(buffers, shapes):
-            if buffer.shape[1:] != shape or buffer.stride()[-2:] != (shape[-1], 1):
+            if (
+                buffer.shape[1:] != shape
+                or buffer.stride()[-2:] != (shape[-1], 1)
+                # FP8 pools store uint8 and hand out FP8 views of it.
+                or buffer.dtype != self.kv_cache_dtype
+            ):
                 return None
         return (*buffers, locations)
 

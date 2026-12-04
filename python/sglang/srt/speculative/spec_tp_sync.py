@@ -33,6 +33,7 @@ class SpecTpSyncSite(IntEnum):
     DFLASH_ACCEPT_SAMPLE = 14
     DFLASH_ACCEPT_GREEDY = 15
     DFLASH_TARGET = 16
+    DFLASH_PROMPT_LOOKUP = 18  # rank 0's prompt-lookup proposal rows
 
     @property
     def slug(self) -> str:

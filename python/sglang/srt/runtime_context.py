@@ -616,6 +616,15 @@ class SpFlags(_FlagGroupBase):
     config). See ``layers.layernorm_sp``."""
 
     enabled: bool = False
+    # Smallest extend batch that runs SP; 0 runs every extend batch.
+    min_tokens: int = 0
+    # Plain NCCL collectives: the participant linears all-gather / reduce-scatter
+    # around stock GEMMs and the MoE all-gathers its input instead of the
+    # all-to-all (Muse Spark on Hopper; see layers.layernorm_sp).
+    plain_collectives: bool = False
+    # The extend batch sizes a floored SP runs at, published after load by the
+    # model's startup check (set_sp_prefill_sizes); empty until then: no SP.
+    sizes: frozenset[int] = frozenset()
 
 
 class Flags(_FlagGroupBase):
