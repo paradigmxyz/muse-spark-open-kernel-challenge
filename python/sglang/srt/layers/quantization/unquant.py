@@ -418,6 +418,16 @@ def _bf16_splitk_gemm(
     return out.view(*x.shape[:-1], weight.shape[0])
 
 
+def _okc_lt_try(x: torch.Tensor, weight: torch.Tensor, bias: Optional[torch.Tensor]):
+    """A cuBLASLt algorithm pinned at startup for this exact GEMM shape (see
+    layers/okc/prefill_gemm.py), or None for the default path."""
+    if bias is not None or x.ndim != 2:
+        return None
+    from sglang.srt.layers.okc import prefill_gemm
+
+    return prefill_gemm.try_run(x, weight)
+
+
 def _bf16_gemm_dispatch_impl(
     x: torch.Tensor,
     weight: torch.Tensor,
@@ -455,7 +465,8 @@ def _bf16_gemm_dispatch_impl(
         assert bias is None
         return torch.addmm(addend, x, weight.t(), out=addend)
     else:
-        return F.linear(x, weight, bias)
+        pinned = _okc_lt_try(x, weight, bias)
+        return pinned if pinned is not None else F.linear(x, weight, bias)
 
     if addend is not None:
         output.add_(addend)
@@ -611,7 +622,8 @@ class UnquantizedLinearMethod(LinearMethodBase):
                 return bf16_gemm_dispatch(x, layer.weight, bias)
             return _bf16_gemm_dispatch_impl(x, layer.weight, bias)
 
-        return F.linear(x, layer.weight, bias)
+        pinned = _okc_lt_try(x, layer.weight, bias)
+        return pinned if pinned is not None else F.linear(x, layer.weight, bias)
 
     def apply_with_addend(
         self,

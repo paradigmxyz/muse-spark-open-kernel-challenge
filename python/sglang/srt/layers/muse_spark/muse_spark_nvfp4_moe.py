@@ -13,6 +13,32 @@ from sglang.srt.layers.quantization.modelopt_quant import (
 from sglang.srt.layers.utils import copy_or_rebind_param
 
 
+def _allocate_okc_interleaved_pair(
+    weight_shape: tuple[int, int, int],
+    scale_shape: tuple[int, int, int],
+    device: torch.device | str | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Allocate native loader views in per-expert ``codes | scales`` storage.
+
+    Both views retain their checkpoint shapes and each expert slice is
+    contiguous, so the ordinary loader can copy into them.  The expert stride
+    leaves the companion tensor's bytes in between.  OKC later overwrites one
+    complete expert with its equally-sized WGS representation in place.
+    """
+    if weight_shape[0] != scale_shape[0]:
+        raise ValueError("OKC weight/scale expert counts must match")
+    experts = weight_shape[0]
+    weight_bytes = weight_shape[1] * weight_shape[2]
+    scale_bytes = scale_shape[1] * scale_shape[2]
+    expert_bytes = weight_bytes + scale_bytes
+    backing = torch.empty(experts * expert_bytes, dtype=torch.uint8, device=device)
+    weight = backing.as_strided(weight_shape, (expert_bytes, weight_shape[2], 1))
+    scale = backing.as_strided(
+        scale_shape, (expert_bytes, scale_shape[2], 1), storage_offset=weight_bytes
+    ).view(torch.float8_e4m3fn)
+    return weight, scale
+
+
 def _align_fp4_moe_weights_for_flashinfer_trtllm(layer) -> None:
     """Align Muse's ``[w1, w3]`` checkpoint layout in-place.
 
@@ -96,11 +122,42 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
         """Allocate the serialized HF expert tensors without renaming them."""
         n, h, i = num_experts, hidden_size, intermediate_size_per_partition
         group = self.quant_config.group_size
+        backend = getattr(self, "_moe_runner_backend", None)
+        use_okc_storage = False
+        if backend is not None and backend.is_marlin():
+            from sglang.srt.layers import okc
+
+            use_okc_storage = okc.enabled("moe")
+        object.__setattr__(layer, "_okc_interleaved_weights", use_okc_storage)
+        if use_okc_storage:
+            w13, s13 = _allocate_okc_interleaved_pair(
+                (n, 2 * i, h // 2), (n, 2 * i, h // group)
+            )
+            w2, s2 = _allocate_okc_interleaved_pair((n, h, i // 2), (n, h, i // group))
+            native = (
+                ("gate_up_proj", w13),
+                ("gate_up_proj_weight_scale", s13),
+                ("down_proj", w2),
+                ("down_proj_weight_scale", s2),
+            )
+        else:
+            native = (
+                ("gate_up_proj", torch.empty((n, 2 * i, h // 2), dtype=torch.uint8)),
+                ("down_proj", torch.empty((n, h, i // 2), dtype=torch.uint8)),
+                (
+                    "gate_up_proj_weight_scale",
+                    torch.empty((n, 2 * i, h // group), dtype=torch.float8_e4m3fn),
+                ),
+                (
+                    "down_proj_weight_scale",
+                    torch.empty((n, h, i // group), dtype=torch.float8_e4m3fn),
+                ),
+            )
+        for name, value in native:
+            layer.register_parameter(
+                name, torch.nn.Parameter(value, requires_grad=False)
+            )
         for name, shape, dtype in (
-            ("gate_up_proj", (n, 2 * i, h // 2), torch.uint8),
-            ("down_proj", (n, h, i // 2), torch.uint8),
-            ("gate_up_proj_weight_scale", (n, 2 * i, h // group), torch.float8_e4m3fn),
-            ("down_proj_weight_scale", (n, h, i // group), torch.float8_e4m3fn),
             ("gate_up_proj_weight_scale_2", (n, 2), torch.float32),
             ("down_proj_weight_scale_2", (n,), torch.float32),
             ("gate_up_proj_input_scale", (n, 2), torch.float32),
@@ -138,10 +195,36 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
                 delattr(layer, native)
         return result
 
+    def _process_weights_for_okc(self, layer):
+        """Repack each interleaved native expert in place, then drop its views."""
+        from sglang.srt.layers.okc.moe import OkcMoE
+
+        okc_moe = OkcMoE.from_muse_layer(layer)
+        object.__setattr__(layer, "_okc_moe", okc_moe)
+        # The model's post_load_weights() runs before this pass, so bind the
+        # (already loaded) post-expert norm here.
+        post_expert_norm = getattr(layer, "post_expert_norm", None)
+        if post_expert_norm is not None:
+            okc_moe.bind_post_norm(post_expert_norm)
+        for _, native in self._MARLIN_PARAM_ALIASES:
+            if native in layer._parameters:
+                del layer._parameters[native]
+        torch.cuda.empty_cache()
+
     def process_weights_after_loading(self, layer):
         """Prepare the TRT-LLM layout from native HF parameters in place."""
         backend = getattr(self, "_moe_runner_backend", None)
         if backend is not None and backend.is_marlin():
+            okc_storage = getattr(layer, "_okc_interleaved_weights", False)
+            from sglang.srt.layers import okc
+
+            if okc_storage != okc.enabled("moe"):
+                raise RuntimeError(
+                    "SGLANG_OKC_MOE changed between weight allocation and "
+                    "loading; restart with a stable setting"
+                )
+            if okc_storage:
+                return self._process_weights_for_okc(layer)
             return self._process_weights_for_marlin(layer)
         input_scale = layer.gate_up_proj_input_scale.max().float()
         output_scale = layer.down_proj_input_scale.max().float()

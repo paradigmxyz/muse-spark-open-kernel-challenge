@@ -538,6 +538,9 @@ class MuseSpark1xFp4Experts(nn.Module):
             )
         if pre_expert_norm is not None:
             hidden_states = pre_expert_norm(hidden_states)
+        okc_moe = getattr(self, "_okc_moe", None)
+        if okc_moe is not None:
+            return okc_moe(hidden_states, topk_ids, topk_scores)
         expert_outputs, local_topk_ids = self._marlin_expert_outputs(
             hidden_states, topk_scores, topk_ids
         )
