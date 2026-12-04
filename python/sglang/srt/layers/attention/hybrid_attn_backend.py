@@ -1,3 +1,4 @@
+# Modified by EdDiboi, 2026-11-13: forward fused_kv_store_target to the mode's backend.
 from __future__ import annotations
 
 from typing import TYPE_CHECKING, Optional
@@ -102,6 +103,13 @@ class HybridAttnBackend(AttentionBackend):
         return self._select_backend(
             forward_batch.forward_mode
         ).get_fused_kv_write_buffers(layer, forward_batch)
+
+    def fused_kv_store_target(
+        self, layer: RadixAttention, forward_batch: ForwardBatch
+    ) -> Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
+        return self._select_backend(forward_batch.forward_mode).fused_kv_store_target(
+            layer=layer, forward_batch=forward_batch
+        )
 
     @property
     def supports_full_cuda_graph_chunked_prefix(self) -> bool:

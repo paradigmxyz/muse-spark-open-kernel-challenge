@@ -1,3 +1,4 @@
+# Modified by EdDiboi, 2026-11-13: a default hook for a model-side fused KV store.
 from __future__ import annotations
 
 from abc import ABC
@@ -94,6 +95,20 @@ class AttentionBackend(ABC):
         self, layer: RadixAttention, forward_batch: ForwardBatch
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
         """Return token-major K/V buffers and physical slots for a fused writer."""
+        return None
+
+    def fused_kv_store_target(
+        self, layer: RadixAttention, forward_batch: ForwardBatch
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
+        """``(k_cache, v_cache, loc)`` a model kernel may store this layer's K and V
+        into in place of ``set_kv_buffer``: the layer's buffers viewed as
+        ``[slots, heads * head_dim]`` in the cache dtype, and the rows
+        ``set_kv_buffer`` would write. The caller stores unscaled K and V, skips
+        slot 0 (the CUDA-graph padding slot) and runs attention with
+        ``save_kv_cache=False``; for an FP8 cache it also hands q over in FP8.
+        Unlike ``get_fused_kv_write_buffers``, this also covers an FP8 cache, where
+        the backend casts q, and is offered at decode and target verify only.
+        None, the default, keeps the backend's own store."""
         return None
 
     def init_forward_metadata(self, forward_batch: ForwardBatch):

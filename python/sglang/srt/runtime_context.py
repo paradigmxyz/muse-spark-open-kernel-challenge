@@ -1,3 +1,4 @@
+# Modified by EdDiboi, 2026-11-13: a token floor for LayerNorm SP.
 # Copyright 2023-2026 SGLang Team
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -616,6 +617,8 @@ class SpFlags(_FlagGroupBase):
     config). See ``layers.layernorm_sp``."""
 
     enabled: bool = False
+    # SP runs only for forwards of more than this many tokens; 0 means every size.
+    min_tokens: int = 0
 
 
 class Flags(_FlagGroupBase):

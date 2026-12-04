@@ -1,3 +1,4 @@
+# Modified by EdDiboi, 2026-11-13: LayerNorm SP help for Muse Spark with Marlin.
 """Config fields of the ``parallel`` namespace."""
 
 from __future__ import annotations
@@ -246,9 +247,11 @@ class Parallel(msgspec.Struct):
         "all-reduce becomes reduce-scatter + all-gather, so LayerNorm runs on "
         "sequence-sharded activations with no extra communication volume. "
         "Prefill only; supports Qwen3 dense and Muse Spark ModelOpt NVFP4 with "
-        "TP4/EP4 or TP8/EP8 with FlashInfer A2A or MegaMoE. "
-        "Muse Spark requires the FlashInfer TRT-LLM MoE runner and "
-        "NVLink/NVSwitch.",
+        "TP4/EP4 or TP8/EP8. Muse Spark uses FlashInfer A2A or MegaMoE with the "
+        "FlashInfer TRT-LLM MoE runner, or, with --moe-a2a-backend none and the "
+        "Marlin MoE runner, runs the experts on all-gathered rows for prefill "
+        "forwards (chunks) of more than 2048 tokens. Its CUTLASS collectives on "
+        "Blackwell require NVLink/NVSwitch; other GPUs use NCCL.",
     ] = False
     enable_megamoe_for_layernorm_sp: A[
         bool,

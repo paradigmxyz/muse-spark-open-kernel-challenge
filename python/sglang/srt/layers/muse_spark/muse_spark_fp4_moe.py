@@ -1,3 +1,8 @@
+# Modified by EdDiboi, 2026-11-09: port reviewed small-batch MoE hooks to current module layout.
+# Modified by EdDiboi, 2026-11-14: the small-batch engine runs with the launch switches its startup
+# check agreed on (PDL, split-K), and the check is built as a SelfCheck.
+# Modified by EdDiboi, 2026-11-13: EP expert re-placement hook; the small-batch engine
+# maps global ids through the expert map once experts can be re-placed.
 """Packed NVFP4 routed experts for Muse Spark, on public SGLang + FlashInfer.
 
 Muse applies an RMSNorm to each expert's output *before* the top-k weighted sum.
@@ -14,7 +19,8 @@ as the no-post-norm fallback and reference.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Optional
+import logging
+from typing import TYPE_CHECKING, Any, Optional
 
 import torch
 from torch import nn
@@ -29,12 +35,17 @@ from sglang.kernels.ops.layernorm.muse_spark_rmsnorm_nvfp4_quant import (
 from sglang.kernels.ops.moe.muse_spark_post_expert_finalize_triton import (
     fused_post_expert_norm_weighted_sum,
 )
+from sglang.srt.environ import envs
+from sglang.srt.layers.muse_spark import muse_spark_fp4_moe_prefill as prefill_moe
+from sglang.srt.layers.muse_spark import muse_spark_fp4_moe_small as small_moe
+from sglang.srt.layers.moe.utils import is_tbo_enabled
 from sglang.srt.layers.moe import MoeRunnerBackend, get_moe_runner_backend
 from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
 from sglang.srt.layers.muse_spark.muse_spark_nvfp4_moe import (
     MuseSparkNvFp4FusedMoEMethod,
 )
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
+from sglang.srt.runtime_context import get_disagg
 from sglang.srt.utils.common import get_device_capability, is_cuda
 
 if TYPE_CHECKING:
@@ -46,11 +57,30 @@ if TYPE_CHECKING:
         FlashinferDispatchOutput,
     )
 
+logger = logging.getLogger(__name__)
+# Arbitrary floor for the timing screen: it keeps the first winning run of sizes, so timings at
+# 1 to 4 tokens would otherwise decide larger batches. Smaller batches stay on Marlin.
+_SMALL_BATCH_MOE_MIN_TOKENS = 8
+
 # 1 / (fp8_e4m3_max * 6)
 _NVFP4_PER_TOKEN_SCALE_INV = 1.0 / (448.0 * 6.0)
 
 _MARLIN_SHAPE_ALIGNMENT = 64
 _MARLIN_BLOCK_SIZE_M_CANDIDATES = (8, 16, 32, 48, 64)
+# Floor of the EP-aware pick; B8 stays for batches the local-count pick sizes at B8.
+_MARLIN_EP_MIN_BLOCK_SIZE_M = 16
+
+
+# Modified by EdDiboi, 2026-11-09: EP-aware Marlin moe_block_size pick, reuse
+# of the layer's zeroed Marlin lock buffer (_marlin_lock_workspace), and the
+# Marlin path accepts router-written local expert ids (ids_are_local).
+def _pick_marlin_block_size_m(routes_per_expert: float) -> int:
+    """First candidate block an average expert fills to under 90%, else the largest."""
+    for block_size_m in _MARLIN_BLOCK_SIZE_M_CANDIDATES:
+        if routes_per_expert / block_size_m < 0.9:
+            break
+    return block_size_m
+
 
 
 def _resolve_moe_runner_backend():
@@ -75,6 +105,19 @@ class _DirectDispatcher:
 
     def set_quant_config(self, quant_config: dict) -> None:
         self.quant_config = quant_config
+
+
+# Modified by EdDiboi, 2026-11-13: both engines' startup checks after Marlin repacking (prefill first).
+class _MuseSparkNvFp4MarlinMethod(MuseSparkNvFp4FusedMoEMethod):
+    """The Marlin preparation, then the engines' startup checks on the repacked weights."""
+
+    def process_weights_after_loading(self, layer):
+        result = super().process_weights_after_loading(layer)
+        layer.setup_fused_prefill_moe()
+        layer._enable_small_moe_if_supported()
+        if layer.ep_rebalancer is not None:
+            layer.ep_rebalancer.on_experts_ready(layer)
+        return result
 
 
 class MuseSpark1xFp4Experts(nn.Module):
@@ -175,8 +218,24 @@ class MuseSpark1xFp4Experts(nn.Module):
                 num_local_experts, dtype=torch.int32
             )
         self.register_buffer("_expert_map", expert_map, persistent=False)
+        # Wired by muse_spark_expert_placement. Once it may re-place experts, the local
+        # experts are no longer the id range at local_expert_offset.
+        self.ep_rebalancer = None
+        self.dynamic_expert_placement = False
+        # Marlin preparation fills this zeroed lock buffer.
+        self.workspace: Optional[torch.Tensor] = None
 
-        self.quant_method = MuseSparkNvFp4FusedMoEMethod(quant_config)
+        self._fused_prefill_min_tokens = 0
+        self._small_moe_workspace = None
+        self._small_moe_min_tokens = 1
+        self._small_moe_max_tokens = 0
+        self._small_moe_use_pdl = True
+        self._small_moe_split_k = True
+        self.quant_method = (
+            _MuseSparkNvFp4MarlinMethod(quant_config)
+            if self.use_marlin
+            else MuseSparkNvFp4FusedMoEMethod(quant_config)
+        )
         if not self.use_marlin and not self.quant_method.enable_flashinfer_trtllm_moe:
             raise ValueError(
                 "Packed NVFP4 experts need the FlashInfer TRT-LLM MoE backend, "
@@ -377,11 +436,44 @@ class MuseSpark1xFp4Experts(nn.Module):
         )
         return output.to(out_dtype)
 
+    def _marlin_lock_workspace(self, device: torch.device) -> torch.Tensor:
+        # Reuse the layer's zeroed Marlin lock buffer.
+        # Every Marlin launch leaves its locks at 0 (GEMM2 below already reuses
+        # GEMM1's buffer), so one buffer serves all calls of this layer on a stream.
+        # Concurrent PDMux streams would share it, so they keep a per-call buffer.
+        from sglang.srt.layers.quantization.marlin_utils import marlin_make_workspace
+
+        workspace = self.workspace
+        if (
+            workspace is None
+            or workspace.device != device
+            or get_disagg().enable_pdmux
+        ):
+            return marlin_make_workspace(device, max_blocks_per_sm=4)
+        return workspace
+
+    def _marlin_block_size_m(self, num_routes: int) -> int:
+        block_size_m = _pick_marlin_block_size_m(
+            num_routes / self.num_local_experts
+        )
+        if self._expert_map is not None and block_size_m > _MARLIN_EP_MIN_BLOCK_SIZE_M:
+            # Under EP every rank sees all tokens, but only about 1/ep of the
+            # routes hit its local experts, so size blocks by the global count.
+            block_size_m = max(
+                _MARLIN_EP_MIN_BLOCK_SIZE_M,
+                _pick_marlin_block_size_m(num_routes / self.global_num_experts),
+            )
+
+        return block_size_m
+
     def _marlin_expert_outputs(
         self,
         hidden_states: torch.Tensor,
         topk_scores: torch.Tensor,
         topk_ids: torch.Tensor,
+        ids_are_local: bool = False,
+        *,
+        block_size_m: Optional[int] = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Project local routes; finalization skips undefined inactive slots."""
         from sgl_kernel.scalar_type import scalar_types
@@ -392,7 +484,6 @@ class MuseSpark1xFp4Experts(nn.Module):
         from sglang.srt.layers.moe.token_dispatcher.standard import (
             _map_topk_ids_to_local_experts,
         )
-        from sglang.srt.layers.quantization.marlin_utils import marlin_make_workspace
 
         hidden_states = hidden_states.contiguous()
         num_tokens, size_k = hidden_states.shape
@@ -402,14 +493,18 @@ class MuseSpark1xFp4Experts(nn.Module):
         expert_map = self._expert_map
 
         local_topk_ids = topk_ids.to(torch.int32)
-        if expert_map is not None:
+        if expert_map is not None and not ids_are_local:
             local_topk_ids = _map_topk_ids_to_local_experts(local_topk_ids, expert_map)
         local_topk_ids = local_topk_ids.contiguous()
         topk_weights = topk_scores.to(torch.float32).contiguous()
 
-        for block_size_m in _MARLIN_BLOCK_SIZE_M_CANDIDATES:
-            if num_tokens * topk / self.num_local_experts / block_size_m < 0.9:
-                break
+        # Modified by EdDiboi, 2026-11-09: explicit sizes keep startup references on Marlin.
+        if block_size_m is None:
+            min_tokens = self._fused_prefill_min_tokens
+            if min_tokens and num_tokens >= min_tokens:
+                outputs = self._fused_prefill_expert_outputs(hidden_states, local_topk_ids)
+                return outputs.view(num_tokens, topk, size_k), local_topk_ids
+            block_size_m = self._marlin_block_size_m(num_tokens * topk)
 
         if num_tokens == 1 and topk <= 32 and expert_map is None:
             from sglang.kernels.ops.moe.moe_align_single_token import (
@@ -436,7 +531,7 @@ class MuseSpark1xFp4Experts(nn.Module):
 
         # Both aligners emit ascending block IDs with inactive blocks first;
         # no expert remapping occurs after this ordering is established.
-        workspace = marlin_make_workspace(hidden_states.device, max_blocks_per_sm=4)
+        workspace = self._marlin_lock_workspace(hidden_states.device)
         cache2 = torch.empty(
             (num_tokens * topk, size_n),
             device=hidden_states.device,
@@ -517,6 +612,52 @@ class MuseSpark1xFp4Experts(nn.Module):
             has_inactive_prefix_count=expert_map is None,
         ).view(num_tokens, topk, size_k), local_topk_ids
 
+    def _fused_prefill_expert_outputs(
+        self,
+        hidden_states: torch.Tensor,
+        local_topk_ids: torch.Tensor,
+        *,
+        block_size: Optional[int] = None,
+    ) -> torch.Tensor:
+        """Marlin's ``[tokens * topk, hidden]`` outputs from the SM90 engine (FP32 order differs)."""
+        from sglang.kernels.ops.moe import nvfp4_marlin_wgmma_moe as engine
+        from sglang.srt.layers.moe.fused_moe_triton import moe_align_block_size
+
+        num_tokens, topk = local_topk_ids.shape
+        if block_size is None:
+            block_size = engine.block_size_for(
+                num_tokens * topk / self.global_num_experts
+            )
+        # Non-local routes map to -1, so under EP the align buckets span the global ids.
+        align_num_experts = (
+            self.global_num_experts
+            if self._expert_map is not None
+            else self.num_local_experts
+        )
+        sorted_token_ids, expert_ids, num_tokens_post_padded = moe_align_block_size(
+            local_topk_ids, block_size, align_num_experts
+        )
+        return engine.nvfp4_marlin_wgmma_moe(
+            hidden_states,
+            sorted_token_ids,
+            expert_ids,
+            num_tokens_post_padded,
+            self.w13_weight,
+            self.w13_weight_scale,
+            self.w13_weight_scale_2,
+            self.w2_weight,
+            self.w2_weight_scale,
+            self.w2_weight_scale_2,
+            top_k=topk,
+            block_size=block_size,
+        )
+
+    def setup_fused_prefill_moe(self) -> None:
+        """Enable the prefill wgmma engine after the Marlin repack (muse_spark_fp4_moe_prefill)."""
+        self._fused_prefill_min_tokens = 0
+        if self.use_marlin:
+            self._fused_prefill_min_tokens = prefill_moe.min_tokens_for_layer(self)
+
     def _forward_marlin(
         self,
         hidden_states: torch.Tensor,
@@ -524,6 +665,7 @@ class MuseSpark1xFp4Experts(nn.Module):
         topk_ids: torch.Tensor,
         post_expert_norm: Optional[nn.Module],
         pre_expert_norm: Optional[nn.Module] = None,
+        ids_are_local: bool = False,
     ) -> torch.Tensor:
         if post_expert_norm is None:
             raise ValueError(
@@ -538,8 +680,21 @@ class MuseSpark1xFp4Experts(nn.Module):
             )
         if pre_expert_norm is not None:
             hidden_states = pre_expert_norm(hidden_states)
+        if (
+            self._small_moe_min_tokens
+            <= hidden_states.shape[0]
+            <= self._small_moe_max_tokens
+            and hidden_states.dtype == torch.bfloat16
+        ):
+            return self._forward_small_batch_moe(
+                hidden_states,
+                topk_scores,
+                topk_ids,
+                post_expert_norm,
+                ids_are_local=ids_are_local,
+            )
         expert_outputs, local_topk_ids = self._marlin_expert_outputs(
-            hidden_states, topk_scores, topk_ids
+            hidden_states, topk_scores, topk_ids, ids_are_local
         )
         if self._post_expert_norm is not post_expert_norm:
             self.set_post_expert_norm(post_expert_norm)
@@ -558,6 +713,256 @@ class MuseSpark1xFp4Experts(nn.Module):
             post_expert_norm=post_expert_norm,
             out_dtype=hidden_states.dtype,
             slot_expert_ids=local_topk_ids,
+        )
+
+    # ---- Small-batch NVFP4 engine (SM90) ------------------------------------
+
+    @property
+    def _small_moe_expert_offset(self) -> int:
+        return self.local_expert_offset if self._expert_map is not None else 0
+
+    def _run_small_moe_experts(
+        self,
+        hidden_states: torch.Tensor,
+        topk_ids: torch.Tensor,
+        workspace: Any,
+        *,
+        ids_are_local: bool = False,
+        use_pdl: bool = True,
+        split_k: bool = True,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        from sglang.kernels.ops.moe.nvfp4_marlin_moe_small import (
+            nvfp4_marlin_moe_small,
+        )
+
+        if self.dynamic_expert_placement and not ids_are_local:
+            from sglang.srt.layers.moe.token_dispatcher.standard import (
+                _map_topk_ids_to_local_experts,
+            )
+
+            topk_ids = _map_topk_ids_to_local_experts(
+                topk_ids.to(torch.int32), self._expert_map
+            )
+            ids_are_local = True
+        return nvfp4_marlin_moe_small(
+            hidden_states.contiguous(),
+            topk_ids.to(torch.int32).contiguous(),
+            w13=self.w13_weight,
+            w13_scale=self.w13_weight_scale,
+            w13_global_scale=self.w13_weight_scale_2,
+            w2=self.w2_weight,
+            w2_scale=self.w2_weight_scale,
+            w2_global_scale=self.w2_weight_scale_2,
+            # Router-written local ids (ids_are_local) are already offset; -1 stays dropped.
+            expert_offset=0 if ids_are_local else self._small_moe_expert_offset,
+            workspace=workspace,
+            use_pdl=use_pdl,
+            split_k=split_k,
+        )
+
+    def _forward_small_batch_moe(
+        self,
+        hidden_states: torch.Tensor,
+        topk_scores: torch.Tensor,
+        topk_ids: torch.Tensor,
+        post_expert_norm: nn.Module,
+        *,
+        ids_are_local: bool = False,
+    ) -> torch.Tensor:
+        if self._post_expert_norm is not post_expert_norm:
+            self.set_post_expert_norm(post_expert_norm)
+        expert_outputs, slot_ids = self._run_small_moe_experts(
+            hidden_states,
+            topk_ids,
+            self._small_moe_workspace,
+            ids_are_local=ids_are_local,
+            use_pdl=self._small_moe_use_pdl,
+            split_k=self._small_moe_split_k,
+        )
+        # The stock finalizer with stock's arguments, so the engine path differs from Marlin
+        # only in the GEMMs' FP32 summation order.
+        return fused_post_expert_norm_weighted_sum(
+            expert_outputs,
+            topk_scores,
+            norm_weight=self._post_expert_norm_weight,
+            eps=self._post_expert_norm_eps,
+            weight_first=self._post_expert_norm_weight_first,
+            slot_expert_ids=slot_ids,
+        )
+
+    def _small_moe_token_cap(self) -> int:
+        from sglang.kernels.ops.moe.nvfp4_marlin_moe_small import (
+            NVFP4_MARLIN_MOE_SMALL_MAX_ROUTES,
+        )
+
+        # The engine's device plan holds at most this many routes (tokens * top_k).
+        return NVFP4_MARLIN_MOE_SMALL_MAX_ROUTES // self.top_k
+
+    def _small_moe_unsupported_reason(self) -> Optional[str]:
+        if not envs.SGLANG_OPT_MUSE_NVFP4_SMALL_BATCH_MOE.get():
+            return "SGLANG_OPT_MUSE_NVFP4_SMALL_BATCH_MOE=0"
+        if not is_cuda() or get_device_capability() != (9, 0):
+            return small_moe.NEEDS_SM90
+        if self.params_dtype != torch.bfloat16 or self.quant_config.group_size != 16:
+            return "needs BF16 activations and NVFP4 group size 16"
+        if (
+            not self.moe_runner_config.is_gated
+            or self.moe_runner_config.activation != "silu"
+        ):
+            return "needs gated SiLU experts"
+        if self._small_moe_token_cap() < _SMALL_BATCH_MOE_MIN_TOKENS:
+            return f"top_k {self.top_k} exceeds the engine's route limit"
+        if self.num_local_experts > 64:
+            return "more than 64 local experts"
+        hidden, inter = self.hidden_size, self.intermediate_size_per_partition
+        if any(size % 1024 or size > 4096 for size in (hidden, inter)):
+            return "expert sizes must be multiples of 1024, at most 4096"
+        if get_disagg().enable_pdmux or is_tbo_enabled():
+            return "its scratch cannot be shared by concurrent MoE streams"
+        num_experts = self.num_local_experts
+        expected = (
+            ("w13_weight", (num_experts, hidden // 16, 4 * inter), torch.int32),
+            (
+                "w13_weight_scale",
+                (num_experts, hidden // 16, 2 * inter),
+                torch.float8_e4m3fn,
+            ),
+            ("w13_weight_scale_2", (num_experts,), torch.bfloat16),
+            ("w2_weight", (num_experts, inter // 16, 2 * hidden), torch.int32),
+            (
+                "w2_weight_scale",
+                (num_experts, inter // 16, hidden),
+                torch.float8_e4m3fn,
+            ),
+            ("w2_weight_scale_2", (num_experts,), torch.bfloat16),
+        )
+        for name, shape, dtype in expected:
+            tensor = getattr(self, name)
+            if (
+                tuple(tensor.shape) != shape
+                or tensor.dtype != dtype
+                or not tensor.is_contiguous()
+            ):
+                return f"unexpected Marlin tensor {name}"
+        return None
+
+    def _enable_small_moe_if_supported(self) -> None:
+        """Bind the small-batch engine if this layer is supported and the startup check passed."""
+        self._small_moe_workspace = None
+        self._small_moe_min_tokens, self._small_moe_max_tokens = 1, 0
+        try:
+            device = self.w13_weight.device
+            reason = self._small_moe_unsupported_reason()
+            if reason is not None:
+                small_moe.log_off(device, reason)
+                return
+            decision = small_moe.decision_for_device(
+                device, lambda: self._decide_small_moe(device)
+            )
+            workspace = decision.workspace
+            if (
+                workspace is None
+                or workspace.inter.shape[1] != self.intermediate_size_per_partition
+                or workspace.expert_out.shape[1] != self.hidden_size
+            ):
+                return
+            max_tokens = min(
+                decision.max_tokens, workspace.inter.shape[0] // self.top_k
+            )
+            if max_tokens < decision.min_tokens:
+                return
+            self._small_moe_workspace = workspace
+            self._small_moe_min_tokens = decision.min_tokens
+            self._small_moe_max_tokens = max_tokens
+            self._small_moe_use_pdl = decision.use_pdl
+            self._small_moe_split_k = decision.split_k
+        except small_moe.DEVICE_ERRORS:
+            raise  # the CUDA context is lost; the error names the faulting check's switch
+        except Exception as exc:  # never fail model loading over an optional fast path
+            logger.warning("Muse NVFP4 small-batch MoE disabled: %r", exc)
+            self._small_moe_workspace = None
+            self._small_moe_min_tokens, self._small_moe_max_tokens = 1, 0
+
+    def _decide_small_moe(self, device: torch.device) -> small_moe.SmallMoeDecision:
+        def prepare() -> Any:
+            from sglang.kernels.ops.moe.nvfp4_marlin_moe_small import (
+                Nvfp4MarlinMoeWorkspace,
+                load_nvfp4_marlin_moe_small,
+            )
+
+            load_nvfp4_marlin_moe_small()
+            return Nvfp4MarlinMoeWorkspace.allocate(
+                device=device,
+                max_routes=self._small_moe_token_cap() * self.top_k,
+                hidden_size=self.hidden_size,
+                intermediate_size=self.intermediate_size_per_partition,
+            )
+
+        shape = small_moe.RoutingShape(
+            hidden_size=self.hidden_size,
+            top_k=self.top_k,
+            num_experts=self.global_num_experts,
+            local_offset=self._small_moe_expert_offset,
+            num_local_experts=self.num_local_experts,
+        )
+        # The same sizes and routings on every TP rank: decide sums their timings over the group.
+        grid = small_moe.timing_grid(
+            shape, _SMALL_BATCH_MOE_MIN_TOKENS, self._small_moe_token_cap()
+        )
+
+        def start_check(workspace: Any) -> small_moe.SelfCheck:
+            return small_moe.SelfCheck(
+                shape,
+                grid,
+                # The comparisons route over global ids, so both paths map them to local ids
+                # themselves; the timing runs on router-written local ids under EP (local_ids).
+                engine=lambda x, scores, ids, ids_are_local=False, use_pdl=True, split_k=True: (
+                    self._run_small_moe_experts(
+                        x,
+                        ids,
+                        workspace,
+                        ids_are_local=ids_are_local,
+                        use_pdl=use_pdl,
+                        split_k=split_k,
+                    )
+                ),
+                # An explicit block size keeps the reference on Marlin, whatever the prefill
+                # engine's threshold.
+                marlin=lambda x, scores, ids, ids_are_local=False: self._marlin_expert_outputs(
+                    x,
+                    scores,
+                    ids,
+                    ids_are_local=ids_are_local,
+                    block_size_m=self._marlin_block_size_m(ids.numel()),
+                ),
+                marlin_alt=self._marlin_reordered_expert_outputs,
+                device=device,
+                workspace=workspace,
+                # Under EP the router writes local ids in serving, so Marlin skips its gather.
+                local_ids=(
+                    None
+                    if self._expert_map is None
+                    else lambda ids: self._expert_map[ids].contiguous()
+                ),
+            )
+
+        return small_moe.decide(
+            device, grid=grid, prepare=prepare, start_check=start_check
+        )
+
+    def _marlin_reordered_expert_outputs(
+        self,
+        hidden_states: torch.Tensor,
+        topk_scores: torch.Tensor,
+        topk_ids: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        # Marlin with another moe_block_size: the same products summed in another FP32 order.
+        picked = self._marlin_block_size_m(topk_ids.numel())
+        return self._marlin_expert_outputs(
+            hidden_states,
+            topk_scores,
+            topk_ids,
+            block_size_m=16 if picked == 8 else 8,
         )
 
     def prepare_input(
@@ -644,7 +1049,9 @@ class MuseSpark1xFp4Experts(nn.Module):
         ] = None,
         *,
         ar_workspace: FinalizePushWorkspace | None = None,
+        ids_are_local: bool = False,
     ) -> torch.Tensor:
+        """Marlin accepts router-written local IDs; other paths require global IDs."""
         if self.use_marlin:
             return self._forward_marlin(
                 hidden_states,
@@ -652,6 +1059,7 @@ class MuseSpark1xFp4Experts(nn.Module):
                 topk_ids,
                 post_expert_norm,
                 pre_expert_norm=pre_expert_norm,
+                ids_are_local=ids_are_local,
             )
 
         from flashinfer.fused_moe import trtllm_fp4_block_scale_routed_moe

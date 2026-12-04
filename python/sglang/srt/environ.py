@@ -1,3 +1,9 @@
+# Modified by EdDiboi, 2026-11-13: request-local DFlash lookup and Muse Spark MoE engine switches.
+# Modified by EdDiboi, 2026-11-13: switches for the row split of replicated projections.
+# Modified by EdDiboi, 2026-11-13: switch for the EP expert re-placement of Muse Spark.
+# Modified by EdDiboi, 2026-11-13: switch for symm-mem LayerNorm SP collectives.
+# Modified by EdDiboi, 2026-11-13: SM90 column split and fused KV store switches.
+# Modified by EdDiboi, 2026-11-19: switch for the DFLASH draft fc column split.
 import base64
 import functools
 import json
@@ -1567,6 +1573,10 @@ class Envs:
     SGLANG_OPT_FUSED_KDA_VERIFY = EnvBool(False)
     # A/B: keep the DFLASH draft greedy head eager (not folded in-graph).
     SGLANG_DFLASH_EAGER_DRAFT_SAMPLER = EnvBool(False)
+    # Split the DFLASH draft fc by rows over TP for prefill-sized batches.
+    SGLANG_ENABLE_DFLASH_ROW_SPLIT_FC = EnvBool(True)
+    # Split the DFLASH draft fc by output features over TP, below the row split if on.
+    SGLANG_ENABLE_DFLASH_COLUMN_SPLIT_FC = EnvBool(True)
     SGLANG_ENABLE_LILICORR_SAMPLING = EnvBool(False)
     SGLANG_LILICORR_REQUIRE_SAMPLING = EnvBool(False)
     SGLANG_RAGGED_VERIFY_MODE = EnvStr("static")
@@ -1580,6 +1590,10 @@ class Envs:
     # separated presets ("all", "rng", "init", "off"), or SpecTpSyncSite slugs
     # and numbers, each negatable with a leading "-": "all,-dspark-plan,-dspark-draft".
     SGLANG_SPEC_TP_SYNC = EnvStr("all")
+    # Graft request-local prompt-lookup drafts onto greedy DFlash chains; MIN_BS is the
+    # smallest batch that grafts.
+    SGLANG_ENABLE_DFLASH_REQUEST_LOOKUP = EnvBool(True)
+    SGLANG_DFLASH_REQUEST_LOOKUP_MIN_BS = EnvInt(1)
     # Kill-switch for the draft-extend cuda graph. Draft extend then always runs
     # eager. Escape hatch for setups where the capture's memory pool costs more
     # than the graph saves (e.g. DeepEP MoE workspace captured at full dispatch
@@ -2026,6 +2040,25 @@ class Envs:
     SGLANG_ENABLE_MUSE_SPARK_FINALIZE_AR = EnvBool(True)
     # Fuse the unpooler all-gather into the FFN-boundary norm-residual kernel.
     SGLANG_ENABLE_MUSE_SPARK_AG_NORM_FUSION = EnvBool(True)
+    # SM90 NVFP4 Marlin MoE engines for prefill and for small batches. Each one checks itself
+    # against Marlin at startup and stays off on every rank if it fails or is not faster.
+    SGLANG_ENABLE_MUSE_SPARK_PREFILL_WGMMA_MOE = EnvBool(True)
+    SGLANG_OPT_MUSE_NVFP4_SMALL_BATCH_MOE = EnvBool(True)
+    # Split the replicated pooler and unpooler GEMMs by rows over TP at prefill sizes;
+    # there the MoE output is reduce-scattered instead of all-reduced.
+    SGLANG_ENABLE_MUSE_SPARK_ROW_SPLIT_PROJECTIONS = EnvBool(True)
+    # Re-place the NVFP4 experts over the EP ranks (Marlin runner) from the routes
+    # counted in prefill; on only if its startup self-test passes on every rank.
+    SGLANG_ENABLE_MUSE_SPARK_EXPERT_REPLACEMENT = EnvBool(True)
+    # LayerNorm SP on Hopper: qkv_proj and o_proj take Torch's symmetric-memory fused
+    # collectives where a startup check finds them correct and faster on every rank.
+    SGLANG_ENABLE_MUSE_SPARK_SP_SYMM_MEM = EnvBool(True)
+    # On SM90, split the replicated pooler and unpooler by columns up to 512 and 64 rows
+    # (sgl-project/sglang#45015); off, only the unpooler splits, up to 8 rows.
+    SGLANG_ENABLE_MUSE_SPARK_SM90_COLUMN_SPLIT_PROJECTIONS = EnvBool(True)
+    # Store the KV rows, and the FP8 query, from the QK-norm kernel at decode and verify
+    # on backends that offer fused_kv_store_target; TRT-LLM keeps its own fused store.
+    SGLANG_ENABLE_MUSE_SPARK_FUSED_KV_STORE = EnvBool(True)
     SGLANG_USE_CUSTOM_ROUTER_SUM = EnvBoolWithAlias(
         False, deprecated_name="SGLANG_USE_TRITON_ROUTER_SUM"
     )
