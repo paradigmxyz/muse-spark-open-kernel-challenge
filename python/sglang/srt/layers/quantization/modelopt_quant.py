@@ -2709,6 +2709,10 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
         layer._mega_moe_nvfp4 = True
         layer._mega_moe_weights_built = True
 
+    def _prepare_nvfp4_marlin_layer(self, layer: torch.nn.Module) -> None:
+        """Repack the gate-first NVFP4 weights and scales for the Marlin kernels."""
+        prepare_moe_nvfp4_layer_for_marlin(layer)
+
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         """Transform packed FP4 MoE weights and scales for the selected backend."""
         if getattr(layer, "inference_moe_w13_interleaved", False) and not getattr(
@@ -2761,7 +2765,7 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
                 "w13_weight_scale_2",
                 w13_weight_scale_2.contiguous(),
             )
-            prepare_moe_nvfp4_layer_for_marlin(layer)
+            self._prepare_nvfp4_marlin_layer(layer)
             return
 
         # Calculate input scales based on strategy

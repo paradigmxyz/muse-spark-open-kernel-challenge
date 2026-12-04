@@ -14,6 +14,7 @@ as the no-post-norm fallback and reference.
 
 from __future__ import annotations
 
+import logging
 from typing import TYPE_CHECKING, Optional
 
 import torch
@@ -45,6 +46,8 @@ if TYPE_CHECKING:
         FlashinferCombineInput,
         FlashinferDispatchOutput,
     )
+
+logger = logging.getLogger(__name__)
 
 # 1 / (fp8_e4m3_max * 6)
 _NVFP4_PER_TOKEN_SCALE_INV = 1.0 / (448.0 * 6.0)
@@ -84,6 +87,10 @@ class MuseSpark1xFp4Experts(nn.Module):
     gated aligner; only the forward is hand-written, because of the
     post-expert norm.
     """
+
+    # The grouped kernels' prefill choice, made while loading; the model repeats it
+    # once where serving starts.
+    grouped_prefill_note: Optional[str] = None
 
     def __init__(
         self,
@@ -538,11 +545,33 @@ class MuseSpark1xFp4Experts(nn.Module):
             )
         if pre_expert_norm is not None:
             hidden_states = pre_expert_norm(hidden_states)
+        # Bind the finalize weight and form before dispatch, so the path is fixed
+        # from the first forward on (CUDA graph capture records it).
+        if self._post_expert_norm is not post_expert_norm:
+            self.set_post_expert_norm(post_expert_norm)
+        state = getattr(self, "grouped_expert_state", None)
+        if state is not None:
+            # This layer's experts live only in the grouped layout.
+            from sglang.kernels.ops.moe.muse_spark_nvfp4_grouped import (
+                grouped_expert_forward,
+                set_norm_weight,
+            )
+
+            if state.get("norm_w_source") is not self._post_expert_norm_weight:
+                set_norm_weight(state, self._post_expert_norm_weight)
+                state["norm_w_source"] = self._post_expert_norm_weight
+            return grouped_expert_forward(
+                hidden_states,
+                topk_ids,
+                topk_scores,
+                local_start=self.local_expert_offset,
+                state=state,
+                eps=self._post_expert_norm_eps,
+                weight_first=self._post_expert_norm_weight_first,
+            )
         expert_outputs, local_topk_ids = self._marlin_expert_outputs(
             hidden_states, topk_scores, topk_ids
         )
-        if self._post_expert_norm is not post_expert_norm:
-            self.set_post_expert_norm(post_expert_norm)
         if self._post_expert_norm_weight is not None:
             return fused_post_expert_norm_weighted_sum(
                 expert_outputs,
@@ -559,6 +588,197 @@ class MuseSpark1xFp4Experts(nn.Module):
             out_dtype=hidden_states.dtype,
             slot_expert_ids=local_topk_ids,
         )
+
+    def _self_check_routes(self, num_tokens: int, device) -> torch.Tensor:
+        """Distinct routes per token; every other one to another rank when there is one."""
+        tokens = torch.arange(num_tokens, device=device)[:, None]
+        slots = torch.arange(self.top_k, device=device)[None, :]
+        num_local = self.num_local_experts
+        num_other = self.global_num_experts - num_local
+        local_ids = self.local_expert_offset + (tokens * 5 + slots * 7) % num_local
+        if num_other == 0:
+            return local_ids
+        other_ids = (
+            self.local_expert_offset + num_local + (tokens * 3 + slots * 11) % num_other
+        ) % self.global_num_experts
+        return torch.where(slots % 2 == 0, local_ids, other_ids)
+
+    @torch.no_grad()
+    def grouped_marlin_max_rel_error(self, state) -> float:
+        """Largest relative L2 difference between the grouped and the Marlin expert
+        paths, at one row count per grouped dispatch branch. Needs both layouts."""
+        from sglang.kernels.ops.moe.muse_spark_nvfp4_grouped import (
+            KERNEL_ROUTE_MAX_ROWS,
+            MIX_MIN_M,
+            grouped_expert_forward,
+            set_norm_weight,
+        )
+
+        device = state["w13"].device
+        if self._expert_map is not None and self._expert_map.device != device:
+            self._expert_map = self._expert_map.to(device)
+        generator = torch.Generator(device=device).manual_seed(0)
+        norm_weight = torch.ones(self.hidden_size, dtype=torch.bfloat16, device=device)
+        eps = 1e-8
+        worst = 0.0
+        set_norm_weight(state, norm_weight)
+        try:
+            # One token; 8-row items; 16-row items; per-item tiles with in-kernel
+            # routing; per-item tiles with torch routing.
+            for num_tokens in (1, 8, 64, MIX_MIN_M, KERNEL_ROUTE_MAX_ROWS + 44):
+                x = torch.randn(
+                    (num_tokens, self.hidden_size), generator=generator, device=device
+                ).to(torch.bfloat16)
+                scores = torch.rand(
+                    (num_tokens, self.top_k), generator=generator, device=device
+                )
+                scores = scores / scores.sum(-1, keepdim=True)
+                ids = self._self_check_routes(num_tokens, device)
+                expert_outputs, local_ids = self._marlin_expert_outputs(x, scores, ids)
+                reference = fused_post_expert_norm_weighted_sum(
+                    expert_outputs,
+                    scores,
+                    norm_weight=norm_weight,
+                    eps=eps,
+                    weight_first=True,
+                    slot_expert_ids=local_ids,
+                ).float()
+                output = grouped_expert_forward(
+                    x,
+                    ids,
+                    scores,
+                    local_start=self.local_expert_offset,
+                    state=state,
+                    eps=eps,
+                    weight_first=True,
+                ).float()
+                if not bool(torch.isfinite(output).all()):
+                    return float("inf")
+                error = (output - reference).norm() / reference.norm().clamp_min(1e-12)
+                worst = max(worst, float(error))
+        finally:
+            state["norm_w"] = None
+        return worst
+
+    @torch.no_grad()
+    def time_grouped_prefill_paths(
+        self, state, tolerance: float, num_tokens: int = 16384, repeats: int = 3
+    ) -> dict:
+        """GPU seconds per prefill chunk of each expert path: "marlin", "verify" (the
+        grouped verify-path kernels) and every dense tiling, keyed by its tuple, that
+        compiles and agrees with Marlin; and of the fastest dense tiling's routing
+        ("dense_route") and routing with GEMMs ("dense_gemms"). Leaves the verify
+        path selected. Needs both layouts."""
+        from sglang.kernels.ops.moe.muse_spark_nvfp4_grouped import (
+            DENSE_MIN_ROWS,
+            dense_stage_runs,
+            dense_tilings,
+            grouped_expert_forward,
+            set_large_batch_dense,
+            set_norm_weight,
+        )
+
+        device = state["w13"].device
+        generator = torch.Generator(device=device).manual_seed(1)
+        norm_weight = torch.ones(self.hidden_size, dtype=torch.bfloat16, device=device)
+        eps = 1e-8
+
+        def case(rows: int):
+            x = torch.randn(
+                (rows, self.hidden_size), generator=generator, device=device
+            ).to(torch.bfloat16)
+            scores = torch.rand((rows, self.top_k), generator=generator, device=device)
+            return x, scores / scores.sum(-1, keepdim=True)
+
+        def grouped(x, ids, scores):
+            return grouped_expert_forward(
+                x,
+                ids,
+                scores,
+                local_start=self.local_expert_offset,
+                state=state,
+                eps=eps,
+                weight_first=True,
+            )
+
+        def marlin(x, ids, scores):
+            expert_outputs, local_ids = self._marlin_expert_outputs(x, scores, ids)
+            return fused_post_expert_norm_weighted_sum(
+                expert_outputs,
+                scores,
+                norm_weight=norm_weight,
+                eps=eps,
+                weight_first=True,
+                slot_expert_ids=local_ids,
+            )
+
+        def gpu_seconds(run, blocker) -> float:
+            # What a CUDA graph replay spends: the launches queue behind a busy
+            # stream, so the host time between them is not counted.
+            run()  # compile and warm up
+            torch.cuda.synchronize(device)
+            total = 0.0
+            for _ in range(repeats):
+                start = torch.cuda.Event(enable_timing=True)
+                end = torch.cuda.Event(enable_timing=True)
+                for _ in range(2):
+                    torch.mm(blocker, blocker)
+                start.record()
+                run()
+                end.record()
+                end.synchronize()
+                total += start.elapsed_time(end) * 1e-3
+            return total / repeats
+
+        set_norm_weight(state, norm_weight)
+        try:
+            rows = DENSE_MIN_ROWS + 44  # full work items and ragged last ones
+            x, scores = case(rows)
+            ids = self._self_check_routes(rows, device)
+            reference = marlin(x, ids, scores).float()
+            agreeing = []
+            for tiling in dense_tilings(
+                self.hidden_size, self.intermediate_size_per_partition
+            ):
+                try:
+                    set_large_batch_dense(state, tiling)
+                    output = grouped(x, ids, scores).float()
+                except Exception:
+                    logger.warning(
+                        "Grouped NVFP4 dense tiling %s failed; skipping it.",
+                        tiling,
+                        exc_info=True,
+                    )
+                    continue
+                error = (output - reference).norm() / reference.norm().clamp_min(1e-12)
+                if bool(torch.isfinite(output).all()) and float(error) <= tolerance:
+                    agreeing.append(tiling)
+            del reference
+
+            x, scores = case(num_tokens)
+            ids = torch.rand(
+                (num_tokens, self.global_num_experts), generator=generator, device=device
+            ).topk(self.top_k, dim=-1).indices
+            blocker = torch.zeros((8192, 8192), dtype=torch.bfloat16, device=device)
+            seconds = {}
+            with torch.cuda.device(device):
+                seconds["marlin"] = gpu_seconds(lambda: marlin(x, ids, scores), blocker)
+                for path in (None, *agreeing):
+                    set_large_batch_dense(state, path)
+                    seconds["verify" if path is None else path] = gpu_seconds(
+                        lambda: grouped(x, ids, scores), blocker
+                    )
+                if agreeing:
+                    set_large_batch_dense(state, min(agreeing, key=seconds.get))
+                    route, gemms = dense_stage_runs(
+                        x, ids, self.local_expert_offset, state
+                    )
+                    seconds["dense_route"] = gpu_seconds(route, blocker)
+                    seconds["dense_gemms"] = gpu_seconds(gemms, blocker)
+            return seconds
+        finally:
+            state["norm_w"] = None
+            set_large_batch_dense(state, None)
 
     def prepare_input(
         self,

@@ -2,15 +2,23 @@
 
 from __future__ import annotations
 
+import logging
 from typing import cast
 
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.layers.quantization.modelopt_quant import (
     ModelOptNvFp4FusedMoEMethod,
     _compute_gemm1_alphas,
 )
 from sglang.srt.layers.utils import copy_or_rebind_param
+
+logger = logging.getLogger(__name__)
+
+# Grouped vs Marlin expert outputs, relative L2. Each path is within 1.5% of an
+# FP32 reference (they round and reduce in different orders), so twice that.
+_GROUPED_VS_MARLIN_REL_TOL = 3e-2
 
 
 def _align_fp4_moe_weights_for_flashinfer_trtllm(layer) -> None:
@@ -137,6 +145,139 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
             elif hasattr(layer, native):
                 delattr(layer, native)
         return result
+
+    # Set by the first layer's self-check; every rank decides for its own experts.
+    _grouped_experts_verified = None
+    _grouped_large_batch_dense = None  # dense tiling for prefill chunks, if one won
+
+    def _prepare_nvfp4_marlin_layer(self, layer):
+        """On SM90, serve the experts from the grouped NVFP4 layout instead of Marlin's.
+
+        The grouped layout is the size of the experts, so it replaces the Marlin
+        copy rather than joining it. The first layer builds both once and keeps
+        the grouped kernels only if they compile, run and agree with Marlin.
+        """
+        cls = type(self)
+        state = None
+        if cls._grouped_experts_verified is not False:
+            state = self._build_grouped_expert_state(layer)
+        if state is None:
+            return super()._prepare_nvfp4_marlin_layer(layer)
+        if cls._grouped_experts_verified is None:
+            super()._prepare_nvfp4_marlin_layer(layer)
+            cls._grouped_experts_verified = self._grouped_experts_match_marlin(
+                layer, state
+            )
+            if not cls._grouped_experts_verified:
+                return
+            cls._grouped_large_batch_dense = self._pick_grouped_prefill_path(
+                layer, state
+            )
+        from sglang.kernels.ops.moe.muse_spark_nvfp4_grouped import (
+            set_large_batch_dense,
+        )
+
+        set_large_batch_dense(state, cls._grouped_large_batch_dense)
+        layer.grouped_expert_state = state
+        for alias, _ in self._MARLIN_PARAM_ALIASES:
+            if alias in layer._parameters:
+                del layer._parameters[alias]
+            elif hasattr(layer, alias):
+                delattr(layer, alias)
+
+    def _build_grouped_expert_state(self, layer):
+        """The grouped kernels' NVFP4 layout for this layer, or None to use Marlin."""
+        if not envs.SGLANG_MUSE_SPARK_GROUPED_NVFP4_MOE.get():
+            return None
+        device = layer.w13_weight.device
+        if device.type != "cuda" or torch.cuda.get_device_capability(device)[0] != 9:
+            return None
+        try:
+            from sglang.kernels.ops.moe.muse_spark_nvfp4_grouped import (
+                build_grouped_state,
+                grouped_shapes_supported,
+            )
+
+            if not grouped_shapes_supported(
+                layer.top_k, layer.hidden_size, layer.intermediate_size_per_partition
+            ):
+                return None
+            # Marlin applies each expert's global scale at the activation dtype
+            # (prepare_moe_nvfp4_layer_for_marlin); use the same rounded value so
+            # both expert paths scale by the same number.
+            scale_dtype = layer.params_dtype
+            return build_grouped_state(
+                layer.w13_weight.data,
+                layer.w13_weight_scale.data,
+                layer.w13_weight_scale_2.data.to(scale_dtype),
+                layer.w2_weight.data,
+                layer.w2_weight_scale.data,
+                layer.w2_weight_scale_2.data.to(scale_dtype),
+            )
+        except Exception:
+            logger.exception("Grouped NVFP4 expert layout unavailable; using Marlin.")
+            return None
+
+    @torch.no_grad()
+    def _grouped_experts_match_marlin(self, layer, state) -> bool:
+        """Run both expert paths on the same inputs at every dispatch branch's row count."""
+        try:
+            worst = layer.grouped_marlin_max_rel_error(state)
+        except Exception:
+            logger.exception("Grouped NVFP4 expert self-check failed; using Marlin.")
+            return False
+        ok = worst <= _GROUPED_VS_MARLIN_REL_TOL
+        logger.info(
+            "Grouped NVFP4 experts vs Marlin: max relative L2 error %.3e (%s)",
+            worst,
+            "using the grouped kernels" if ok else "over tolerance, using Marlin",
+        )
+        return ok
+
+    @torch.no_grad()
+    def _pick_grouped_prefill_path(self, layer, state):
+        """The dense tiling prefill chunks take, or None for the verify-path kernels:
+        every candidate is timed on one chunk and the fastest is kept."""
+        from sglang.kernels.ops.moe.muse_spark_nvfp4_grouped import dense_tiling_name
+
+        try:
+            seconds = layer.time_grouped_prefill_paths(state, _GROUPED_VS_MARLIN_REL_TOL)
+        except Exception:
+            logger.exception(
+                "Grouped NVFP4 prefill timing failed; keeping the verify path for prefill."
+            )
+            return None
+        dense = {path: s for path, s in seconds.items() if isinstance(path, tuple)}
+        best = min(dense, key=dense.get, default=None)
+        stages = ""
+        if best is not None:
+            route, gemms = seconds["dense_route"], seconds["dense_gemms"]
+            stages = " (routing %.3f, GEMMs %.3f, norm and sum %.3f)" % (
+                1e3 * route,
+                1e3 * (gemms - route),
+                1e3 * (dense[best] - gemms),
+            )
+            if dense[best] >= seconds["verify"]:
+                best = None
+        note = (
+            "Grouped NVFP4 prefill chunk, ms per path: Marlin %.3f, verify path %.3f, "
+            "dense tiles (weight rows x item rows / warps) %s; using %s"
+            % (
+                1e3 * seconds["marlin"],
+                1e3 * seconds["verify"],
+                ", ".join(
+                    "%s %.3f" % (dense_tiling_name(path), 1e3 * s)
+                    for path, s in dense.items()
+                )
+                or "none",
+                "the verify path"
+                if best is None
+                else dense_tiling_name(best) + stages,
+            )
+        )
+        logger.info(note)
+        type(layer).grouped_prefill_note = note
+        return best
 
     def process_weights_after_loading(self, layer):
         """Prepare the TRT-LLM layout from native HF parameters in place."""

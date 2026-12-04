@@ -73,8 +73,11 @@ def layernorm_sp_enabled() -> bool:
     return get_flags().sp.enabled
 
 
-def runs_sp(forward_mode) -> bool:
-    """Whether this forward runs SP: an enabled model, prefill only.
+def runs_sp(forward_mode, num_tokens: Optional[int] = None) -> bool:
+    """Whether this forward runs SP: an enabled model, prefill only, and at least the
+    model's minimum token count (``set_sp_min_tokens``) when ``num_tokens``, the
+    forward's replicated token count, is given. A model that sets a minimum passes
+    the count at every call site.
 
     Code outside the CUDA-graph-captured region must use this and not
     ``get_forward().sp_active``: Python writes made inside that region do not
@@ -82,7 +85,9 @@ def runs_sp(forward_mode) -> bool:
     """
     from sglang.srt.model_executor.forward_batch_info import ForwardMode
 
-    return layernorm_sp_enabled() and forward_mode == ForwardMode.EXTEND
+    if not layernorm_sp_enabled() or forward_mode != ForwardMode.EXTEND:
+        return False
+    return num_tokens is None or num_tokens >= _sp_state.min_tokens
 
 
 class _SPForwardState:
@@ -94,9 +99,17 @@ class _SPForwardState:
     """
 
     num_tokens: int = 0
+    # Smallest forward that runs SP; shorter ones stay replicated.
+    min_tokens: int = 0
 
 
 _sp_state = _SPForwardState()
+
+
+def set_sp_min_tokens(min_tokens: int) -> None:
+    """Keep forwards of fewer tokens replicated: SP adds collectives per layer, whose
+    latency a short forward does not win back from the sharded work."""
+    _sp_state.min_tokens = min_tokens
 
 
 def set_sp_num_tokens(num_tokens: int) -> None:
@@ -143,6 +156,23 @@ def sp_exit_gather(hidden_states: torch.Tensor, num_tokens: int) -> torch.Tensor
     return output[:num_tokens]
 
 
+def sp_reduce_scatter(full: torch.Tensor) -> torch.Tensor:
+    """g-bar for a full-sequence ``[M, h]`` tensor that every rank holds a partial sum of:
+    reduce-scatter (sum) along dim 0 to this rank's shard, padding M to a multiple of
+    tp_size as the entry scatter does."""
+    tp_group = get_parallel().tp_group
+    tp_size = tp_group.world_size
+    if tp_size == 1:
+        return full
+    num_tokens = full.shape[0]
+    padded = ceil_align(num_tokens, tp_size)
+    if padded != num_tokens:
+        full = torch.nn.functional.pad(full, (0, 0, 0, padded - num_tokens))
+    output = full.new_empty((padded // tp_size, *full.shape[1:]))
+    tp_group.reduce_scatter_tensor(output, full.contiguous())
+    return output
+
+
 def maybe_exit_gather(
     *,
     hidden_states: torch.Tensor,
@@ -156,7 +186,7 @@ def maybe_exit_gather(
     and the predicate from ``runs_sp``, so this stays correct on CUDA graph
     replay, where the writes made inside the captured region do not re-execute.
     """
-    if not runs_sp(forward_mode) or input_ids is None:
+    if input_ids is None or not runs_sp(forward_mode, input_ids.shape[0]):
         return hidden_states, hidden_states_before_norm
     num_tokens = input_ids.shape[0]
     hidden_states = sp_exit_gather(hidden_states, num_tokens=num_tokens)
@@ -187,13 +217,15 @@ except Exception:
 def sp_fused_matmul_eligible(linear) -> bool:
     """Whether the selected fused matmul+collective path applies.
 
-    Muse Spark selects CUTLASS; other models keep the Torch symmetric-memory
-    path. Both require an unquantized, bias-free bf16/fp16 linear. The decision
-    depends only on static layer properties and is identical across TP ranks.
+    Muse Spark selects CUTLASS on Blackwell and the plain collectives elsewhere;
+    other models keep the Torch symmetric-memory path. Both fused paths require an
+    unquantized, bias-free bf16/fp16 linear. The decision depends only on static
+    layer properties and is identical across TP ranks.
     """
     if (
         not (_HAS_TORCH_SYMM_MEM_FUSED or getattr(linear, "_sp_use_cutlass", False))
         or linear.bias is not None
+        or getattr(linear, "_sp_plain_collectives", False)
     ):
         return False
     from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
