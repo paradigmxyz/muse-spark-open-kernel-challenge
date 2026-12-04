@@ -292,6 +292,10 @@ class LogitsProcessorOutput:
     # Scheduler-local output copied alongside the ordinary generation result.
     auxiliary_device_output: Optional[DeviceAuxiliaryOutput] = None
 
+    # For the DFLASH worker consuming the native prefill capture on this rank.
+    dflash_prefill_context_done: bool = False
+    dflash_prefill_kv_projected: bool = False
+
     def finalize_input_logprobs(self) -> None:
         if self.input_logprobs_copy_done is None:
             return
@@ -356,6 +360,8 @@ class LogitsMetadata:
     # DRAFT_EXTEND_V2: when set, lm_head and LAST hidden capture use only these
     # rows (see EagleDraftExtendInput.select_index).
     draft_extend_select_index: Optional[torch.Tensor] = None
+    mixed_verify_logits_indices: Optional[torch.Tensor] = None
+    mixed_verify_sharded_logits: bool = False
 
     @classmethod
     def from_forward_batch(cls, forward_batch: ForwardBatch):
@@ -419,6 +425,8 @@ class LogitsMetadata:
             dp_padding_mode=DpPaddingMode.SUM_LEN,
             mm_input_embeds=forward_batch.mm_input_embeds,
             draft_extend_select_index=draft_extend_select_index,
+            mixed_verify_logits_indices=forward_batch.mixed_verify_logits_indices,
+            mixed_verify_sharded_logits=forward_batch.mixed_verify_sharded_logits,
         )
 
     def compute_dp_attention_metadata(self):
@@ -544,6 +552,8 @@ class LogitsProcessor(nn.Module):
         logits_metadata: Union[LogitsMetadata, ForwardBatch],
         aux_hidden_states: Optional[AuxHiddenStates] = None,
         hidden_states_before_norm: Optional[torch.Tensor] = None,
+        *,
+        sp_prompt_tokens: Optional[int] = None,
     ) -> LogitsProcessorOutput:
         # Extract MIS / setwise indices before ForwardBatch → LogitsMetadata conversion
         multi_item_delimiter_indices = None
@@ -561,12 +571,50 @@ class LogitsProcessor(nn.Module):
 
         # Under LayerNorm SP the decoder loop leaves these sequence-sharded; undo
         # that before the LM head, which must not participate.
-        hidden_states, hidden_states_before_norm = layernorm_sp.maybe_exit_gather(
-            hidden_states=hidden_states,
-            hidden_states_before_norm=hidden_states_before_norm,
-            input_ids=input_ids,
-            forward_mode=logits_metadata.forward_mode,
-        )
+        sampled_sp_states = None
+        mixed_positions = logits_metadata.mixed_verify_logits_indices
+        if (
+            sp_prompt_tokens is not None
+            and hidden_states_before_norm is None
+            and self.expected_aux_hidden_states is None
+            and not self.keep_last_hidden_states
+            and isinstance(aux_hidden_states, torch.Tensor)
+            and logits_metadata.capture_hidden_mode.is_full()
+            and layernorm_sp.runs_sp(logits_metadata.forward_mode)
+            and not logits_metadata.extend_return_logprob
+            and multi_item_delimiter_indices is None
+            and token_indices_to_pool is None
+            and logits_metadata.extend_seq_lens is not None
+            and logits_metadata.extend_seq_lens.ndim == 1
+            and logits_metadata.extend_seq_lens.device == hidden_states.device
+            and logits_metadata.extend_seq_lens.dtype in (torch.int32, torch.int64)
+            and (
+                mixed_positions is None
+                or (
+                    mixed_positions.ndim == 1
+                    and mixed_positions.device == hidden_states.device
+                    and mixed_positions.dtype in (torch.int32, torch.int64)
+                )
+            )
+            and 0 < (logits_metadata.extend_seq_lens if mixed_positions is None else mixed_positions).numel()
+            < hidden_states.shape[0]
+        ):
+            # Mixed verification keeps every candidate row from each running request.
+            positions = mixed_positions
+            if positions is None:
+                positions = torch.cumsum(logits_metadata.extend_seq_lens, dim=0) - 1
+            sampled_sp_states = layernorm_sp.sp_gather_selected_rows(hidden_states, positions, sp_prompt_tokens)
+            get_forward().set("sp_active", False)
+        elif sp_prompt_tokens is not None and input_ids is None:
+            hidden_states = layernorm_sp.sp_exit_gather(hidden_states, sp_prompt_tokens)
+            get_forward().set("sp_active", False)
+        else:
+            hidden_states, hidden_states_before_norm = layernorm_sp.maybe_exit_gather(
+                hidden_states=hidden_states,
+                hidden_states_before_norm=hidden_states_before_norm,
+                input_ids=input_ids,
+                forward_mode=logits_metadata.forward_mode,
+            )
 
         if self.expected_aux_hidden_states is not None:
             self._check_aux_hidden_states(
@@ -600,19 +648,25 @@ class LogitsProcessor(nn.Module):
             return self._get_dllm_logits(hidden_states, lm_head, logits_metadata)
 
         # Get the last hidden states and last logits for the next token prediction
-        (
-            pruned_states,
-            pruned_states_before_norm,
-            aux_pruned_states,
-            sample_indices,
-            input_logprob_indices,
-            token_to_seq_idx,
-        ) = self._get_pruned_states(
-            hidden_states,
-            hidden_states_before_norm,
-            aux_hidden_states,
-            logits_metadata,
-        )
+        if sampled_sp_states is not None:
+            # FULL capture retains the separately gathered draft features.
+            pruned_states = sampled_sp_states
+            pruned_states_before_norm = aux_pruned_states = None
+            sample_indices = input_logprob_indices = token_to_seq_idx = None
+        else:
+            (
+                pruned_states,
+                pruned_states_before_norm,
+                aux_pruned_states,
+                sample_indices,
+                input_logprob_indices,
+                token_to_seq_idx,
+            ) = self._get_pruned_states(
+                hidden_states,
+                hidden_states_before_norm,
+                aux_hidden_states,
+                logits_metadata,
+            )
 
         hidden_states_to_store = self._get_hidden_states_to_store(
             hidden_states,
@@ -719,7 +773,13 @@ class LogitsProcessor(nn.Module):
             and not logits_metadata.extend_return_logprob
         ):
             # Prefill without input logprobs.
-            last_index = torch.cumsum(logits_metadata.extend_seq_lens, dim=0) - 1
+            last_index = logits_metadata.mixed_verify_logits_indices
+            if last_index is None:
+                last_index = torch.cumsum(logits_metadata.extend_seq_lens, dim=0) - 1
+            else:
+                # FULL capture below retains every real tap; take only the LM-head
+                # rows here, avoiding a second wide slice of the packed draft taps.
+                return hidden_states[last_index], None, None, None, None, token_to_seq_idx
             pruned_states = hidden_states[last_index]
             if hidden_states_before_norm is not None:
                 pruned_states_before_norm = hidden_states_before_norm[last_index]
@@ -1013,7 +1073,16 @@ class LogitsProcessor(nn.Module):
         ):
             if (
                 self.defer_verify_gather
-                and logits_metadata.forward_mode.is_target_verify()
+                and (
+                    logits_metadata.forward_mode.is_target_verify()
+                    or (
+                        logits_metadata.mixed_verify_sharded_logits
+                        and logits_metadata.mixed_verify_logits_indices is not None
+                        and torch.finfo(torch.float32).tiny <= self.final_logit_softcapping <= torch.finfo(torch.float32).max
+                        and 0 < logits.shape[1] < self.vocab_size
+                        <= logits.shape[1] * get_parallel().tp_group.world_size < 2**24
+                    )
+                )
             ):
                 return logits
             return self._gather_softcap_fused(
@@ -1100,7 +1169,7 @@ class LogitsProcessor(nn.Module):
         """Full softcapped logits from a target-verify vocab shard."""
         return self._gather_softcap_fused(logits, None, use_buffer=False)
 
-    def deferred_argmax(self, logits: torch.Tensor) -> torch.Tensor:
+    def deferred_argmax(self, logits: torch.Tensor, *, first_nan: bool = False) -> torch.Tensor:
         """``argmax`` of the full softcapped logits from a target-verify vocab
         shard, gathering only each rank's row maxima. Ties resolve to the lowest
         vocab index, as ``torch.argmax`` over the gathered row does."""
@@ -1109,7 +1178,7 @@ class LogitsProcessor(nn.Module):
         col_offset = group.rank_in_group * shard_width
         valid_width = max(0, min(shard_width, self.vocab_size - col_offset))
         local = softcap_row_argmax(
-            logits, self.final_logit_softcapping, valid_width, col_offset
+            logits, self.final_logit_softcapping, valid_width, col_offset, first_nan=first_nan
         )
         gathered = torch.empty(
             (group.world_size, num_tokens, 2), dtype=local.dtype, device=local.device

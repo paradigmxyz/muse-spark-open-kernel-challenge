@@ -829,6 +829,10 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     # forward-path re-plan would clobber their metadata.
     forward_metadata_replan_equivalent: bool = False
 
+    # Eager vocabulary-head layout for a combined prompt/verify body.
+    mixed_verify_logits_indices: Optional[torch.Tensor] = None
+    mixed_verify_sharded_logits: bool = False
+
     def mark_forward_metadata_ready(self, replan_equivalent: bool = False):
         """Record that attention metadata was pre-planned for this batch.
 
@@ -1494,6 +1498,35 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             mm_input is not None and mm_input.contains_video_inputs()
             for mm_input in self.mm_inputs
         )
+
+    def set_mixed_verify_rows(self, prompt_count: int) -> None:
+        """Bind the verifier-only output layout to this fully prepared causal EXTEND."""
+        lengths = self.extend_seq_lens_cpu
+        if (
+            self.forward_mode != ForwardMode.EXTEND
+            or self.capture_hidden_mode != CaptureHiddenMode.FULL
+            or self.return_logprob
+            or self.is_prefill_only
+            or self.spec_info is not None
+            or self.tbo_split_seq_index is not None
+            or self.token_indices_to_pool is not None
+            or self.multi_item_delimiter_indices is not None
+            or self.contains_mm_inputs()
+            or self.extend_seq_lens is None
+            or self.extend_seq_lens.shape != (self.batch_size,)
+            or self.extend_seq_lens.device != self.input_ids.device
+            or self.positions is None
+            or self.positions.shape != self.input_ids.shape
+            or self.out_cache_loc is None
+            or self.out_cache_loc.shape != self.input_ids.shape
+        ):
+            raise ValueError("invalid causal prompt/verification batch layout")
+        # CPU planning supplies only lengths. Actual token IDs, logits and KV stay on device.
+        prompt_ends = self.extend_seq_lens[:prompt_count].cumsum(0, dtype=torch.int64) - 1
+        tail_rows = torch.arange(
+            sum(lengths[:prompt_count]), self.input_ids.numel(), device=self.input_ids.device
+        )
+        self.mixed_verify_logits_indices = torch.cat((prompt_ends, tail_rows))
 
     def contains_mm_inputs(self) -> bool:
         return (

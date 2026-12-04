@@ -289,6 +289,7 @@ from sglang.srt.managers.scheduler_pp_mixin import SchedulerPPMixin
 from sglang.srt.managers.utils import (
     EmbeddingBatchResult,
     GenerationBatchResult,
+    MixedDFlashResult,
     allocate_distinct_stream,
     is_health_check_generate_req,
     validate_input_length,
@@ -2179,7 +2180,10 @@ class Scheduler(
         verify forward. Idempotent; no-op when the queue is empty or has no grammar.
         """
         for prev_batch, prev_result in self.result_queue:
-            self.batch_result_processor.advance_grammar_fsm(prev_result, prev_batch)
+            if isinstance(prev_result, MixedDFlashResult):
+                prev_result.advance_role_grammar(prev_batch, self.batch_result_processor)
+            else:
+                self.batch_result_processor.advance_grammar_fsm(prev_result, prev_batch)
 
     def ingest_requests(self, stop_at_pause: bool = False) -> List:
         """Receive and broadcast input, then dispatch queued requests in order.
@@ -4181,6 +4185,12 @@ class Scheduler(
                 adder.rem_chunk_tokens or 0,
                 self.page_size,
             )
+            if get_spec().speculative_dflash_mixed_prefill and not running_batch.is_empty():
+                from sglang.srt.managers.scheduler_components.mixed_dflash_admission import (
+                    reserve_mixed_continuation,
+                )
+
+                reserve_mixed_continuation(self, running_batch, self.chunked_req, adder)
             self.chunked_req = adder.add_chunked_req(self.chunked_req)
 
         if self.enable_lora:
@@ -4371,6 +4381,23 @@ class Scheduler(
                 ),
             ),
         )
+
+        # All TP ranks that scheduled a prompt plus a running cohort enter the
+        # same host vote, including a rank with insufficient local capacity.
+        if get_spec().speculative_dflash_mixed_prefill and not running_batch.is_empty():
+            from sglang.srt.managers.scheduler_components.mixed_dflash_admission import (
+                admit_mixed_dflash,
+                build_mixed_dflash_batch,
+            )
+
+            if admit_mixed_dflash(self, new_batch, running_batch, chunked_prefill_size):
+                running_batch.prepare_for_decode()
+                outer = build_mixed_dflash_batch(
+                    new_batch, running_batch, self.draft_worker.block_size
+                )
+                return outer, ScheduleBatch(
+                    reqs=[], batch_is_full=running_batch.batch_is_full
+                )
 
         # Mixed-style chunked prefill
         if (
@@ -4610,6 +4637,60 @@ class Scheduler(
             else:
                 batch.sampling_info = sched_sampling_info
 
+    def _run_mixed_dflash_roles(self, roles, *, on_publish, grammar_barrier=None):
+        from sglang.srt.speculative.dflash_mixed_forward import (
+            start_mixed_prefix_readback,
+            try_forward_proposed_mixed,
+        )
+        from sglang.srt.speculative.draft_worker_common import make_draft_input_v2
+
+        prompt, decode = roles
+        worker = self.model_worker
+        with (
+            self._forward_isolation(prompt, overlap=False),
+            self._forward_isolation(decode, overlap=False),
+        ):
+            # Both forwards use this outer iteration's ring entry. Opening a
+            # second overlap iteration here would retire the previous entry.
+            keep_alive = self.batch_record_buf[self.batch_record_ct]
+            for role in roles:
+                keep_alive.append([getattr(role, f.name) for f in dataclasses.fields(role)])
+
+            prefix_readback = start_mixed_prefix_readback(decode)
+            proposal = worker.propose_decode_block(decode)
+            result = try_forward_proposed_mixed(
+                worker, prompt, decode, proposal, on_publish=on_publish, prefix_readback=prefix_readback
+            )
+            if result is not None:
+                return result
+
+            # A rank declined before target execution. The proposal still owns
+            # the worker scratch. Consume it before running any further forward.
+            tail_result = worker.verify_proposed_decode_block(
+                decode, proposal, grammar_barrier=grammar_barrier
+            )
+            # Release the consumed full-vocabulary verifier rows before prompt allocation.
+            tail_result.logits_output.next_token_logits = None
+            prompt_result = worker.forward_batch_generation(prompt)
+            prompt_result.logits_output.next_token_logits = None
+        # Native verification temporarily turns its input batch into TARGET_VERIFY.
+        # The isolation scopes above restore the original role snapshots for the host.
+        relay = make_draft_input_v2(
+            bonus_tokens=torch.cat((
+                prompt_result.next_draft_input.bonus_tokens,
+                tail_result.next_draft_input.bonus_tokens,
+            )),
+            new_seq_lens=torch.cat((
+                prompt_result.new_seq_lens,
+                tail_result.new_seq_lens,
+            )),
+        )
+        result = MixedDFlashResult.from_role_results(
+            prompt, decode, prompt_result, tail_result, relay, shared_target=False
+        )
+        on_publish(relay.new_seq_lens)
+        return result
+
     @scheduler_stage_method(SCHEDULER_STAGE_RUN_BATCH)
     def run_batch(
         self,
@@ -4663,8 +4744,9 @@ class Scheduler(
                     and self._confidence_budget_prepare is None
                     and not getattr(self.future_map, "needs_cpu_seq_lens", True)
                 )
+                roles = batch.mixed_dflash_roles
                 if not gpu_only_lens:
-                    self.future_map.resolve_seq_lens_cpu(batch)
+                    self.future_map.resolve_seq_lens_cpu(roles[1] if roles is not None else batch)
                 if self._confidence_budget_prepare is not None:
                     self._confidence_budget_prepare(batch, self.future_map)
 
@@ -4678,7 +4760,20 @@ class Scheduler(
                     # mix_running_indices). Run OUTSIDE isolation so the
                     # snapshot captures the post-consume state — restoring
                     # post-forward must not un-consume staging.
-                    resolve_forward_inputs(batch, self.future_map)
+                    if roles is None:
+                        resolve_forward_inputs(batch, self.future_map)
+                    else:
+                        # Only the live decode role owns the previous published
+                        # bonus and lengths. The prompt has its own CPU staging.
+                        prompt_role, decode_role = roles
+                        for role in roles:
+                            role.launch_ts = batch.launch_ts
+                            role.forward_iter = batch.forward_iter
+                            role.after_idle_gap = batch.after_idle_gap
+                        resolve_forward_inputs(prompt_role, self.future_map)
+                        resolve_forward_inputs(decode_role, self.future_map)
+                        batch.prefill_input_ids_cpu = None
+                        batch.mix_running_indices = batch.mix_running_indices_cpu = None
 
                     with self._forward_isolation(batch, overlap=True):
                         future_indices = batch.req_pool_indices
@@ -4701,9 +4796,12 @@ class Scheduler(
                                 )
 
                         # FIXME: pp is not compatible with overlap
-                        batch_result = self.model_worker.forward_batch_generation(
-                            batch, **fwd_kwargs
-                        )
+                        if roles is None:
+                            batch_result = self.model_worker.forward_batch_generation(
+                                batch, **fwd_kwargs
+                            )
+                        else:
+                            batch_result = self._run_mixed_dflash_roles(roles, **fwd_kwargs)
                         if batch.spec_algorithm.is_none():
                             self.future_map.publish(future_indices, batch.seq_lens + 1)
                         # Park any refs the worker wants kept alive 2 iters
@@ -4747,6 +4845,9 @@ class Scheduler(
 
                 # Next-iter input_ids relayed via future_map.
                 batch.input_ids = None
+                if roles is not None:
+                    # The next scheduler tick may reuse this outer batch for decode.
+                    batch.mixed_dflash_roles = None
 
                 if not batch.spec_algorithm.is_none():
                     batch.spec_info = batch_result.next_draft_input
@@ -5088,7 +5189,9 @@ class Scheduler(
             snapshot=snapshot,
         )
 
-        if batch.forward_mode.is_decode():
+        if isinstance(result, MixedDFlashResult):
+            result.process_roles(batch, self.batch_result_processor)
+        elif batch.forward_mode.is_decode():
             self.batch_result_processor.process_batch_result_decode(batch, result)
         elif batch.forward_mode.is_extend():
             if batch.is_dllm():

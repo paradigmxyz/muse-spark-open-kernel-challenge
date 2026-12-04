@@ -35,6 +35,7 @@ nothing in this module executes.
 
 from __future__ import annotations
 
+import os
 from typing import Optional
 
 import torch
@@ -143,6 +144,46 @@ def sp_exit_gather(hidden_states: torch.Tensor, num_tokens: int) -> torch.Tensor
     return output[:num_tokens]
 
 
+def reduce_scatter_token_rows(full: torch.Tensor, group) -> torch.Tensor:
+    """Shard a replicated SUM while retaining accelerated all-reduce precision."""
+    num_tokens = full.shape[0]
+    padded = ceil_align(num_tokens, group.world_size)
+    # Preserve the original dispatcher on accelerator paths that may accumulate
+    # in FP32. Check unpadded metadata so tails keep the original algorithm.
+    use_all_reduce = (
+        torch.compiler.is_compiling()
+        or group.is_symmetric_memory_enabled()
+        or os.environ.get("NCCL_NVLS_ENABLE", "1") != "0"
+        or group._can_use_flashinfer_allreduce(full)
+        or group._resolve_outplace_all_reduce_method(full) not in (None, "pynccl")
+    )
+    if use_all_reduce:
+        full = group.all_reduce(full)
+    if padded != num_tokens:
+        full = torch.nn.functional.pad(full, (0, 0, 0, padded - num_tokens))
+    if use_all_reduce:
+        rows = padded // group.world_size
+        return full.narrow(0, group.rank_in_group * rows, rows)
+    return group.reduce_scatter_along_dim(full, dim=0)
+
+
+def sp_gather_selected_rows(shard: torch.Tensor, positions: torch.Tensor, num_tokens: int) -> torch.Tensor:
+    """Gather replicated selections from row-sharded states, preserving order and bits."""
+    group = get_parallel().tp_group
+    span = shard.shape[0]
+    # Match indexing on the original unpadded global tensor, including -1.
+    valid = (positions >= -num_tokens) & (positions < num_tokens)
+    absolute = torch.where(positions < 0, positions + num_tokens, positions)
+    owner = torch.div(absolute, span, rounding_mode="floor")
+    owner = torch.where(valid, owner, group.world_size)
+    local = shard.index_select(0, absolute.remainder(span))
+    count = positions.numel()
+    gathered = shard.new_empty((group.world_size * count, shard.shape[1]))
+    group.all_gather_into_tensor(gathered, local)
+    request = torch.arange(count, device=shard.device)
+    return gathered.index_select(0, owner * count + request)
+
+
 def maybe_exit_gather(
     *,
     hidden_states: torch.Tensor,
@@ -192,7 +233,8 @@ def sp_fused_matmul_eligible(linear) -> bool:
     depends only on static layer properties and is identical across TP ranks.
     """
     if (
-        not (_HAS_TORCH_SYMM_MEM_FUSED or getattr(linear, "_sp_use_cutlass", False))
+        getattr(linear, "_sp_unfused_collective", False)
+        or not (_HAS_TORCH_SYMM_MEM_FUSED or getattr(linear, "_sp_use_cutlass", False))
         or linear.bias is not None
     ):
         return False
@@ -252,6 +294,11 @@ def row_parallel_gbar_matmul(linear, input_: torch.Tensor, bias) -> torch.Tensor
     """
     tp_size = linear.tp_group.world_size if linear.tp_group is not None else 1
     x = input_.contiguous()
+    if getattr(linear, "_sp_unfused_collective", False):
+        group = linear.tp_group
+        with group.use_symmetric_memory(group):
+            full = linear.quant_method.apply(linear, x, bias)
+        return reduce_scatter_token_rows(full, group)
     num_tokens = x.shape[0]
     padded = ceil_align(num_tokens, tp_size)
     if padded != num_tokens:

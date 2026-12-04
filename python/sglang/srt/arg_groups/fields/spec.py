@@ -71,6 +71,14 @@ class Spec(msgspec.Struct):
         Optional[int],
         "DFLASH only. Block size (verify window length). Alias of --speculative-num-draft-tokens for DFLASH.",
     ] = None
+    speculative_dflash_sp_prefill_context: A[
+        bool,
+        "Project and normalize DFLASH features on sequence-parallel prefill shards and gather sampled LM-head rows.",
+    ] = False
+    speculative_dflash_mixed_prefill: A[
+        bool,
+        "Allow graph-budgeted whole-cohort DFLASH verification alongside an ordinary prompt.",
+    ] = False
     speculative_domino_candidate_pool_size: A[
         int,
         "Domino only. Size of the approximate block-shared base-logit candidate pool. Set to 0 to score the full vocabulary.",

@@ -42,6 +42,24 @@ def handle_layernorm_sp(server_args: ServerArgs) -> None:
     if architectures and architectures[0] in ("MuseSparkForConditionalGeneration",):
         from sglang.srt.environ import envs
 
+        if cfg.moe_runner_backend in ("marlin", "humming"):
+            from sglang.srt.utils.common import get_device_capability, is_cuda
+
+            if not (is_cuda() and get_device_capability() == (9, 0)):
+                raise ValueError("Muse W4A16 LayerNorm SP requires NVIDIA Hopper.")
+            if cfg.attn_cp_size != 1 or cfg.dcp_size != 1 or cfg.enable_prefill_cp:
+                raise ValueError("Muse W4A16 LayerNorm SP requires no context parallelism.")
+            if cfg.enable_attn_tp_input_scattered or cfg.enable_mixed_chunk:
+                raise ValueError(
+                    "Muse W4A16 LayerNorm SP requires ordinary prefill and unscattered TP input."
+                )
+            if (
+                cfg.enable_deterministic_inference
+                or envs.SGLANG_ENABLE_DETERMINISTIC_INFERENCE.get()
+            ):
+                raise ValueError("Muse W4A16 LayerNorm SP requires nondeterministic collectives.")
+            return
+
         if use_megamoe:
             if cfg.enable_mixed_chunk:
                 raise ValueError(
@@ -138,13 +156,14 @@ def validate_layernorm_sp(
             "shard across a single TP rank."
         )
     if is_muse_spark_architecture(architecture):
+        use_w4a16 = moe_runner_backend in ("marlin", "humming")
         if (tp_size, ep_size) not in ((4, 4), (8, 8)):
             raise ValueError(
                 "Muse Spark --enable-layernorm-sp requires TP4/EP4 or TP8/EP8; "
                 f"got TP{tp_size}/EP{ep_size}."
             )
         # MegaMoE shares TRT-LLM expert weights for both BF16 and NVFP4.
-        # The standalone FlashInfer A2A path remains restricted to NVFP4.
+        # The FlashInfer A2A and standalone W4A16 paths require NVFP4.
         if quantization != "modelopt_fp4" and not (
             quantization is None and enable_megamoe_for_layernorm_sp
         ):
@@ -159,12 +178,17 @@ def validate_layernorm_sp(
                     "Muse MegaMoE prefill requires --moe-a2a-backend none or flashinfer; "
                     "MegaMoE performs its own dispatch/combine and decode uses all-reduce."
                 )
+        elif use_w4a16:
+            if moe_a2a_backend != "none":
+                raise ValueError("Muse W4A16 LayerNorm SP requires --moe-a2a-backend none.")
         elif moe_a2a_backend != "flashinfer":
             raise ValueError(
                 "Muse Spark --enable-layernorm-sp requires "
                 "--moe-a2a-backend flashinfer."
             )
-        if moe_runner_backend != "flashinfer_trtllm":
+        if moe_runner_backend != "flashinfer_trtllm" and not (
+            use_w4a16 and not enable_megamoe_for_layernorm_sp
+        ):
             raise ValueError(
                 "Muse Spark --enable-layernorm-sp requires "
                 "--moe-runner-backend flashinfer_trtllm."

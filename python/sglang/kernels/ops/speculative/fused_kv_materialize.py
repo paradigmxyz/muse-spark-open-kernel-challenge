@@ -391,6 +391,7 @@ class FusedKVMaterializeHelper:
         ctx_hidden: torch.Tensor,
         positions: torch.Tensor,
         write_layer_kv: Callable[[int, torch.Tensor, torch.Tensor], None],
+        *, projection_ready: bool = False,
     ) -> None:
         """Materialize KV cache for all layers using batched projection."""
         total_ctx = ctx_hidden.shape[0]
@@ -423,24 +424,34 @@ class FusedKVMaterializeHelper:
         )
         cos_sin_cache = self._ensure_rope_cache(max_position)
 
-        self._ensure_workspace(total_ctx, ctx_hidden.dtype)
-        assert self._proj_workspace is not None
-        assert self._k_workspace is not None
-        assert self._v_workspace is not None
-
-        proj_out_2d = self._proj_workspace[:total_ctx]
-        if self._mm_out_supported:
-            try:
-                torch.mm(ctx_hidden, self.flat_kv_weight_t, out=proj_out_2d)
-            except Exception:
-                self._mm_out_supported = False
-                proj_out_2d = torch.mm(ctx_hidden, self.flat_kv_weight_t)
+        if projection_ready:
+            if ctx_hidden.shape != (total_ctx, self.n_layers * self.layer_out_dim):
+                raise ValueError("Projected prompt K/V has the wrong shape")
+            proj_out_2d = ctx_hidden
+            # The gather already produced the projection. Reuse existing K/V
+            # views when possible; the fused kernel otherwise allocates only its outputs.
+            tmp_k = tmp_v = None
+            if self._workspace_capacity >= total_ctx and self._workspace_dtype == ctx_hidden.dtype:
+                tmp_k = self._k_workspace[:, :total_ctx]
+                tmp_v = self._v_workspace[:, :total_ctx]
         else:
-            proj_out_2d = torch.mm(ctx_hidden, self.flat_kv_weight_t)
+            self._ensure_workspace(total_ctx, ctx_hidden.dtype)
+            assert self._proj_workspace is not None
+            assert self._k_workspace is not None
+            assert self._v_workspace is not None
+            proj_out_2d = self._proj_workspace[:total_ctx]
+            if self._mm_out_supported:
+                try:
+                    torch.mm(ctx_hidden, self.flat_kv_weight_t, out=proj_out_2d)
+                except Exception:
+                    self._mm_out_supported = False
+                    proj_out_2d = torch.mm(ctx_hidden, self.flat_kv_weight_t)
+            else:
+                proj_out_2d = torch.mm(ctx_hidden, self.flat_kv_weight_t)
+            tmp_k = self._k_workspace[:, :total_ctx]
+            tmp_v = self._v_workspace[:, :total_ctx]
 
         proj_out = proj_out_2d.view(total_ctx, self.n_layers, self.layer_out_dim)
-        tmp_k = self._k_workspace[:, :total_ctx]
-        tmp_v = self._v_workspace[:, :total_ctx]
         cache_k, cache_v = _fused_norm_rope_stacked(
             proj_out,
             self.k_norm_weights,

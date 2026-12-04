@@ -2229,6 +2229,10 @@ class MHATokenToKVPool(KVCache):
             end_layer,
             allocation_label,
         )
+        # Stable physical-limit operand for opted-in FP8 verify graphs. A VMM
+        # owner initially backs only the padding page of its reserved address range.
+        self._muse_verify_slot_limit = self.page_size if post_capture_active else self.size + self.page_size
+        self._muse_verify_capacity = None
         self.post_capture_active = post_capture_active
         self._post_capture_owner = None
         self.head_num = swa_head_num if swa_head_num is not None else head_num
@@ -2716,10 +2720,24 @@ class MHATokenToKVPool(KVCache):
         fields it needs, so the finalizer stays pool-agnostic."""
         self._finalize_backing_tokens(config.max_total_num_tokens)
 
+    def enable_muse_verify_capacity(self):
+        if self._muse_verify_capacity is None:
+            self._muse_verify_capacity = torch.tensor(
+                self._muse_verify_slot_limit, device=self.device, dtype=torch.int64
+            )
+
     def _finalize_backing_tokens(self, final_num_tokens: int) -> None:
         """Token-count primitive shared by composite pools (e.g. SWA sub-pools)."""
         self._post_capture_owner.finalize(final_num_tokens)
         self.size = int(final_num_tokens)
+        self._muse_verify_slot_limit = self.size + self.page_size
+        if self._muse_verify_capacity is not None:
+            # Blocking H2D publishes the backed extent before another stream
+            # can replay a captured producer. The graph retains this same address.
+            self._muse_verify_capacity.copy_(
+                torch.tensor(self._muse_verify_slot_limit, device="cpu", dtype=torch.int64),
+                non_blocking=False,
+            )
 
     @property
     def post_capture_backed_bytes(self) -> int:

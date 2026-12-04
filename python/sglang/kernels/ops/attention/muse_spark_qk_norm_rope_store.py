@@ -14,7 +14,7 @@ attention softmax scale, so no scale is applied here.
 
 from __future__ import annotations
 
-from typing import Optional
+from typing import NamedTuple, Optional
 
 import torch
 import triton
@@ -25,6 +25,19 @@ from sglang.kernels.jit.utils import is_arch_support_pdl
 from sglang.kernels.spec import CapabilityRequirement, KernelBackend
 
 FP8_E4M3_MAX = 448.0
+
+
+class VerifyFP8Store(NamedTuple):
+    key: torch.Tensor
+    value: torch.Tensor
+    slots: torch.Tensor
+    encodings: torch.Tensor
+    capacity: torch.Tensor
+
+
+def bf16_e4m3_encodings(device):
+    bits = torch.arange(65536, dtype=torch.int32, device=device).to(torch.int16)
+    return bits.view(torch.bfloat16).to(torch.float8_e4m3fn).view(torch.uint8)
 
 
 @triton.jit
@@ -50,7 +63,8 @@ def _qk_rms_norm_fwd_kernel(
     HAS_KV_STORE: tl.constexpr,
     FP8_KV_STORE: tl.constexpr,
     USE_PDL: tl.constexpr = False,
-    FP8_MAX: tl.constexpr = FP8_E4M3_MAX,
+    FP8_MAX: tl.constexpr = 448.0,
+    ENCODINGS=None,
 ):
     # One (token, head) row per lane of the block; fp32 RMS reduction over D.
     if USE_PDL:
@@ -76,6 +90,8 @@ def _qk_rms_norm_fwd_kernel(
     is_k = (head >= NUM_Q_HEADS) & (head < NUM_Q_HEADS + NUM_KV_HEADS)
     is_v = head >= NUM_Q_HEADS + NUM_KV_HEADS
 
+    if ENCODINGS is not None:
+        token = token.to(tl.int64)
     src = token * stride_qkv + head * D
     raw = tl.load(QKV + src[:, None] + cols[None, :], mask=mask, other=0.0)
     x = raw.to(tl.float32)
@@ -102,6 +118,27 @@ def _qk_rms_norm_fwd_kernel(
         )
         is_even = (cols % 2 == 0)[None, :]
         x = tl.where(is_even, x * cos - xp * sin, xp * sin + x * cos)
+    if ENCODINGS is not None:
+        # Match the original BF16 Q/K outputs and the installed torch FP8 cast.
+        # V is an untouched slice of the projection, including its raw NaN bits.
+        bits = tl.where(is_v[:, None], raw.to(tl.uint16, bitcast=True),
+                        x.to(tl.bfloat16).to(tl.uint16, bitcast=True))
+        encoded = tl.load(ENCODINGS + bits.to(tl.int32))
+        loc = tl.load(CACHE_LOC + token, mask=row_mask, other=0).to(tl.int64)
+        # Native store_cache fails an invalid physical index in release builds.
+        loc = tl.inline_asm_elementwise(
+            asm="{ .reg .pred bad; setp.ge.u64 bad, $1, $2; @bad trap; mov.b64 $0, $1; }",
+            constraints="=l,l,l", args=[loc, tl.load(kv_capacity)],
+            dtype=tl.int64, is_pure=False, pack=1,
+        )
+        q_dst = (token * NUM_Q_HEADS + head) * D
+        kv_head = tl.where(is_v, head - NUM_Q_HEADS - NUM_KV_HEADS, head - NUM_Q_HEADS)
+        kv_dst = loc * (NUM_KV_HEADS * D) + kv_head * D
+        live = mask & (loc != 0)[:, None]
+        tl.store(Q_OUT + q_dst[:, None] + cols[None, :], encoded, mask=mask & is_q[:, None])
+        tl.store(K_CACHE + kv_dst[:, None] + cols[None, :], encoded, mask=live & is_k[:, None])
+        tl.store(V_CACHE + kv_dst[:, None] + cols[None, :], encoded, mask=live & is_v[:, None])
+        return
     if FP8_KV_STORE:
         x = x.to(QKV.dtype.element_ty).to(tl.float32)
     if HAS_KV_STORE:
@@ -327,34 +364,36 @@ class FusedQKNorm(BaseFusedOp):
             dtype=torch.float8_e4m3fn if fp8_kv else qkv.dtype,
             device=qkv.device,
         )
-        k_out = torch.empty(
+        exact = isinstance(kv_store, VerifyFP8Store)
+        k_out = None if exact else torch.empty(
             tokens, self._num_kv_heads * d, dtype=qkv.dtype, device=qkv.device
         )
         has_kv = kv_store is not None
         heads = self._num_q_heads + self._num_kv_heads * (2 if has_kv else 1)
         n_rows = tokens * heads
-        block_m, num_warps = _triton_config(n_rows)
+        norm_rows = tokens * (self._num_q_heads + self._num_kv_heads) if exact else n_rows
+        block_m, num_warps = _triton_config(norm_rows)
         has_rope = positions is not None
         pdl = {"USE_PDL": True, "launch_pdl": True} if is_arch_support_pdl() else {}
         if has_rope:
             assert cos_sin_cache.is_contiguous() and positions.is_contiguous()
         if has_kv:
-            k_cache, v_cache, cache_loc = kv_store
+            k_cache, v_cache, cache_loc = kv_store[:3]
             assert k_cache.is_contiguous() and v_cache.is_contiguous()
             cache_loc = cache_loc.contiguous()
         _qk_rms_norm_fwd_kernel[(triton.cdiv(n_rows, block_m),)](
             qkv,
-            q_out,
-            k_out,
+            q_out.view(torch.uint8) if exact else q_out,
+            qkv if exact else k_out,
             positions if has_rope else qkv,
             cos_sin_cache if has_rope else qkv,
-            k_cache if has_kv else qkv,
-            v_cache if has_kv else qkv,
+            (k_cache.view(torch.uint8) if exact else k_cache) if has_kv else qkv,
+            (v_cache.view(torch.uint8) if exact else v_cache) if has_kv else qkv,
             cache_loc if has_kv else qkv,
             self._eps,
             qkv.stride(0),
             n_rows,
-            k_cache.shape[0] if has_kv else 0,
+            kv_store.capacity if exact else (k_cache.shape[0] if has_kv else 0),
             self._num_q_heads,
             self._num_kv_heads,
             d,
@@ -363,6 +402,7 @@ class FusedQKNorm(BaseFusedOp):
             HAS_ROPE=has_rope,
             HAS_KV_STORE=has_kv,
             FP8_KV_STORE=fp8_kv,
+            ENCODINGS=kv_store.encodings if exact else None,
             num_warps=num_warps,
             **pdl,
         )
