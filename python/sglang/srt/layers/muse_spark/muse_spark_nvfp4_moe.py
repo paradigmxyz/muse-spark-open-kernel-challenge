@@ -124,7 +124,50 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
         ("w2_weight_scale_2", "down_proj_weight_scale_2"),
     )
 
+    @staticmethod
+    def _prepare_fused_w4a16(layer):
+        """The fused NVFP4 W4A16 MoE kernel (SM90a, one persistent kernel per layer), packed from the native tensors.
+
+        None when it does not apply (another GPU, other shapes, scale bytes its decode cannot take); the caller then
+        prepares Marlin. As in the Marlin path, gate and up share the gate column of ``weight_scale_2``: the up half's
+        constant per-expert gain is cancelled by the post-expert RMSNorm.
+        """
+        import os
+
+        if os.environ.get("SGLANG_FUSED_NVFP4_W4A16", "1") != "1":
+            return None
+        if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 9:
+            return None
+        w13, w2 = layer.gate_up_proj, layer.down_proj
+        if w13.dim() != 3 or tuple(w13.shape[1:]) != (8192, 2048) or tuple(w2.shape[1:]) != (4096, 2048):
+            return None
+        from sglang.srt.layers.moe import fused_nvfp4_w4a16
+
+        gs13 = layer.gate_up_proj_weight_scale_2
+        gs13 = gs13[:, 0] if gs13.dim() == 2 else gs13
+        return fused_nvfp4_w4a16.prepare_layer(
+            w13.data, layer.gate_up_proj_weight_scale.data, gs13.data.float(), w2.data,
+            layer.down_proj_weight_scale.data, layer.down_proj_weight_scale_2.data.float(),
+            torch.zeros(4096, dtype=torch.bfloat16, device=w13.device),
+        )
+
     def _process_weights_for_marlin(self, layer):
+        # The packed copy is the same size as the native tensors it replaces but not
+        # the same shape, so a layer packed into the blocks the previous layer freed
+        # leaves unusable gaps (about 14 GB over the model). The loader drops its last
+        # reference to the previous layer's natives only after that layer returns, so
+        # hand those blocks back to the driver here, before this layer allocates.
+        torch.cuda.empty_cache()
+        fused = self._prepare_fused_w4a16(layer)
+        if fused is not None:
+            layer._fused_w4a16 = fused
+            for _, native in self._MARLIN_PARAM_ALIASES:
+                if native in layer._parameters:
+                    del layer._parameters[native]
+                elif hasattr(layer, native):
+                    delattr(layer, native)
+            torch.cuda.empty_cache()
+            return None
         for alias, native in self._MARLIN_PARAM_ALIASES:
             setattr(layer, alias, getattr(layer, native))
         result = super().process_weights_after_loading(layer)
