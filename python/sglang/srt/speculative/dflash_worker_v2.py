@@ -438,6 +438,8 @@ class DFlashWorkerV2(BaseSpecWorker):
         self._draft_worker = bundle.draft_worker
         self.draft_model_runner = bundle.draft_model_runner
         self._draft_sampler = None
+        # OKC: lazy conversation-history n-gram drafter (ngram_draft.py).
+        self._okc_ngram_obj = None
         self.draft_model = bundle.draft_model
         self.selector = self.draft_model.candidate_selector
         # Ascend keeps selector proposal aligned with its greedy-only verify path.
@@ -750,6 +752,12 @@ class DFlashWorkerV2(BaseSpecWorker):
             )
             if target_dp_enabled and not _is_npu and self.selector is not None:
                 self._warm_eager_selector()
+        self._warm_okc_ngram()
+
+    def _warm_okc_ngram(self) -> None:
+        # Compile the n-gram kernels before serving rather than under the
+        # watchdog, and keep the history allocation off the first request.
+        self._okc_ngram()
 
     def _warm_eager_selector(self) -> None:
         # Build selector kernels before serving rather than under the watchdog.
@@ -1120,6 +1128,20 @@ class DFlashWorkerV2(BaseSpecWorker):
         self._draft_seq_lens_cpu_buf = torch.empty(
             (new_cap,), dtype=torch.int32, device="cpu"
         )
+
+    def _okc_ngram(self):
+        if self._okc_ngram_obj is None:
+            from sglang.kernels.ops.muse_spark_v12.ngram_draft import (
+                OkcNgramDrafter,
+            )
+
+            # Includes reserved row 0 and the pool's speculative context margin.
+            rows, ctx = self.model_runner.req_to_token_pool.req_to_token.shape
+            self._okc_ngram_obj = OkcNgramDrafter(
+                rows, ctx, device=self.device, block_size=int(self.block_size)
+            )
+            self._okc_ngram_obj.prewarm()
+        return self._okc_ngram_obj
 
     def __getattr__(self, name):
         # Delegate anything not implemented yet to the target worker. Guard
@@ -2419,6 +2441,8 @@ class DFlashWorkerV2(BaseSpecWorker):
                 bonus_tokens=next_token_ids,
                 seq_lens=new_seq_lens,
             )
+            if not batch.has_grammar and _is_all_greedy(batch.sampling_info):
+                self._okc_ngram().on_extend(batch, next_token_ids)
             return batch_output
 
         # Decode / target-verify stage.
@@ -2811,6 +2835,15 @@ class DFlashWorkerV2(BaseSpecWorker):
         draft_tokens[:, 0].copy_(block_ids[:, 0])
         draft_tokens[:, 1:].copy_(draft_next)
 
+        # OKC: rows whose request history ends in a confident verbatim repeat
+        # get the earlier continuation drafted instead of DFlash's block. The
+        # greedy target verify is draft-source-agnostic, so a miss keeps
+        # DFlash and a wrong proposal is rejected like any other draft.
+        if not batch.has_grammar and _is_all_greedy(batch.sampling_info):
+            self._okc_ngram().inject(
+                draft_tokens, batch.req_pool_indices, prefix_lens
+            )
+
         # Must stay ahead of the target verify launch below.
         grammar_tree = (
             GrammarTree.from_linear_chain(draft_tokens) if batch.has_grammar else None
@@ -2969,6 +3002,10 @@ class DFlashWorkerV2(BaseSpecWorker):
 
         if new_seq_lens is None:
             new_seq_lens = prefix_lens + commit_lens.to(prefix_lens.dtype)
+        if not batch.has_grammar and _is_all_greedy(batch.sampling_info):
+            self._okc_ngram().commit(
+                batch.req_pool_indices, prefix_lens, out_tokens, commit_lens
+            )
         if on_publish is not None:
             on_publish(new_seq_lens)
 

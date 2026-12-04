@@ -425,6 +425,15 @@ def _bf16_gemm_dispatch_impl(
     addend: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     m = x.numel() // x.shape[-1]
+    # OKC D: the shape-keyed split-K projections (muse qkv_gate/o at m<=32)
+    # run before the stock split-K / hopper-GEMV / cuBLAS chain. Shapes not in
+    # the table return None and fall through untouched.
+    if addend is None:
+        from sglang.kernels.ops.muse_spark_v12.okc_kernels import okc_dense_small
+
+        _okc = okc_dense_small(x.view(-1, x.shape[-1]), weight, bias)
+        if _okc is not None:
+            return _okc.view(*x.shape[:-1], weight.shape[0])
     if _enable_bf16_splitk_gemm and use_bf16_splitk_gemm(
         m, weight.shape[0], weight.shape[1]
     ):
@@ -611,6 +620,13 @@ class UnquantizedLinearMethod(LinearMethodBase):
                 return bf16_gemm_dispatch(x, layer.weight, bias)
             return _bf16_gemm_dispatch_impl(x, layer.weight, bias)
 
+        # OKC D: on the paths above that fall through to cuBLAS, try the
+        # shape-keyed kernels first (muse qkv_gate/o at m<=32).
+        from sglang.kernels.ops.muse_spark_v12.okc_kernels import okc_dense_small
+
+        _okc = okc_dense_small(x.view(-1, x.shape[-1]), layer.weight, bias)
+        if _okc is not None:
+            return _okc.view(*x.shape[:-1], layer.weight.shape[0])
         return F.linear(x, layer.weight, bias)
 
     def apply_with_addend(

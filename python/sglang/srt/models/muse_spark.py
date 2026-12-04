@@ -13,6 +13,7 @@ from __future__ import annotations
 import contextlib
 import functools
 import logging
+from types import SimpleNamespace
 from typing import Iterable, List, Optional, Tuple
 
 import torch
@@ -48,6 +49,9 @@ from sglang.srt.configs.muse_spark import (
 from sglang.srt.distributed import tensor_model_parallel_all_reduce
 from sglang.srt.environ import envs
 from sglang.srt.layers import layernorm_sp
+from sglang.srt.layers.attention.flashattention_backend import (
+    FlashAttentionBackend,
+)
 from sglang.srt.layers.attention.trtllm_mha_backend import TRTLLMHAAttnBackend
 from sglang.srt.layers.aux_hidden_states import pack_aux_hidden_states
 from sglang.srt.layers.communication.muse_spark_gemm_ag import (
@@ -238,8 +242,16 @@ class MuseSpark1xRouter(nn.Module):
         self._split2_key = key
 
     def forward_split2(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        self._build_split2()
         x = hidden_states.to(torch.bfloat16)
+        # OKC R: m > ROUTER_GEMM_MAX_TOKENS (8) dispatches here instead of
+        # forward(), so the same fused hi+lo kernel has to take this range too.
+        if x.shape[0] <= 32 and x.is_contiguous():
+            from sglang.kernels.ops.muse_spark_v12.okc_kernels import okc_router
+
+            _okc = okc_router(x, self.weight)
+            if _okc is not None:
+                return _okc
+        self._build_split2()
         acc = torch.mm(x, self._split2_hi, out_dtype=torch.float32)
         acc += torch.mm(x, self._split2_lo, out_dtype=torch.float32)
         return acc
@@ -248,6 +260,16 @@ class MuseSpark1xRouter(nn.Module):
         # Decode-sized FP32 logits: one CuTe GEMV instead of cuBLAS split-K + reduce.
         if router_gemv_cute_eligible(hidden_states, self.weight):
             return router_gemv_cute(hidden_states, self.weight)
+        # OKC R: the CuTe GEMV above is SM100-only, so on Hopper the line below
+        # is a cuBLAS TF32 GEMM (MuseSpark sets float32_matmul_precision
+        # "high"). The fused BF16 hi+lo kernel keeps ~16 mantissa bits,
+        # measured 2.9e-06 against TF32's 2.1e-04, in one launch.
+        if hidden_states.dtype == torch.bfloat16:
+            from sglang.kernels.ops.muse_spark_v12.okc_kernels import okc_router
+
+            _okc = okc_router(hidden_states, self.weight)
+            if _okc is not None:
+                return _okc
         return F.linear(hidden_states, self.weight)
 
 
@@ -401,6 +423,88 @@ class MuseSpark1xAttention(nn.Module):
             cache_loc,
         )
 
+    def _okc_attention_inputs(self, forward_batch: ForwardBatch):
+        """Resolve the fused sliding attention's inputs, or None to bypass.
+
+        Everything is read from the attention backend (as FA3's own paths do);
+        ForwardBatch carries no metadata mirror. Write locations and the page
+        table are returned in ONE index space (SWA-sub-pool rows for SWA
+        layers under a hybrid pool). Scope: FA3 decode and topk<=1 greedy
+        verify on sliding layers with position-indexed tables; everything else
+        bypasses BEFORE any kernel launch or KV write."""
+        backend = get_attn_backend()
+        pool = get_token_to_kv_pool()
+        mode = forward_batch.forward_mode
+        if not isinstance(backend, FlashAttentionBackend):
+            return None
+        if backend.page_size != 1:
+            # okc_sliding_attention reads the page table as token slots
+            # (PAGE=1); with paged KV the table holds page ids instead.
+            return None
+        if not (mode.is_decode() or mode.is_target_verify()):
+            return None
+        meta = backend.forward_metadata
+        if meta is None or getattr(meta, "page_table", None) is None:
+            return None
+        if getattr(meta, "swa_spec_metadata", None) is not None:
+            return None  # topk>1 verify: compacted per-token table
+        if not (
+            # The fused store writes E4M3 unconditionally; on a BF16 pool the
+            # cache would take the quantized value where stock copies it
+            # exactly, so BF16 pools stay on the stock path.
+            pool.dtype == torch.float8_e4m3fn
+            and not getattr(backend, "kv_cache_is_mxfp8", False)
+            and self.attn.k_scale is None
+            and self.attn.v_scale is None
+            and not self.attn.logit_cap
+            and not self.attn.is_cross_attention
+            and forward_batch.dcp_kv_mask is None
+            and not is_cp_active(forward_batch)
+        ):
+            return None
+        sliding_window_size = getattr(self.attn, "sliding_window_size", None)
+        if sliding_window_size is None or sliding_window_size < 0:
+            # Full-attention layers keep FA3: the fused kernel only ever
+            # computes a sliding window, so taking them would silently truncate
+            # the context to 2048 tokens.
+            return None
+        cache_loc = forward_batch.out_cache_loc
+        page_table = meta.page_table
+        max_ctx = getattr(backend, "max_context_len", None)
+        if max_ctx is not None and page_table.shape[1] < max_ctx:
+            # The kernel indexes the table by absolute position, so a table
+            # narrower than the context would read past its rows.
+            return None
+        if backend.use_sliding_window_kv_pool:
+            # Mirrors FlashAttentionBackend.forward_decode's SWA branch: write
+            # through swa_out_cache_loc, read swa_page_table (or the same
+            # on-the-fly full->SWA translation stock would do).
+            if (
+                getattr(backend, "is_prefill_aware_swa", False)
+                and meta.pa_swa_page_table is not None
+            ):
+                return None  # window-compacted table, not position-indexed
+            swa_loc = meta.swa_out_cache_loc
+            if cache_loc is None or swa_loc is None or swa_loc.shape[0] < cache_loc.shape[0]:
+                return None
+            cache_loc = swa_loc[: cache_loc.shape[0]]
+            page_table = meta.swa_page_table
+            if page_table is None:
+                page_table = pool.translate_loc_from_full_to_swa(
+                    meta.page_table
+                ).to(torch.int32)
+        if cache_loc is None or page_table is None:
+            return None
+        k_cache = pool.get_key_buffer(self.layer_idx)
+        v_cache = pool.get_value_buffer(self.layer_idx)
+        return SimpleNamespace(
+            k_cache=k_cache.view(k_cache.shape[0], -1),
+            v_cache=v_cache.view(v_cache.shape[0], -1),
+            write_locs=cache_loc,
+            page_table=page_table,
+            seqlens=meta.cache_seqlens_int32,
+        )
+
     def forward(
         self,
         positions: torch.Tensor,
@@ -410,6 +514,16 @@ class MuseSpark1xAttention(nn.Module):
         if hidden_states.shape[0] == 0:
             return hidden_states
         qkv, _ = self.qkv_proj(hidden_states)
+        fused = self._okc_attention_inputs(forward_batch)
+        if fused is not None:
+            from sglang.kernels.ops.muse_spark_v12.okc_kernels import (
+                okc_sliding_attention,
+            )
+
+            _okc = okc_sliding_attention(qkv, positions, fused, self)
+            if _okc is not None:
+                output, _ = self.o_proj(_okc)
+                return output
         split_sizes = [self.q_size, self.kv_size, self.kv_size]
         if self.use_o_gate:
             q, k, v, o_gate = qkv.split(split_sizes + [self.q_size], dim=-1)

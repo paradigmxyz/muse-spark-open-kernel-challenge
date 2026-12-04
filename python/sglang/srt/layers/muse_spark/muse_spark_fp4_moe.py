@@ -407,9 +407,18 @@ class MuseSpark1xFp4Experts(nn.Module):
         local_topk_ids = local_topk_ids.contiguous()
         topk_weights = topk_scores.to(torch.float32).contiguous()
 
-        for block_size_m in _MARLIN_BLOCK_SIZE_M_CANDIDATES:
-            if num_tokens * topk / self.num_local_experts / block_size_m < 0.9:
-                break
+        # The stock loop lands on 48 at 128 tokens and 64 at 256, but those
+        # sizes pad each routed expert to a full block when it holds only a
+        # few tokens. Measured on H200 with this gemm: 8 up to 16 tokens, 16
+        # above. Past 256 tokens the stock heuristic is unchanged.
+        if num_tokens <= 16:
+            block_size_m = 8
+        elif num_tokens <= 256:
+            block_size_m = 8
+        else:
+            for block_size_m in _MARLIN_BLOCK_SIZE_M_CANDIDATES:
+                if num_tokens * topk / self.num_local_experts / block_size_m < 0.9:
+                    break
 
         if num_tokens == 1 and topk <= 32 and expert_map is None:
             from sglang.kernels.ops.moe.moe_align_single_token import (
