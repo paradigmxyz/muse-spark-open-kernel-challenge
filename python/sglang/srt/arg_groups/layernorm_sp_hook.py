@@ -98,6 +98,9 @@ def handle_layernorm_sp(server_args: ServerArgs) -> None:
             )
             return
 
+        if cfg.moe_runner_backend == "marlin":
+            # No A2A transport: the experts run on the gathered sequence.
+            return
         if envs.SGLANG_MOE_NVFP4_DISPATCH.get():
             raise ValueError(
                 "Muse Spark --enable-layernorm-sp requires "
@@ -159,14 +162,27 @@ def validate_layernorm_sp(
                     "Muse MegaMoE prefill requires --moe-a2a-backend none or flashinfer; "
                     "MegaMoE performs its own dispatch/combine and decode uses all-reduce."
                 )
+        elif moe_runner_backend == "marlin":
+            # Marlin W4A16 (SM80-SM90) has no dispatched-expert path: SP gathers
+            # the expert input, runs the experts as under TP and reduce-scatters.
+            if moe_a2a_backend != "none":
+                raise ValueError(
+                    "Muse Spark --enable-layernorm-sp with --moe-runner-backend "
+                    "marlin requires --moe-a2a-backend none."
+                )
         elif moe_a2a_backend != "flashinfer":
             raise ValueError(
                 "Muse Spark --enable-layernorm-sp requires "
                 "--moe-a2a-backend flashinfer."
             )
-        if moe_runner_backend != "flashinfer_trtllm":
+        if moe_runner_backend not in ("flashinfer_trtllm", "marlin"):
             raise ValueError(
                 "Muse Spark --enable-layernorm-sp requires "
+                "--moe-runner-backend flashinfer_trtllm or marlin."
+            )
+        if enable_megamoe_for_layernorm_sp and moe_runner_backend == "marlin":
+            raise ValueError(
+                "--enable-megamoe-for-layernorm-sp requires "
                 "--moe-runner-backend flashinfer_trtllm."
             )
     if attn_dp_enabled:

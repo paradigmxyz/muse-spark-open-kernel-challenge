@@ -31,8 +31,18 @@ if TYPE_CHECKING:
     )
 
 SMALL_PROJECTION_MAX_TOKENS = 8
-MAX_TOKENS = 512
+# One prefill chunk. The gathered rows are laid out densely across a phase
+# half of the push workspace (world_size slots), not inside a single slot.
+MAX_TOKENS = 16384
 _VEC = 8
+# Architectures whose verify-sized (M > 8) projections take the sharded path.
+# The gather kernel only needs multimem stores, which Hopper has too.
+_LARGE_PROJECTION_ARCHS = ((9, 0), (10, 3))
+
+
+def large_projection_arch_supported(device: Optional[torch.device] = None) -> bool:
+    """Whether ``device`` runs the column-parallel projection above 8 tokens."""
+    return torch.cuda.get_device_capability(device) in _LARGE_PROJECTION_ARCHS
 
 
 @cache_once
@@ -72,12 +82,12 @@ def gemm_ag_supported(
             or (
                 comm.world_size in (4, 8)
                 and n in (4096, 8192)
-                and torch.cuda.get_device_capability(x.device) == (10, 3)
+                and large_projection_arch_supported(x.device)
             )
         )
         and weight.shape[1] == k
         and n % (comm.world_size * _VEC) == 0
-        and m * n * 2 <= comm.max_push_size
+        and m * n * 2 <= comm.max_push_size * comm.world_size
         and comm.config.num_push_blocks >= 2
         and weight.is_contiguous()
     )

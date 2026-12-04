@@ -13,6 +13,7 @@ from sglang.kernels.jit.utils import (
     make_cpp_args,
 )
 from sglang.kernels.ops.layernorm.muse_spark_norm_residual_jit import (
+    max_cluster_size,
     norm_residual_launch_config,
 )
 
@@ -24,11 +25,13 @@ if TYPE_CHECKING:
     )
 
 _VEC = 8
+# Verify-sized batches only; prefill chunks gather through muse_spark_all_gather.
+_MAX_TOKENS = 512
 
 
 @cache_once
 def _supports_clusters() -> bool:
-    return torch.cuda.get_device_capability()[0] >= 10
+    return max_cluster_size() > 1
 
 
 @cache_once
@@ -73,7 +76,7 @@ def all_gather_norm_residual_supported(
         or comm.disabled
         or not comm.has_multicast
         or comm.world_size < 2
-        or num_tokens <= 0
+        or not 0 < num_tokens <= _MAX_TOKENS
         or hidden_size % (comm.world_size * _VEC)
         or num_tokens * hidden_size * 2 > comm.max_push_size
     ):

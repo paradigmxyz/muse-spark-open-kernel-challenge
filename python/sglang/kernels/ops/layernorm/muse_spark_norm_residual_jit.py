@@ -76,8 +76,20 @@ def _cluster_num_threads(hidden_size: int, cluster_size: int) -> Optional[int]:
     return num_threads
 
 
+def max_cluster_size(device: Optional[torch.device] = None) -> int:
+    """Largest CTA cluster ``device`` launches; 1 when it has no clusters.
+
+    Thread-block clusters arrived with Hopper, whose portable limit is 8;
+    Blackwell also takes the non-portable 16.
+    """
+    major = torch.cuda.get_device_capability(device)[0]
+    if major >= 10:
+        return 16
+    return 8 if major == 9 else 1
+
+
 def _cluster_size_for_shape(hidden_size: int, num_tokens: int) -> int:
-    cluster_size = cluster_size_for_num_tokens(num_tokens)
+    cluster_size = min(cluster_size_for_num_tokens(num_tokens), max_cluster_size())
     while cluster_size > 1 and _cluster_num_threads(hidden_size, cluster_size) is None:
         cluster_size //= 2
     return cluster_size
@@ -184,7 +196,7 @@ def fused_norm_residual(
 
     auto_cluster = cluster_size is None
     if auto_cluster:
-        supports_clusters = torch.cuda.get_device_capability(branch.device)[0] >= 10
+        supports_clusters = max_cluster_size(branch.device) > 1
         cluster_size = (
             _cluster_size_for_shape(hidden_size, m)
             if supports_clusters and not pre_norm_bf16

@@ -58,6 +58,16 @@ def is_muse_spark_architecture(architecture: Optional[str]) -> bool:
     return architecture in MUSE_SP_ARCHITECTURES
 
 
+def sp_cutlass_collectives_supported(device: Optional[torch.device] = None) -> bool:
+    """Whether the CUTLASS GEMM collectives (tcgen05 kernels) run on ``device``.
+
+    Other NVLink GPUs keep sequence parallelism with the plain collectives.
+    """
+    return (
+        torch.cuda.is_available() and torch.cuda.get_device_capability(device)[0] == 10
+    )
+
+
 def initialize_layernorm_sp(*, model_config) -> None:
     """Materialize ``flags.sp.enabled``; runs once per worker after distributed
     setup, alongside ``initialize_dp_attention``."""
@@ -143,6 +153,29 @@ def sp_exit_gather(hidden_states: torch.Tensor, num_tokens: int) -> torch.Tensor
     return output[:num_tokens]
 
 
+def sp_reduce_scatter(hidden_states: torch.Tensor) -> torch.Tensor:
+    """g-bar: sum the replicated-order ``[M, h]`` partials across the TP group
+    and keep this rank's ``[M_pad/tp, h]`` sequence shard.
+
+    Pads M up to a multiple of tp_size like the entry scatter, so the result
+    lines up with the other sequence-sharded activations.
+    """
+    tp_group = get_parallel().tp_group
+    tp_size = tp_group.world_size
+    if tp_size == 1:
+        return hidden_states
+    hidden_states = hidden_states.contiguous()
+    num_tokens = hidden_states.shape[0]
+    padded = ceil_align(num_tokens, tp_size)
+    if padded != num_tokens:
+        hidden_states = torch.nn.functional.pad(
+            hidden_states, (0, 0, 0, padded - num_tokens)
+        )
+    output = hidden_states.new_empty((padded // tp_size, *hidden_states.shape[1:]))
+    tp_group.reduce_scatter_tensor(output, hidden_states)
+    return output
+
+
 def maybe_exit_gather(
     *,
     hidden_states: torch.Tensor,
@@ -187,10 +220,13 @@ except Exception:
 def sp_fused_matmul_eligible(linear) -> bool:
     """Whether the selected fused matmul+collective path applies.
 
-    Muse Spark selects CUTLASS; other models keep the Torch symmetric-memory
-    path. Both require an unquantized, bias-free bf16/fp16 linear. The decision
-    depends only on static layer properties and is identical across TP ranks.
+    Muse Spark selects CUTLASS on Blackwell and the plain collectives elsewhere;
+    other models keep the Torch symmetric-memory path. Both fused paths require
+    an unquantized, bias-free bf16/fp16 linear. The decision depends only on
+    static layer properties and is identical across TP ranks.
     """
+    if getattr(linear, "_sp_plain_collectives", False):
+        return False
     if (
         not (_HAS_TORCH_SYMM_MEM_FUSED or getattr(linear, "_sp_use_cutlass", False))
         or linear.bias is not None
