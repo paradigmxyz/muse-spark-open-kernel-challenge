@@ -47,10 +47,14 @@ from sglang.srt.runtime_context import (
     get_spec,
 )
 from sglang.srt.speculative.eagle_utils import per_step_draft_out_cache_loc
-from sglang.srt.speculative.ragged_verify import build_ragged_target_verify_geometry
+from sglang.srt.speculative.ragged_verify import (
+    build_ragged_target_verify_geometry,
+    resolve_ragged_verify_layout,
+)
 from sglang.srt.speculative.spec_info import SpecInput, SpeculativeAlgorithm
 from sglang.srt.speculative.spec_utils import resolve_num_tokens_per_req
 from sglang.srt.utils import get_compiler_backend
+from sglang.srt.utils.async_probe import maybe_detect_oob
 from sglang.srt.utils.common import get_device_capability
 
 if TYPE_CHECKING:
@@ -1472,6 +1476,66 @@ class FlashAttentionBackend(AttentionBackend):
             if buffer.shape[1:] != shape or buffer.stride()[-2:] != (shape[-1], 1):
                 return None
         return (*buffers, locations)
+
+    def get_fused_verify_attention_buffers(
+        self, layer: RadixAttention, forward_batch: ForwardBatch
+    ) -> Optional[tuple[torch.Tensor, ...]]:
+        """What an op that replaces this layer's whole target-verify
+        ``forward_extend`` (KV store included) reads and writes, or None when
+        the forward needs anything beyond one causal FA3 call over an unscaled
+        FP8 page-size-1 pool.
+
+        Returns ``(k_cache, v_cache, page_table, cache_seqlens, cache_loc)``:
+        the layer's ``[slots, kv_heads, head_dim]`` FP8 buffers, its int32
+        ``[bs, pages]`` read table and ``[bs]`` lengths (the verify block
+        counted), and the block's write slots, all in the layer's own
+        (full or sliding-window) sub-pool.
+        """
+        metadata = self.forward_metadata
+        if (
+            self.fa_impl_ver != 3
+            or not forward_batch.forward_mode.is_target_verify()
+            or self.topk > 1
+            or resolve_ragged_verify_layout(forward_batch) is not None
+            or self.use_mla
+            or self.kv_cache_dtype != torch.float8_e4m3fn
+            or self.kv_cache_is_mxfp8
+            or self.page_size != 1
+            or layer.is_cross_attention
+            or layer.attn_type != AttentionType.DECODER
+            or layer.logit_cap != 0
+            or layer.k_scale is not None
+            or layer.v_scale is not None
+            or layer.tp_k_head_num != layer.tp_v_head_num
+            or layer.head_dim != layer.v_head_dim
+            or self.kv_index_translator.is_translating
+            or self._kv_shard_pool is not None
+            or self.fa_skip_kv_cache
+            or is_cp_active(forward_batch)
+            or forward_batch.dcp_kv_mask is not None
+            or forward_batch._attn_output is not None
+            or metadata.swa_spec_metadata is not None
+            or metadata.image_token_ranges is not None
+            or metadata.max_seq_len_q != self.speculative_num_draft_tokens
+            or (
+                self.local_attn_builder is not None
+                and self.local_attn_builder.applies(layer, metadata)
+            )
+        ):
+            return None
+        # Same selection as forward_extend's page table and KV store target.
+        page_table, cache_loc = metadata.page_table, forward_batch.out_cache_loc
+        if self.use_sliding_window_kv_pool and layer.sliding_window_size > -1:
+            page_table, cache_loc = metadata.swa_page_table, metadata.swa_out_cache_loc
+        if page_table is None or cache_loc is None:
+            return None
+        k_cache, v_cache = self.token_to_kv_pool.get_kv_buffer(layer.layer_id)
+        kv_shape = (layer.tp_k_head_num, layer.head_dim)
+        for cache in (k_cache, v_cache):
+            if cache.shape[1:] != kv_shape or not cache.is_contiguous():
+                return None
+        maybe_detect_oob(cache_loc, 0, k_cache.shape[0], "fused verify attention")
+        return k_cache, v_cache, page_table, metadata.cache_seqlens_int32, cache_loc
 
     def forward_extend(
         self,

@@ -20,6 +20,13 @@ import torch.nn.functional as F
 from torch import nn
 
 from sglang.kernels.ops.attention.muse_spark_qk_norm_rope_store import FusedQKNorm
+from sglang.kernels.ops.attention.muse_spark_verify_attention import (
+    HEAD_DIM as VERIFY_ATTENTION_HEAD_DIM,
+)
+from sglang.kernels.ops.attention.muse_spark_verify_attention import (
+    muse_spark_verify_attention,
+    muse_spark_verify_attention_supported,
+)
 from sglang.kernels.ops.communication.muse_spark_all_gather import (
     gemm_ag_supported,
 )
@@ -185,6 +192,16 @@ def _uses_gptq_int4_experts(
 @functools.lru_cache(maxsize=1)
 def _split_bf16_router_supported() -> bool:
     return is_cuda() and get_device_capability()[0] == 9
+
+
+@functools.lru_cache(maxsize=1)
+def _fused_verify_attention_available() -> bool:
+    # The op's FP8 MMA path is measured on Hopper only.
+    return (
+        envs.SGLANG_ENABLE_MUSE_SPARK_FUSED_VERIFY_ATTENTION.get()
+        and is_cuda()
+        and get_device_capability()[0] == 9
+    )
 
 
 def _use_split_bf16_router(num_tokens: int) -> bool:
@@ -366,6 +383,70 @@ class MuseSpark1xAttention(nn.Module):
             if self.use_qk_norm
             else None
         )
+        # The fused verify op computes exactly this layer shape: weightless
+        # per-head QK and output norms, the output gate, 64-wide heads.
+        self._fused_verify_attention_eligible = (
+            self.use_qk_norm
+            and self.use_o_norm
+            and self.use_o_gate
+            and self.head_dim == VERIFY_ATTENTION_HEAD_DIM
+            and self.num_heads % self.num_kv_heads == 0
+        )
+
+    def _fused_verify_attention(
+        self,
+        qkv: torch.Tensor,
+        positions: torch.Tensor,
+        forward_batch: ForwardBatch,
+    ) -> Optional[torch.Tensor]:
+        """The gated attention output of a target-verify block with its K/V
+        stored, from one fused op; None when the per-stage chain must run."""
+        if not (
+            self._fused_verify_attention_eligible
+            and forward_batch.forward_mode.is_target_verify()
+            and _fused_verify_attention_available()
+            and not is_dp_attention_enabled()
+            and not get_memory().enable_unified_memory
+        ):
+            return None
+        # Deferred: the FA backend module needs sgl-kernel at import.
+        from sglang.srt.layers.attention.flashattention_backend import (
+            FlashAttentionBackend,
+        )
+
+        backend = get_attn_backend()
+        if not isinstance(backend, FlashAttentionBackend):
+            return None
+        buffers = backend.get_fused_verify_attention_buffers(self.attn, forward_batch)
+        if buffers is None:
+            return None
+        k_cache, v_cache, page_table, cache_seqlens, cache_loc = buffers
+        block_len = backend.speculative_num_draft_tokens
+        inputs = dict(
+            qkv=qkv,
+            k_cache=k_cache,
+            v_cache=v_cache,
+            page_table=page_table,
+            cache_seqlens=cache_seqlens,
+            cache_loc=cache_loc,
+            positions=positions if self.use_rope else None,
+            cos_sin_cache=self.rotary_emb.cos_sin_cache if self.use_rope else None,
+            block_len=block_len,
+            num_q_heads=self.num_heads,
+            num_kv_heads=self.num_kv_heads,
+        )
+        if qkv.shape[0] != forward_batch.batch_size * block_len:
+            return None
+        if not muse_spark_verify_attention_supported(**inputs):
+            return None
+        window = self.attn.sliding_window_size
+        return muse_spark_verify_attention(
+            **inputs,
+            softmax_scale=self.scaling,
+            # FA's (left, 0) window keeps `left` keys before the query and itself.
+            window=window + 1 if window > -1 else 0,
+            eps=self.norm_eps,
+        )
 
     def _fused_kv_store(
         self, forward_batch: ForwardBatch
@@ -410,6 +491,10 @@ class MuseSpark1xAttention(nn.Module):
         if hidden_states.shape[0] == 0:
             return hidden_states
         qkv, _ = self.qkv_proj(hidden_states)
+        output = self._fused_verify_attention(qkv, positions, forward_batch)
+        if output is not None:
+            output, _ = self.o_proj(output)
+            return output
         split_sizes = [self.q_size, self.kv_size, self.kv_size]
         if self.use_o_gate:
             q, k, v, o_gate = qkv.split(split_sizes + [self.q_size], dim=-1)

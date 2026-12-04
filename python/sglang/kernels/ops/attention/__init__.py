@@ -435,6 +435,17 @@ for _bk in ("torch", "triton", "helion"):
         )
     )
 del _bk
+# FP8 MMA and programmatic dependent launch as measured on Hopper only.
+register_kernel(
+    KernelSpec(
+        op="attention.muse_spark_verify_attention",
+        backend=KernelBackend.TRITON,
+        target="sglang.kernels.ops.attention.muse_spark_verify_attention:muse_spark_verify_attention",
+        capabilities=frozenset(
+            {CapabilityRequirement.cuda(min_sm=(9, 0), max_sm=(9, 9))}
+        ),
+    )
+)
 for _mod, _fn in [
     ("mla_qk_prep", "concat_and_cast_q_fp8_pad"),
     ("mla_qk_prep", "absorbed_bmm_concat_cast_q_fp8"),

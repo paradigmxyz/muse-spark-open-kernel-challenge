@@ -350,3 +350,11 @@ register_kernel(
         capabilities=CUDA_ONLY,
     )
 )
+register_kernel(
+    KernelSpec(
+        op="moe.dequantize_marlin_nvfp4_experts",
+        backend=KernelBackend.TRITON,
+        target="sglang.kernels.ops.moe.marlin_nvfp4_dequant:dequantize_marlin_nvfp4_experts",
+        capabilities=CUDA_ONLY,
+    )
+)
