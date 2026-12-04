@@ -1179,6 +1179,10 @@ class Envs:
     SGLANG_INT4_WEIGHT = EnvBool(False)
     SGLANG_CPU_QUANTIZATION = EnvBool(False)
     SGLANG_FORCE_FP8_MARLIN = EnvBool(False)
+    # NVFP4 MoE Marlin with bf16 activations: permute the bits inside each repacked weight word at load so the
+    # kernel decodes E2M1 with one rotation and mask per register (marlin_utils_fp4.py). The weights and the
+    # kernel both follow this switch, so it must not change while a server runs.
+    SGLANG_ENABLE_MARLIN_NVFP4_MOE_PRESCATTER = EnvBool(True)
     # Cache BF16 expansions of Hopper group32 FP8 weights for larger GEMMs.
     # Disable to save the additional weight memory or allow online updates.
     SGLANG_OPT_HOPPER_BLOCK_FP8_BF16 = EnvBool(True)
@@ -1551,6 +1555,9 @@ class Envs:
     # Speculative decoding
     # ===================================================================
     SGLANG_ENABLE_OVERLAP_PLAN_STREAM = EnvBool(False)
+    # DFLASH: with TP, compute the replicated target-feature projection (fc) as per-rank row slices plus an
+    # all-gather instead of the full GEMM on every rank (models/dflash.py, _sharded_fc).
+    SGLANG_ENABLE_DFLASH_SHARDED_FC = EnvBool(True)
     # Experimental: allow pipeline parallelism x speculative decoding
     # (EAGLE/MTP). Off by default; see the PP+spec RFC for constraints
     # (non-overlap schedule, no DP attention).
@@ -2026,6 +2033,16 @@ class Envs:
     SGLANG_ENABLE_MUSE_SPARK_FINALIZE_AR = EnvBool(True)
     # Fuse the unpooler all-gather into the FFN-boundary norm-residual kernel.
     SGLANG_ENABLE_MUSE_SPARK_AG_NORM_FUSION = EnvBool(True)
+    # On SM90 with the Marlin NVFP4 experts, run batches of up to 256 tokens through one fused kernel (both expert
+    # GEMMs, SiLU, the post-expert norm and the weighted sum; kernels/ops/moe/muse_spark_nvfp4_moe_small.py).
+    SGLANG_ENABLE_MUSE_SPARK_SMALL_BATCH_MOE = EnvBool(True)
+    # On SM90 with TP 4/8 and a multicast-capable custom all-reduce, shard the replicated pooler/unpooler
+    # projections at every batch size up to muse_spark_all_gather.MAX_TOKENS (as SM10.3 does): each rank reads
+    # 1/world of the weight and the slices are all-gathered (layers/communication/muse_spark_gemm_ag.py).
+    SGLANG_ENABLE_MUSE_SPARK_HOPPER_PROJECTION_SHARDING = EnvBool(True)
+    # On SM90 with FA3 and an FP8 KV cache, run each layer's TARGET_VERIFY attention block (q/k norm and RoPE, the
+    # K/V cache write, attention, the output norm and gate) as one kernel (muse_spark_verify_attention.py).
+    SGLANG_ENABLE_MUSE_SPARK_FUSED_VERIFY_ATTENTION = EnvBool(True)
     SGLANG_USE_CUSTOM_ROUTER_SUM = EnvBoolWithAlias(
         False, deprecated_name="SGLANG_USE_TRITON_ROUTER_SUM"
     )

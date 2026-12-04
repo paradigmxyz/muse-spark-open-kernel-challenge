@@ -839,10 +839,36 @@ class DFlashDraftModel(nn.Module):
                 "This usually means the target model is capturing a different number of layer features than "
                 "the draft checkpoint/config expects."
             )
-        projected = self.fc(target_hidden)
-        if self.quantizable:
-            projected = projected[0]
+        if self._sharded_fc_ok():
+            projected = self._sharded_fc(target_hidden)
+        else:
+            projected = self.fc(target_hidden)
+            if self.quantizable:
+                projected = projected[0]
         return self.hidden_norm(projected)
+
+    def _sharded_fc_ok(self) -> bool:
+        """fc is replicated (it registers the full weight), so with TP every rank would read all of it and compute
+        the same [N, hidden] projection: K * hidden * hidden bf16 per rank (5 x 8192 x 8192 = 671 MB for Muse
+        Spark's drafter), and the full GEMM on every prefill chunk. With the switch on, each rank multiplies its row
+        slice of the same weight and the slices are all-gathered."""
+        from sglang.srt.environ import envs
+
+        if self.quantizable or not isinstance(self.fc, nn.Linear):
+            return False
+        world = int(get_parallel().tp_group.world_size)
+        return (
+            world > 1
+            and self.fc.out_features % world == 0
+            and envs.SGLANG_ENABLE_DFLASH_SHARDED_FC.get()
+        )
+
+    def _sharded_fc(self, target_hidden: torch.Tensor) -> torch.Tensor:
+        group = get_parallel().tp_group
+        rows = self.fc.out_features // group.world_size
+        start = group.rank_in_group * rows
+        local = F.linear(target_hidden, self.fc.weight[start : start + rows])
+        return tensor_model_parallel_all_gather(local.contiguous(), dim=-1)
 
     @torch.no_grad()
     def forward(

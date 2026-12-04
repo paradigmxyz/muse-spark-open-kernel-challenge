@@ -517,6 +517,82 @@ class MuseSpark1xFp4Experts(nn.Module):
             has_inactive_prefix_count=expert_map is None,
         ).view(num_tokens, topk, size_k), local_topk_ids
 
+    def _use_small_batch_moe(self, hidden_states: torch.Tensor) -> bool:
+        """Whether the fused small-batch kernel serves this call. The layer-level conditions (switch, SM90, the
+        kernel's shapes, Marlin NVFP4 weights, a weight-first post-expert norm) are fixed after loading and checked
+        once; per call only the batch size and dtype vary."""
+        from sglang.kernels.ops.moe import muse_spark_nvfp4_moe_small as small
+
+        ok = getattr(self, "_small_batch_moe_ok", None)
+        if ok is None:
+            from sglang.srt.environ import envs
+
+            ok = (
+                envs.SGLANG_ENABLE_MUSE_SPARK_SMALL_BATCH_MOE.get()
+                and self._sm_major == 9
+                and self.top_k == 8
+                and self.hidden_size == small.HIDDEN
+                and self.intermediate_size_per_partition == small.HIDDEN
+                and self.num_local_experts == small.LOCAL_EXPERTS
+                and self.w13_weight.dtype == torch.int32
+                and self._post_expert_norm_weight is not None
+                and self._post_expert_norm_weight_first
+            )
+            self._small_batch_moe_ok = ok
+            if ok and not torch.cuda.is_current_stream_capturing():
+                # once per layer (a reduction and a sync); a layer first seen during capture keeps the 4-op decode
+                self._small_batch_moe_fast_scales = small.scales_allow_fast_decode(
+                    self.w13_weight_scale, self.w2_weight_scale
+                )
+        return (
+            ok
+            and hidden_states.dtype == torch.bfloat16
+            and hidden_states.shape[0] <= small.MAX_TOKENS
+            # its workspace is made on the first eager call, never during graph capture
+            and (
+                small.workspace_ready(hidden_states.device)
+                or not torch.cuda.is_current_stream_capturing()
+            )
+        )
+
+    def _small_batch_moe(
+        self,
+        hidden_states: torch.Tensor,
+        topk_scores: torch.Tensor,
+        topk_ids: torch.Tensor,
+    ) -> torch.Tensor:
+        """_marlin_expert_outputs plus fused_post_expert_norm_weighted_sum in one kernel, on the same weights."""
+        from sglang.kernels.ops.moe.muse_spark_nvfp4_moe_small import (
+            muse_spark_nvfp4_moe_small,
+        )
+        from sglang.srt.layers.moe.token_dispatcher.standard import (
+            _map_topk_ids_to_local_experts,
+        )
+        from sglang.srt.layers.quantization.marlin_utils_fp4 import (
+            nvfp4_marlin_moe_prescatter_enabled,
+        )
+
+        local_topk_ids = topk_ids.to(torch.int32)
+        if self._expert_map is not None:
+            local_topk_ids = _map_topk_ids_to_local_experts(
+                local_topk_ids, self._expert_map
+            )
+        return muse_spark_nvfp4_moe_small(
+            hidden_states.contiguous(),
+            local_topk_ids.contiguous(),
+            topk_scores.to(torch.float32).contiguous(),
+            self.w13_weight,
+            self.w2_weight,
+            self.w13_weight_scale,
+            self.w2_weight_scale,
+            self.w13_weight_scale_2,
+            self.w2_weight_scale_2,
+            self._post_expert_norm_weight,
+            self._post_expert_norm_eps,
+            nvfp4_marlin_moe_prescatter_enabled(hidden_states.dtype),
+            fast_scales=getattr(self, "_small_batch_moe_fast_scales", False),
+        )
+
     def _forward_marlin(
         self,
         hidden_states: torch.Tensor,
@@ -538,11 +614,13 @@ class MuseSpark1xFp4Experts(nn.Module):
             )
         if pre_expert_norm is not None:
             hidden_states = pre_expert_norm(hidden_states)
+        if self._post_expert_norm is not post_expert_norm:
+            self.set_post_expert_norm(post_expert_norm)
+        if self._use_small_batch_moe(hidden_states):
+            return self._small_batch_moe(hidden_states, topk_scores, topk_ids)
         expert_outputs, local_topk_ids = self._marlin_expert_outputs(
             hidden_states, topk_scores, topk_ids
         )
-        if self._post_expert_norm is not post_expert_norm:
-            self.set_post_expert_norm(post_expert_norm)
         if self._post_expert_norm_weight is not None:
             return fused_post_expert_norm_weighted_sum(
                 expert_outputs,

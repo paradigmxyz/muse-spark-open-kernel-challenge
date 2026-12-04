@@ -12,6 +12,7 @@ from sglang.srt.layers.quantization.marlin_utils import (
     marlin_permute_scales,
     should_use_atomic_add_reduce,
 )
+from sglang.srt.environ import envs
 from sglang.srt.layers.quantization.utils import get_scalar_types
 from sglang.srt.utils import is_cuda
 from sglang.srt.utils.custom_op import register_custom_op
@@ -24,6 +25,57 @@ if _is_cuda:
 
 ScalarType, scalar_types = get_scalar_types()
 logger = logging.getLogger(__name__)
+
+
+# NVFP4 MoE Marlin, bf16 activations: bit pre-scatter of the repacked weights.
+#
+# In a word written by gptq_marlin_repack (4-bit interleave 0,2,4,6,1,3,5,7), nibbles i and i + 4 hold the two
+# values the kernel decodes into one bf16x2 register: pairs 0 and 1 into frag_b0, pairs 2 and 3 into frag_b1. In
+# that order each register needs two shifts, because an E2M1 code's sign and its exponent/mantissa bits lie at
+# different distances from their bf16 positions (sign 15; exponent 8..7; mantissa 6, giving e2m1 * 2^-126). This
+# permutation moves every code's bits so that a single left rotation per register lines all of them up, and the
+# kernel decodes with `rotl(q, r) & 0x81C081C0` (marlin_moe/marlin_template.h, SGLANG_MARLIN_NVFP4_PRESCATTER).
+# The decoded values are unchanged; the decode takes about half the integer instructions.
+def _nvfp4_prescatter_table() -> dict[int, int]:
+    dest = (6, 7, 8, 15)  # bf16 bit of the E2M1 fields mantissa, exponent lo, exponent hi, sign
+    rotations = (0, 10, 4, 6)  # per pair 0..3, as marlin_template.h decodes; pair 3's high exponent bit uses 14
+    table = {}
+    for pair, rot in enumerate(rotations):
+        for half in (0, 1):
+            for field, bit in enumerate(dest):
+                d = bit + 16 * half
+                r = 14 if (pair == 3 and field == 2) else rot
+                table[4 * (pair + 4 * half) + field] = (d - r) % 32
+    assert sorted(table) == list(range(32)) and sorted(table.values()) == list(range(32))
+    return table
+
+
+def _nvfp4_prescatter_groups() -> list[tuple[int, int]]:
+    """The permutation as (shift, destination mask) groups: bits that move by the same amount move together."""
+    groups: dict[int, int] = {}
+    for src, dst in _nvfp4_prescatter_table().items():
+        groups[dst - src] = groups.get(dst - src, 0) | (1 << dst)
+    return sorted(groups.items())
+
+
+_NVFP4_PRESCATTER_GROUPS = _nvfp4_prescatter_groups()
+
+
+def nvfp4_marlin_moe_prescatter_enabled(params_dtype: torch.dtype) -> bool:
+    return params_dtype == torch.bfloat16 and envs.SGLANG_ENABLE_MARLIN_NVFP4_MOE_PRESCATTER.get()
+
+
+def nvfp4_marlin_moe_prescatter_(qweight: torch.Tensor) -> None:
+    """Apply the bit pre-scatter, in place, to repacked NVFP4 MoE Marlin weights (int32 [experts, ...])."""
+    assert qweight.dtype == torch.int32
+    for e in range(qweight.shape[0]):  # per expert: bounded temporaries
+        w = qweight[e]
+        out = torch.zeros_like(w)
+        for shift, mask in _NVFP4_PRESCATTER_GROUPS:
+            # int32 shifts: a right shift copies the sign bit into the top, which the destination mask drops
+            moved = w << shift if shift >= 0 else w >> -shift
+            out |= moved & (mask - (1 << 32) if mask >= 1 << 31 else mask)
+        w.copy_(out)
 
 
 def nvfp4_marlin_process_scales(marlin_scales: torch.Tensor) -> torch.Tensor:
@@ -543,6 +595,9 @@ def prepare_moe_nvfp4_layer_for_marlin(
         ),
         requires_grad=False,
     )
+    if nvfp4_marlin_moe_prescatter_enabled(param_dtype):
+        nvfp4_marlin_moe_prescatter_(layer.w13_weight.data)
+        nvfp4_marlin_moe_prescatter_(layer.w2_weight.data)
     layer.w13_weight_scale = torch.nn.Parameter(
         _permute_moe_fp4_scales_for_marlin(
             w13_scale.to(param_dtype),

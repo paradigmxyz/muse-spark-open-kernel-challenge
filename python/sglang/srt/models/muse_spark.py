@@ -22,6 +22,7 @@ from torch import nn
 from sglang.kernels.ops.attention.muse_spark_qk_norm_rope_store import FusedQKNorm
 from sglang.kernels.ops.communication.muse_spark_all_gather import (
     gemm_ag_supported,
+    projection_sharding_arch,
 )
 from sglang.kernels.ops.communication.muse_spark_all_gather_norm_residual import (
     all_gather_norm_residual,
@@ -95,7 +96,12 @@ from sglang.srt.model_executor.forward_context import (
     get_token_to_kv_pool,
 )
 from sglang.srt.model_loader.weight_utils import default_weight_loader
-from sglang.srt.runtime_context import get_forward, get_memory, get_parallel
+from sglang.srt.runtime_context import (
+    get_exec,
+    get_forward,
+    get_memory,
+    get_parallel,
+)
 from sglang.srt.state_capturer.routed_experts import get_global_experts_capturer
 from sglang.srt.utils import add_prefix, is_cpu, use_intel_amx_backend
 from sglang.srt.utils.common import get_device_capability, is_cuda
@@ -366,6 +372,104 @@ class MuseSpark1xAttention(nn.Module):
             if self.use_qk_norm
             else None
         )
+        # Whether TARGET_VERIFY steps may run the whole block as one kernel; the layer-level part is decided on the
+        # first verify call (_fused_verify_attention).
+        self._fused_verify_ok: Optional[bool] = None
+
+    def _fused_verify_layer_ok(self) -> bool:
+        """The layer-level conditions of the fused verify block, fixed once the model is built: the switch, SM90,
+        the kernel's per-GPU geometry (16 query heads, 2 KV heads, head_dim 64), the weightless output norm with the
+        gate, sliding layers with the 2047-key window and interleaved RoPE from an fp32 cos/sin table, full layers
+        without RoPE, and no deterministic-inference mode (the kernel's split plan depends on the batch)."""
+        from sglang.kernels.ops.attention import muse_spark_verify_attention as fused
+
+        rope = self.rotary_emb
+        sliding = self.attn.sliding_window_size == 2047
+        return (
+            envs.SGLANG_ENABLE_MUSE_SPARK_FUSED_VERIFY_ATTENTION.get()
+            and is_cuda()
+            and torch.cuda.get_device_capability() == (9, 0)
+            and not get_exec().deterministic.enable_deterministic_inference
+            and self.use_qk_norm
+            and self.use_o_gate
+            and self.use_o_norm
+            and self._fused_qk_norm is not None
+            and not getattr(self._o_norm_module, "has_weight", True)
+            and self.head_dim == fused.HEAD_DIM
+            and self.num_heads == fused.NUM_Q_HEADS
+            and self.num_kv_heads == fused.NUM_KV_HEADS
+            and (sliding or self.attn.sliding_window_size == -1)
+            and (rope is not None) == sliding
+            and (
+                rope is None
+                or (
+                    not rope.is_neox_style
+                    and rope.rotary_dim == self.head_dim
+                    and rope.cos_sin_cache.dtype == torch.float32
+                    and rope.cos_sin_cache.dim() == 2
+                    and rope.cos_sin_cache.shape[1] == self.head_dim
+                    and rope.cos_sin_cache.is_contiguous()
+                )
+            )
+        )
+
+    def _fused_verify_attention(
+        self,
+        positions: torch.Tensor,
+        qkv: torch.Tensor,
+        forward_batch: ForwardBatch,
+    ) -> Optional[torch.Tensor]:
+        """gated_attention of a TARGET_VERIFY step as one kernel (muse_spark_verify_attention: q/k norm and RoPE,
+        the FP8 K/V cache write, attention, output norm and gate), or None when it does not apply. The backend
+        (FA3 only) hands over the inputs its own forward_extend would use; per call only they and the batch vary."""
+        from sglang.kernels.ops.attention import muse_spark_verify_attention as fused
+
+        ok = self._fused_verify_ok
+        if ok is None:
+            ok = self._fused_verify_ok = self._fused_verify_layer_ok()
+        if not ok:
+            return None
+        get_inputs = getattr(get_attn_backend(), "get_fused_verify_kv_inputs", None)
+        inputs = get_inputs(self.attn, forward_batch) if get_inputs is not None else None
+        if inputs is None:
+            return None
+        k_cache, v_cache, page_table, cache_seqlens, write_loc = inputs
+        batch = cache_seqlens.shape[0]
+        sliding = self.rotary_emb is not None
+        row = (fused.NUM_KV_HEADS * fused.HEAD_DIM, fused.HEAD_DIM, 1)
+        if not (
+            qkv.shape[0] == fused.DRAFT_TOKENS * batch
+            and qkv.dtype == torch.bfloat16
+            and qkv.is_contiguous()
+            and k_cache.stride() == row
+            and v_cache.stride() == row
+            and k_cache.shape[1:] == (fused.NUM_KV_HEADS, fused.HEAD_DIM)
+            and v_cache.shape[1:] == (fused.NUM_KV_HEADS, fused.HEAD_DIM)
+            and page_table.dtype == torch.int32
+            and cache_seqlens.dtype == torch.int32
+            and write_loc.dtype == torch.int64
+            and (not sliding or positions.dtype == torch.int64)
+            and fused.plan(batch, sliding, qkv.device) is not None
+            # the workspace is made on the first eager call, never during graph capture
+            and (
+                fused.workspace_ready(qkv.device)
+                or not torch.cuda.is_current_stream_capturing()
+            )
+        ):
+            return None
+        return fused.muse_spark_verify_attention(
+            qkv,
+            positions if sliding else None,
+            k_cache,
+            v_cache,
+            page_table,
+            cache_seqlens,
+            write_loc,
+            self.rotary_emb.cos_sin_cache if sliding else None,
+            self.attn.sliding_window_size + 1 if sliding else 0,
+            self.attn.scaling,
+            self.norm_eps,
+        )
 
     def _fused_kv_store(
         self, forward_batch: ForwardBatch
@@ -410,6 +514,14 @@ class MuseSpark1xAttention(nn.Module):
         if hidden_states.shape[0] == 0:
             return hidden_states
         qkv, _ = self.qkv_proj(hidden_states)
+        if (
+            self._fused_verify_ok is not False
+            and forward_batch.forward_mode.is_target_verify()
+        ):
+            output = self._fused_verify_attention(positions, qkv, forward_batch)
+            if output is not None:
+                output, _ = self.o_proj(output)
+                return output
         split_sizes = [self.q_size, self.kv_size, self.kv_size]
         if self.use_o_gate:
             q, k, v, o_gate = qkv.split(split_sizes + [self.q_size], dim=-1)
@@ -547,7 +659,7 @@ class MuseSpark1xMoE(nn.Module):
             self.pre_expert_proj is not None
             and self.tp_size in (4, 8)
             and torch.cuda.is_available()
-            and torch.cuda.get_device_capability() == (10, 3)
+            and projection_sharding_arch(torch.cuda.current_device())
         ):
             ca_comm = get_parallel().tp_group.ca_comm
             reserve_projection_workspace(
@@ -811,7 +923,7 @@ class MuseSpark1xMoE(nn.Module):
             if (
                 self.tp_size in (4, 8)
                 and not sp_active
-                and torch.cuda.get_device_capability(hidden_states.device) == (10, 3)
+                and projection_sharding_arch(hidden_states.device)
                 and gemm_ag_supported(comm, hidden_states, self.pre_expert_proj.weight)
             ):
                 expert_input = gemm_ag(comm, hidden_states, self.pre_expert_proj.weight)

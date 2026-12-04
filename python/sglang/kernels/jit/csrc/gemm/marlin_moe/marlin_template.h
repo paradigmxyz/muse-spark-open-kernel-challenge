@@ -1354,8 +1354,26 @@ __global__ void Marlin(
         b_quant_1 = frag_b_quant_ptr[j * 2 + 1];
       }
 
-      dequant_data(b_quant_0, reinterpret_cast<scalar_t2*>(&frag_b0));
-      dequant_data(b_quant_1, reinterpret_cast<scalar_t2*>(&frag_b1));
+#ifdef SGLANG_MARLIN_NVFP4_PRESCATTER
+      if constexpr (w_type_id == host::kFE2M1f.id() && s_type_id == host::kFE4M3fn.id() &&
+                    std::is_same<scalar_t, nv_bfloat16>::value) {
+        // Bits pre-scattered at load (nvfp4_marlin_moe_prescatter_ in marlin_utils_fp4.py): one left rotation per
+        // register lines up every code's sign, exponent and mantissa at bf16 bits 15, 8..7, 6 (and 16 higher), so
+        // a mask finishes it. Same values as dequant<nv_bfloat162, kFE2M1f, true>: e2m1 * 2^-126.
+        const uint32_t q = static_cast<uint32_t>(b_quant_1);
+        constexpr uint32_t kMask = 0x81C081C0u;
+        uint32_t* b0 = reinterpret_cast<uint32_t*>(&frag_b0);
+        uint32_t* b1 = reinterpret_cast<uint32_t*>(&frag_b1);
+        b0[0] = q & kMask;                              // pair 0
+        b0[1] = __funnelshift_l(q, q, 10) & kMask;      // pair 1
+        b1[0] = (q << 4) & kMask;                       // pair 2 (no bit it needs wraps around)
+        b1[1] = (__funnelshift_l(q, q, 6) & 0x80C080C0u) | (__funnelshift_l(q, q, 14) & 0x01000100u);   // pair 3
+      } else
+#endif
+      {
+        dequant_data(b_quant_0, reinterpret_cast<scalar_t2*>(&frag_b0));
+        dequant_data(b_quant_1, reinterpret_cast<scalar_t2*>(&frag_b1));
+      }
 
       if constexpr (dequant_skip_flop && has_zp && !is_zp_float) {
         sub_zp<scalar_t>(frag_b0, frag_zp[j], 0);
