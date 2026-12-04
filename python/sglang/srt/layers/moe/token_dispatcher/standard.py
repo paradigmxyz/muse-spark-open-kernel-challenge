@@ -3,6 +3,8 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, NamedTuple, Optional, Tuple
 
 import torch
+import triton
+import triton.language as tl
 
 from sglang.srt.distributed.device_communicators.pynccl_allocator import (
     use_symmetric_memory,
@@ -91,10 +93,46 @@ class StandardCombineInput(NamedTuple):
 assert isinstance(StandardCombineInput, CombineInput)
 
 
+@triton.jit
+def _map_topk_ids_to_local_experts_kernel(
+    topk_ids_ptr,
+    mapping_ptr,
+    out_ptr,
+    numel,
+    BLOCK: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    offs = pid * BLOCK + tl.arange(0, BLOCK)
+    mask = offs < numel
+    ids = tl.load(topk_ids_ptr + offs, mask=mask, other=-1)
+    valid = mask & (ids >= 0)
+    mapped = tl.load(mapping_ptr + tl.maximum(ids, 0), mask=valid, other=-1)
+    out = tl.where(ids < 0, -1, mapped)
+    tl.store(out_ptr + offs, out.to(out_ptr.dtype.element_ty), mask=mask)
+
+
 def _map_topk_ids_to_local_experts(
     topk_ids: torch.Tensor, local_expert_mapping: torch.Tensor
 ) -> torch.Tensor:
     """Map global expert ids while preserving the ``-1`` drop sentinel."""
+    if topk_ids.is_cuda and local_expert_mapping.is_cuda:
+        topk_ids_contig = topk_ids.contiguous()
+        out = torch.empty(
+            topk_ids_contig.shape,
+            dtype=local_expert_mapping.dtype,
+            device=topk_ids_contig.device,
+        )
+        numel = topk_ids_contig.numel()
+        if numel > 0:
+            BLOCK = 256
+            _map_topk_ids_to_local_experts_kernel[(triton.cdiv(numel, BLOCK),)](
+                topk_ids_contig,
+                local_expert_mapping.contiguous(),
+                out,
+                numel,
+                BLOCK=BLOCK,
+            )
+        return out
     return torch.where(
         topk_ids < 0,
         -1,

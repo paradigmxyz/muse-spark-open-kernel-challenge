@@ -99,7 +99,7 @@ class Schedule(msgspec.Struct):
                 "shortest-prefill-first",
             ],
         ),
-    ] = "fcfs"
+    ] = "hrrn"
     enable_priority_scheduling: A[
         bool,
         "Enable priority scheduling. Requests with higher priority integer values will be scheduled first by default.",

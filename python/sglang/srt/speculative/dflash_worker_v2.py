@@ -56,9 +56,14 @@ from sglang.srt.runtime_context import (
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
+from sglang.srt.speculative.conversation_ngram import ConversationNgramManager
 from sglang.srt.speculative.dflash_dp import gather_draft_embedding
 from sglang.srt.speculative.dflash_info import DFlashVerifyInput
 from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
+from sglang.srt.speculative.dflash_prompt_lookup import (
+    DFlashPromptLookup,
+    prompt_lookup_enabled,
+)
 from sglang.srt.speculative.dflash_utils import (
     _get_or_create_chain_verify_buffers,
     apply_dflash_simulated_acceptance,
@@ -581,6 +586,8 @@ class DFlashWorkerV2(BaseSpecWorker):
         self._draft_block_end_buf: Optional[torch.Tensor] = None  # [cap_bs]
         self._selector_sample: Optional[Tuple[torch.Tensor, torch.Tensor]] = None
         self._draft_seq_lens_cpu_buf: Optional[torch.Tensor] = None  # [cap_bs] on CPU
+        self._verify_seq_lens_cpu_buf: Optional[torch.Tensor] = None  # [cap_bs] on CPU
+        self._num_token_non_padded_cache: dict[int, torch.Tensor] = {}
         self._draft_block_spec_info = make_draft_block_spec_info(
             draft_token_num=int(self.block_size), device=self.device
         )
@@ -613,7 +620,53 @@ class DFlashWorkerV2(BaseSpecWorker):
         self._bonus_id_bufs: List[torch.Tensor] = []
         self._out_tokens_bufs: List[torch.Tensor] = []
         self._new_seq_lens_bufs: List[torch.Tensor] = []
+        # Conversation n-gram refinement requires D2H syncs on draft_tokens and
+        # out_tokens/commit_lens, which stalls overlap scheduling on c16/c32.
+        # Keep it opt-in via SGLANG_DFLASH_CONVERSATION_NGRAM=1.
+        self._conversation_ngram: Optional[ConversationNgramManager] = (
+            ConversationNgramManager(
+                enabled=True,
+                min_ngram_len=3,
+                confidence_threshold=0.65,
+            )
+            if os.environ.get("SGLANG_DFLASH_CONVERSATION_NGRAM", "0") == "1"
+            else None
+        )
         self._target_logits_processor = self._defer_target_verify_gather()
+        # Prompt-lookup copies mixed into the selector's sampled block. Only the
+        # sampled selector path carries a proposal distribution to mix into.
+        self._prompt_lookup: Optional[DFlashPromptLookup] = None
+        if (
+            prompt_lookup_enabled()
+            and self.selector is not None
+            and self._selector_sampling_enabled
+            and not self._is_domino
+            and not get_parallel().attn_dp_enabled
+            and is_cuda()
+        ):
+            self._prompt_lookup = self._init_prompt_lookup()
+
+    def _init_prompt_lookup(self) -> Optional[DFlashPromptLookup]:
+        try:
+            req_to_token = self.model_runner.req_to_token_pool.req_to_token
+            lookup = DFlashPromptLookup(
+                num_rows=int(req_to_token.shape[0]),
+                width=int(req_to_token.shape[1]),
+                block_size=int(self.block_size),
+                device=torch.device(self.device),
+            )
+        except Exception as e:  # noqa: BLE001 - optional speedup, never fatal
+            logger.warning("DFLASH prompt lookup disabled at init: %s", e)
+            return None
+        if not lookup.self_test():
+            logger.warning("DFLASH prompt lookup disabled: self-test failed.")
+            return None
+        logger.info("DFLASH prompt lookup self-test passed.")
+        return lookup
+
+    def _disable_prompt_lookup(self, where: str, err: Exception) -> None:
+        logger.warning("DFLASH prompt lookup disabled after %s failure: %s", where, err)
+        self._prompt_lookup = None
 
     def _defer_target_verify_gather(self) -> Optional[LogitsProcessor]:
         processors = [
@@ -1118,6 +1171,9 @@ class DFlashWorkerV2(BaseSpecWorker):
             (new_cap,), dtype=torch.int32, device=device
         )
         self._draft_seq_lens_cpu_buf = torch.empty(
+            (new_cap,), dtype=torch.int32, device="cpu"
+        )
+        self._verify_seq_lens_cpu_buf = torch.empty(
             (new_cap,), dtype=torch.int32, device="cpu"
         )
 
@@ -2415,6 +2471,15 @@ class DFlashWorkerV2(BaseSpecWorker):
             # Avoid copying large hidden-state buffers to CPU in overlap scheduling.
             logits_output.hidden_states = None
 
+            if self._conversation_ngram is not None:
+                self._conversation_ngram.register_prefill(batch)
+
+            if self._prompt_lookup is not None:
+                try:
+                    self._prompt_lookup.register_prefill(batch)
+                except Exception as e:  # noqa: BLE001
+                    self._disable_prompt_lookup("prefill", e)
+
             batch_output.next_draft_input = self._make_next_draft_input_prefill(
                 bonus_tokens=next_token_ids,
                 seq_lens=new_seq_lens,
@@ -2636,6 +2701,17 @@ class DFlashWorkerV2(BaseSpecWorker):
                     seq_lens_cpu[i] = req.kv.kv_allocated_len
                 draft_seq_lens_sum = int(seq_lens_cpu.sum())
 
+        num_tokens = bs * block_size
+        if enable_num_token_non_padded():
+            num_token_non_padded = self._num_token_non_padded_cache.get(num_tokens)
+            if num_token_non_padded is None:
+                num_token_non_padded = torch.full(
+                    (), num_tokens, dtype=torch.int32, device=device
+                )
+                self._num_token_non_padded_cache[num_tokens] = num_token_non_padded
+        else:
+            num_token_non_padded = None
+
         forward_batch = ForwardBatch(
             forward_mode=ForwardMode.TARGET_VERIFY,
             batch_size=bs,
@@ -2650,12 +2726,8 @@ class DFlashWorkerV2(BaseSpecWorker):
             spec_algorithm=SpeculativeAlgorithm.DFLASH,
             spec_info=self._draft_block_spec_info,
             capture_hidden_mode=CaptureHiddenMode.NULL,
-            num_token_non_padded=(
-                torch.full((), bs * block_size, dtype=torch.int32, device=device)
-                if enable_num_token_non_padded()
-                else None
-            ),
-            global_num_token_non_padded_cpu=bs * block_size,
+            num_token_non_padded=num_token_non_padded,
+            global_num_token_non_padded_cpu=num_tokens,
             can_run_decode_cuda_graph=batch.can_run_decode_cuda_graph,
         )
         # The draft block writes the whole window. A compact draft reads its
@@ -2811,6 +2883,27 @@ class DFlashWorkerV2(BaseSpecWorker):
         draft_tokens[:, 0].copy_(block_ids[:, 0])
         draft_tokens[:, 1:].copy_(draft_next)
 
+        if self._conversation_ngram is not None and self._selector_sample is None:
+            self._conversation_ngram.refine_draft_tokens(
+                draft_tokens=draft_tokens,
+                batch=batch,
+                bs=bs,
+            )
+
+        if self._prompt_lookup is not None and self._selector_sample is not None:
+            selector_candidate_ids, selector_q_rows = self._selector_sample
+            try:
+                selector_q_rows = self._prompt_lookup.propose(
+                    req_pool_indices=batch.req_pool_indices,
+                    seq_lens=prefix_lens,
+                    draft_tokens=draft_tokens,
+                    candidate_ids=selector_candidate_ids,
+                    q_rows=selector_q_rows,
+                )
+            except Exception as e:  # noqa: BLE001
+                self._disable_prompt_lookup("propose", e)
+            self._selector_sample = (selector_candidate_ids, selector_q_rows)
+
         # Must stay ahead of the target verify launch below.
         grammar_tree = (
             GrammarTree.from_linear_chain(draft_tokens) if batch.has_grammar else None
@@ -2840,9 +2933,17 @@ class DFlashWorkerV2(BaseSpecWorker):
         seq_lens_sum_backup = batch.seq_lens_sum
         if seq_lens_cpu_backup is not None:
             # Verify host bound = committed prefix + one verify block (matches draft).
-            verify_host_seq_lens = seq_lens_cpu_backup + block_size
-            batch.seq_lens_cpu = verify_host_seq_lens
-            batch.seq_lens_sum = int(verify_host_seq_lens.sum())
+            if not self.use_compact_draft_cache:
+                # Non-compact draft already computed `seq_lens_cpu_backup + block_size`
+                # and its sum into `seq_lens_cpu` / `draft_seq_lens_sum`.
+                batch.seq_lens_cpu = seq_lens_cpu
+                batch.seq_lens_sum = draft_seq_lens_sum
+            else:
+                assert self._verify_seq_lens_cpu_buf is not None
+                verify_host_seq_lens = self._verify_seq_lens_cpu_buf[:bs]
+                torch.add(seq_lens_cpu_backup, block_size, out=verify_host_seq_lens)
+                batch.seq_lens_cpu = verify_host_seq_lens
+                batch.seq_lens_sum = int(verify_host_seq_lens.sum())
         elif draft_input.nxt_kv_lens_cpu is not None:
             batch.seq_lens_cpu = draft_input.nxt_kv_lens_cpu
             batch.seq_lens_sum = int(draft_input.nxt_kv_lens_sum)
@@ -2934,6 +3035,25 @@ class DFlashWorkerV2(BaseSpecWorker):
             bs=bs,
             target_predict=target_predict,
         )
+
+        if self._prompt_lookup is not None:
+            try:
+                self._prompt_lookup.commit(
+                    req_pool_indices=batch.req_pool_indices,
+                    seq_lens=prefix_lens,
+                    draft_tokens=candidates,
+                    commit_lens=commit_lens,
+                )
+            except Exception as e:  # noqa: BLE001
+                self._disable_prompt_lookup("commit", e)
+
+        if self._conversation_ngram is not None:
+            self._conversation_ngram.record_accepted_tokens(
+                batch=batch,
+                out_tokens=out_tokens,
+                commit_lens=commit_lens,
+                bs=bs,
+            )
 
         sampling_mask_capture = SpeculativeSamplingMaskCapture.from_logits(
             sampling_info,

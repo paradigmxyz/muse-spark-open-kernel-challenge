@@ -493,7 +493,7 @@ class FlashAttentionBackend(AttentionBackend):
                 metadata.swa_page_table,
                 full_v2p=translator.space(IdSpaceKind.FULL).read_v2p,
                 swa_v2p=None if swa is None else swa.read_v2p,
-                zero_tail=True,
+                zero_tail=False,
             )
             return
         # Single-CG has no Python between steps, so one capturable kernel updates
@@ -806,7 +806,6 @@ class FlashAttentionBackend(AttentionBackend):
             torch.cumsum(forward_batch.extend_seq_lens[:bs], dim=0)
         )
         translating = self.kv_index_translator.is_translating
-        max_seq_len_k = int(forward_batch.seq_lens_cpu[:bs].max().item())
         if translating:
             # Unified pool: the plan's page table, physical page ids from this
             # iteration's v2p, copied into these capture-stable buffers.
@@ -819,23 +818,27 @@ class FlashAttentionBackend(AttentionBackend):
                     out=m.swa_page_table,
                     kind=IdSpaceKind.SLIDING_WINDOW,
                 )
-        elif max_seq_len_k > 0:
-            # Build the block table like the eager extend branch: take every
-            # page_size-th token slot from req_to_token and divide by page_size.
-            # Identity for page_size == 1 (strided is 0..max_seq_len_k-1, //1).
-            max_seq_pages = (max_seq_len_k + self.page_size - 1) // self.page_size
-            page_indices = self.req_to_token[
-                forward_batch.req_pool_indices[:bs, None],
-                self.full_cg_prefill_strided_indices[:max_seq_pages],
-            ]
-            m.page_table[:, :max_seq_pages].copy_(page_indices // self.page_size)
-            if self.use_sliding_window_kv_pool:
-                # SWA block table: translate the page-start full slots to their
-                # SWA cache locations, then reduce to SWA page indices.
-                swa_starts = self.token_to_kv_pool.translate_loc_from_full_to_swa(
-                    page_indices
-                )
-                m.swa_page_table[:, :max_seq_pages].copy_(swa_starts // self.page_size)
+        else:
+            max_seq_len_k = int(forward_batch.seq_lens_cpu[:bs].max().item())
+            if max_seq_len_k > 0:
+                # Build the block table like the eager extend branch: take every
+                # page_size-th token slot from req_to_token and divide by page_size.
+                # Identity for page_size == 1 (strided is 0..max_seq_len_k-1, //1).
+                max_seq_pages = (max_seq_len_k + self.page_size - 1) // self.page_size
+                page_indices = self.req_to_token[
+                    forward_batch.req_pool_indices[:bs, None],
+                    self.full_cg_prefill_strided_indices[:max_seq_pages],
+                ]
+                m.page_table[:, :max_seq_pages].copy_(page_indices // self.page_size)
+                if self.use_sliding_window_kv_pool:
+                    # SWA block table: translate the page-start full slots to their
+                    # SWA cache locations, then reduce to SWA page indices.
+                    swa_starts = self.token_to_kv_pool.translate_loc_from_full_to_swa(
+                        page_indices
+                    )
+                    m.swa_page_table[:, :max_seq_pages].copy_(
+                        swa_starts // self.page_size
+                    )
         if self.use_sliding_window_kv_pool and forward_batch.out_cache_loc is not None:
             # SWA write targets for the new tokens (KVWriteLoc.swa_loc), refilled
             # into the pointer-stable buffer and bound as a [:num_tokens] view.
@@ -1786,6 +1789,15 @@ class FlashAttentionBackend(AttentionBackend):
                     **kwargs,
                 )
             else:
+                if (
+                    self.fa_impl_ver == 4
+                    and not layer.is_cross_attention
+                    and not use_local_attn
+                    and not (is_swa_layer and metadata.swa_spec_metadata is not None)
+                    and not torch.cuda.is_current_stream_capturing()
+                    and metadata.max_seq_len_k > 0
+                ):
+                    kwargs["max_seqlen_k"] = metadata.max_seq_len_k
                 result = flash_attn_with_kvcache(
                     q=q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim),
                     k_cache=key_cache,
@@ -2281,6 +2293,12 @@ class FlashAttentionBackend(AttentionBackend):
                 ):
                     sched_meta = metadata.scheduler_metadata
                 if self._decode_uses_static_max_seqlen_k:
+                    kwargs["max_seqlen_k"] = metadata.max_seq_len_k
+                elif (
+                    self.fa_impl_ver == 4
+                    and not torch.cuda.is_current_stream_capturing()
+                    and metadata.max_seq_len_k > 0
+                ):
                     kwargs["max_seqlen_k"] = metadata.max_seq_len_k
                 result = flash_attn_with_kvcache(
                     q=q_reshaped,

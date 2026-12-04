@@ -316,6 +316,32 @@ def num_splits_heuristic_sm90_decode(total_mblocks, num_SMs, num_n_blocks, max_s
     ))
 
 
+def num_splits_heuristic_sm90_target_verify(
+    total_mblocks, num_SMs, num_n_blocks, max_splits
+):
+    """Specialized SplitKV heuristic for SM90 target verify (seqlen_q in [2, 8]).
+
+    Ensures all 132 SMs on H200 are saturated even at low batch sizes (B=1, 4),
+    while avoiding over-splitting overhead on short KV spans.
+    """
+    if num_n_blocks <= 2 or total_mblocks == 0:
+        return 1
+
+    # When query/head blocks already fill >= 1/4 of SMs (e.g. B=16, 32),
+    # short spans amortize poorly across split/combine launches.
+    if total_mblocks * 2 >= num_SMs - 8 and num_n_blocks <= 32:
+        return 1
+    if total_mblocks * 4 >= num_SMs - 8 and num_n_blocks <= 16:
+        return 1
+    if total_mblocks * 16 >= num_SMs - 8 and num_n_blocks <= 8:
+        return 1
+
+    splits = min(num_SMs // total_mblocks, max_splits, num_n_blocks)
+    if total_mblocks >= 8:
+        splits = min(splits, 8)
+    return max(1, splits)
+
+
 def _resolve_causal_local_window(
     causal, window_size_left, window_size_right, mask_mod=None
 ):
@@ -792,6 +818,23 @@ def _flash_attn_fwd(
                 sparse_block_size_q=sparse_q,
                 sparse_block_size_kv=sparse_block_size_kv,
             )
+            if (
+                arch_forward_config is None
+                and fwd_cfg.m_block_size == 192
+                and (sparse_q is None or sparse_q % 128 == 0)
+            ):
+                eff_max_seqlen_q = (
+                    max_seqlen_q
+                    if max_seqlen_q is not None
+                    else (seqlen_q if cu_seqlens_q is None else total_q)
+                )
+                if eff_max_seqlen_q * qhead_per_kvhead <= 128:
+                    fwd_cfg = FwdConfig(
+                        128,
+                        128,
+                        fwd_cfg.mma_pv_is_rs,
+                        fwd_cfg.intra_wg_overlap,
+                    )
     else:
         fwd_cfg = FwdConfig(
             tile_mn[0], tile_mn[1], fwd_cfg.mma_pv_is_rs, fwd_cfg.intra_wg_overlap
@@ -805,7 +848,11 @@ def _flash_attn_fwd(
     if max_seqlen_q is None:
         max_seqlen_q = seqlen_q if cu_seqlens_q is None else total_q
     if max_seqlen_k is None:
-        max_seqlen_k = seqlen_k
+        max_seqlen_k = (
+            min(seqlen_k, max_num_pages_per_seq * page_size)
+            if page_table is not None
+            else seqlen_k
+        )
     if cu_seqlens_k is None and seqused_k is None:
         min_seqlen_k = seqlen_k
     seqlen_q_packgqa = max_seqlen_q * qhead_per_kvhead
@@ -882,8 +929,11 @@ def _flash_attn_fwd(
         num_splits = arch_forward_plan.num_splits
     elif num_splits < 1:
         split_selector = num_splits_heuristic
-        if arch // 10 == 9 and max_seqlen_q == 1:
-            split_selector = num_splits_heuristic_sm90_decode
+        if arch // 10 == 9:
+            if max_seqlen_q == 1:
+                split_selector = num_splits_heuristic_sm90_decode
+            elif 2 <= max_seqlen_q <= 8:
+                split_selector = num_splits_heuristic_sm90_target_verify
         num_splits = split_selector(
             total_mblocks,
             num_SMs,

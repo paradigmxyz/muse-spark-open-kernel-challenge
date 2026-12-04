@@ -443,6 +443,41 @@ def _accumulate_decode_moment(
 _is_npu = is_npu()
 _is_hip = is_hip()
 
+# Fields _forward_isolation snapshots/restores. This is the union of every
+# ScheduleBatch field rebound mid-forward on any isolation path: DFlash
+# verify (dflash_info.py prepare_for_verify: input_ids, spec_info,
+# forward_mode, out_cache_loc_dsv4; dflash_worker_v2.py: out_cache_loc,
+# seq_lens_cpu/sum) incl. the mamba track rebuild
+# (prepare_mamba_track_for_verify), the EAGLE PP verify path
+# (eagle_prepare_for_verify: same set), and the sampling_info swap in this
+# function. Every other field is untouched mid-forward, so restoring only
+# these preserves behaviour while replacing the 99-field dict build.
+_ISOLATION_RESTORE_FIELDS = (
+    "forward_mode",
+    "input_ids",
+    "spec_info",
+    "out_cache_loc",
+    "out_cache_loc_dsv4",
+    "seq_lens_cpu",
+    "seq_lens_sum",
+    "sampling_info",
+    "mamba_track_mask",
+    "mamba_track_seqlens",
+    "mamba_track_indices",
+    "mamba_track_buffer_indices",
+    "mamba_prefill_track_mask_cpu",
+    "mamba_track_seqlens_cpu",
+    # Also rebound inside isolation on non-DFlash paths: EAGLE v2 PP
+    # tail-draft (eagle_worker_v2.py: seq_lens, relies on this revert),
+    # DSpark idle participation / verify planner (seq_lens,
+    # req_pool_indices, *spec_verify_tier_num_tokens), frozen-KV MTP
+    # (return_hidden_states).
+    "seq_lens",
+    "req_pool_indices",
+    "spec_verify_tier_num_tokens",
+    "global_spec_verify_tier_num_tokens",
+    "return_hidden_states",
+)
 
 class Scheduler(
     SchedulerDisaggregationDecodeMixin,
@@ -4584,10 +4619,11 @@ class Scheduler(
            runs on a single stream and doesn't allocate batch_record_buf, so it
            passes overlap=False.
         """
-        # 1. snapshot
+        # 1. snapshot (only the fields the forward can rebind; see
+        # _ISOLATION_RESTORE_FIELDS)
         snapshot_v2_full = not batch.spec_algorithm.is_none()
         sched_snapshot = (
-            {f.name: getattr(batch, f.name) for f in dataclasses.fields(batch)}
+            tuple(getattr(batch, name) for name in _ISOLATION_RESTORE_FIELDS)
             if snapshot_v2_full
             else None
         )
@@ -4605,7 +4641,9 @@ class Scheduler(
             yield
         finally:
             if snapshot_v2_full:
-                for name, value in sched_snapshot.items():
+                for name, value in zip(
+                    _ISOLATION_RESTORE_FIELDS, sched_snapshot
+                ):
                     setattr(batch, name, value)
             else:
                 batch.sampling_info = sched_sampling_info
