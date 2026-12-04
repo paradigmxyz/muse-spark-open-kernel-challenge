@@ -59,6 +59,16 @@ from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
 from sglang.srt.speculative.dflash_dp import gather_draft_embedding
 from sglang.srt.speculative.dflash_info import DFlashVerifyInput
 from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
+from sglang.srt.speculative.dflash_lookup import (
+    LookupSchedule,
+    MatchRing,
+    PromptLookupConfig,
+    PromptLookupTable,
+    host_token_ids,
+    is_fatal_error,
+    lookup_block,
+    point_mass_proposals,
+)
 from sglang.srt.speculative.dflash_utils import (
     _get_or_create_chain_verify_buffers,
     apply_dflash_simulated_acceptance,
@@ -615,6 +625,31 @@ class DFlashWorkerV2(BaseSpecWorker):
         self._new_seq_lens_bufs: List[torch.Tensor] = []
         self._target_logits_processor = self._defer_target_verify_gather()
 
+        # Proposes a request's block from its own history; see dflash_lookup.py.
+        self._prompt_lookup_config: Optional[PromptLookupConfig] = None
+        self._prompt_lookup: Optional[PromptLookupTable] = None
+        # Match lengths of the step before the previous one, which decide
+        # whether this step looks up (LookupSchedule).
+        self._prompt_lookup_matches: Optional[MatchRing] = None
+        self._prompt_lookup_schedule: Optional[LookupSchedule] = None
+        self._prompt_lookup_due = False
+        off_reason = self._prompt_lookup_off_reason()
+        if off_reason is None:
+            self._prompt_lookup_config = PromptLookupConfig.from_env()
+        if get_parallel().tp_rank == 0:
+            if off_reason is None:
+                cfg = self._prompt_lookup_config
+                logger.info(
+                    "DFLASH prompt lookup: on (a match of the last %d tokens of a "
+                    "request in its own history, at least %d tokens long for greedy "
+                    "and %d for sampled requests, proposes the draft block).",
+                    cfg.ncmp,
+                    cfg.min_match,
+                    cfg.min_match_sampled,
+                )
+            else:
+                logger.info("DFLASH prompt lookup: off (%s).", off_reason)
+
     def _defer_target_verify_gather(self) -> Optional[LogitsProcessor]:
         processors = [
             module
@@ -694,6 +729,10 @@ class DFlashWorkerV2(BaseSpecWorker):
             self.model_runner.attn_backend,
             "update_mamba_state_after_mtp_verify",
         )
+        if self._need_mamba_verify_commit and self._prompt_lookup_config is not None:
+            self._prompt_lookup_config = None
+            if get_parallel().tp_rank == 0:
+                logger.info("DFLASH prompt lookup: off (mamba verify commit).")
 
     def init_cuda_graphs(self):
         target_dp_enabled = get_parallel().attn_dp_enabled
@@ -2333,6 +2372,209 @@ class DFlashWorkerV2(BaseSpecWorker):
     ) -> DFlashDraftInputV2:
         return make_draft_input_v2(bonus_tokens=bonus_tokens, new_seq_lens=new_seq_lens)
 
+    def _prompt_lookup_off_reason(self) -> Optional[str]:
+        if not envs.SGLANG_DFLASH_PROMPT_LOOKUP.get():
+            return "SGLANG_DFLASH_PROMPT_LOOKUP=0"
+        if not is_cuda():
+            return "needs CUDA"
+        if get_parallel().attn_dp_enabled:
+            return "dp attention"
+        if getattr(get_parallel(), "pp_size", 1) > 1:
+            return "pipeline parallelism"
+        if self._is_domino or self.lilicorr is not None:
+            return "Domino and LiLiCorr drafts"
+        if self._block_verification:
+            return "block verification"
+        if SIMULATE_ACC_LEN > 0:
+            return "simulated acceptance"
+        if self.block_size < 2:
+            return "one-token blocks"
+        return None
+
+    def _prompt_lookup_off(self, what: str) -> None:
+        """Turns prompt lookup off for good after an error. Every rank does the
+        same: the error comes from the same host code on the same inputs."""
+        self._prompt_lookup_config = None
+        self._prompt_lookup = None
+        self._prompt_lookup_schedule = None
+        self._prompt_lookup_matches = None
+        if get_parallel().tp_rank == 0:
+            logger.warning(
+                "DFLASH prompt lookup turned off after an error while %s.",
+                what,
+                exc_info=True,
+            )
+
+    def _prompt_lookup_table(self) -> Optional[PromptLookupTable]:
+        """The token table, allocated at the first decode step. All TP ranks agree
+        on whether that worked before any of them uses it."""
+        if self._prompt_lookup is not None:
+            return self._prompt_lookup
+        rows, positions = self.model_runner.req_to_token_pool.req_to_token.shape
+        table = None
+        try:
+            table = PromptLookupTable(
+                rows=rows,
+                positions=positions,
+                max_bs=rows,
+                ncmp=self._prompt_lookup_config.ncmp,
+                device=self.device,
+            )
+            self._prompt_lookup_matches = MatchRing(rows, self.device)
+            self._prompt_lookup_schedule = LookupSchedule(
+                min(
+                    self._prompt_lookup_config.min_match,
+                    self._prompt_lookup_config.min_match_sampled,
+                )
+            )
+        except Exception:  # e.g. out of memory on this rank
+            table = None
+            logger.warning(
+                "DFLASH prompt lookup could not allocate its token table.",
+                exc_info=True,
+            )
+        ok = torch.tensor([int(table is not None)], dtype=torch.int32)
+        group = get_dp_tp_group()
+        if group.world_size > 1:
+            torch.distributed.all_reduce(
+                ok, op=torch.distributed.ReduceOp.MIN, group=group.cpu_group
+            )
+        if not ok.item():
+            self._prompt_lookup_config = None
+            if get_parallel().tp_rank == 0:
+                logger.warning("DFLASH prompt lookup: off (no token table).")
+            return None
+        self._prompt_lookup = table
+        if get_parallel().tp_rank == 0:
+            logger.info(
+                "DFLASH prompt lookup: token table of %d rows x %d positions, %.1f MiB.",
+                rows,
+                positions,
+                table.nbytes / (1 << 20),
+            )
+        return table
+
+    def _prompt_lookup_begin(
+        self, batch: ScheduleBatch, draft_input, prefix_lens: torch.Tensor
+    ) -> Optional[PromptLookupTable]:
+        """Brings the batch's rows of the token table up to this step's bonus
+        tokens, at position prefix_lens. None when prompt lookup is off."""
+        if self._prompt_lookup_config is None:
+            return None
+        table = self._prompt_lookup_table()
+        if table is None:
+            return None
+        try:
+            for req in batch.reqs:
+                row = req.kv.req_pool_idx
+                if table.owner.get(row) != req.rid:
+                    # Positions follow the KV: the (padded) prompt, then output.
+                    table.fill(
+                        row, host_token_ids((req.origin_input_ids, req.output_ids))
+                    )
+                    table.owner[row] = req.rid
+            table.write_last(
+                batch.req_pool_indices, prefix_lens, draft_input.bonus_tokens
+            )
+            self._prompt_lookup_due = self._prompt_lookup_schedule.next_step(
+                self._prompt_lookup_matches.take()
+            )
+        except Exception as exc:
+            if is_fatal_error(exc):
+                raise
+            self._prompt_lookup_off("updating the token table")
+            return None
+        return table
+
+    def _prompt_lookup_propose(
+        self,
+        table: PromptLookupTable,
+        batch: ScheduleBatch,
+        draft_input,
+        prefix_lens: torch.Tensor,
+        draft_tokens: torch.Tensor,
+    ) -> None:
+        """Replaces the draft block of the requests whose last tokens repeat
+        earlier ones with the tokens that followed them.
+
+        Verification is unchanged. Under sampling the replaced rows of the
+        drafter's q become point masses, so the speculative sampling accept takes
+        each looked-up token with its target probability and otherwise samples
+        the target distribution without it: still exact."""
+        sampling_info = batch.sampling_info
+        if (
+            batch.has_grammar
+            or batch.return_logprob
+            or self._need_mamba_verify_commit
+            or (
+                sampling_info is not None
+                and (
+                    sampling_info.has_custom_logit_processor
+                    or sampling_info.sampling_mask_batch_indices is not None
+                )
+            )
+        ):
+            return
+        if not self._prompt_lookup_due:
+            return
+        try:
+            block, use, match = lookup_block(
+                table,
+                rows=batch.req_pool_indices,
+                last=prefix_lens,
+                span=self._prompt_lookup_span(batch, draft_input),
+                drafts=draft_tokens[:, 1:],
+                greedy=resolve_greedy_mask(
+                    bs=draft_tokens.shape[0],
+                    sampling_info=sampling_info,
+                    device=self.device,
+                ),
+                config=self._prompt_lookup_config,
+                vocab_size=int(self.model_runner.model_config.vocab_size),
+            )
+            selector_sample = self._selector_sample
+            if selector_sample is not None:
+                selector_sample = point_mass_proposals(*selector_sample, use, block)
+            self._prompt_lookup_matches.push(match, [req.rid for req in batch.reqs])
+        except Exception as exc:
+            if is_fatal_error(exc):
+                raise
+            self._prompt_lookup_off("proposing a block")
+            return
+        draft_tokens[:, 1:].copy_(block)
+        self._selector_sample = selector_sample
+
+    @staticmethod
+    def _prompt_lookup_span(batch: ScheduleBatch, draft_input) -> int:
+        """A host bound on prefix_lens + 1 over the batch, without a device sync."""
+        bounds = []
+        if batch.seq_lens_cpu is not None:
+            bounds.append(int(batch.seq_lens_cpu.max()) + 1)
+        if draft_input.nxt_kv_lens_cpu is not None:
+            # Committed length plus the in-flight reservation.
+            bounds.append(int(draft_input.nxt_kv_lens_cpu.max()))
+        if not bounds:
+            bounds.append(max(req.kv.kv_allocated_len for req in batch.reqs))
+        return max(bounds)
+
+    def _prompt_lookup_end(
+        self,
+        batch: ScheduleBatch,
+        prefix_lens: torch.Tensor,
+        out_tokens: torch.Tensor,
+    ) -> None:
+        """Records the step's committed tokens after position prefix_lens."""
+        if self._prompt_lookup is None:
+            return
+        try:
+            self._prompt_lookup.write_after(
+                batch.req_pool_indices, prefix_lens, out_tokens
+            )
+        except Exception as exc:
+            if is_fatal_error(exc):
+                raise
+            self._prompt_lookup_off("recording committed tokens")
+
     def forward_batch_generation(
         self,
         batch: ScheduleBatch,
@@ -2343,6 +2585,10 @@ class DFlashWorkerV2(BaseSpecWorker):
         self._validate_phase1_sampling_support(batch)
 
         if batch.forward_mode.is_extend() or batch.is_extend_in_batch:
+            if self._prompt_lookup is not None:
+                # Prefill may rewrite or reassign these rows; refill at decode.
+                for req in batch.reqs:
+                    self._prompt_lookup.owner.pop(req.kv.req_pool_idx, None)
             self._wait_for_fused_hicache_load(batch)
             # Target prefill: capture DFlash aux hidden states for prompt tokens.
             batch_output = self.target_worker.forward_batch_generation(
@@ -2568,6 +2814,8 @@ class DFlashWorkerV2(BaseSpecWorker):
                 device=device,
             )
             verify_out_cache_loc_2d.copy_(verify_out_cache_loc.view(bs, block_size))
+
+        prompt_lookup = self._prompt_lookup_begin(batch, draft_input, prefix_lens)
 
         if self._full_embed_gpu is not None:
             # A borrowed embedding may use target-wide collectives, while
@@ -2810,6 +3058,10 @@ class DFlashWorkerV2(BaseSpecWorker):
         draft_tokens = self._draft_block_tokens_buf[:bs]
         draft_tokens[:, 0].copy_(block_ids[:, 0])
         draft_tokens[:, 1:].copy_(draft_next)
+        if prompt_lookup is not None:
+            self._prompt_lookup_propose(
+                prompt_lookup, batch, draft_input, prefix_lens, draft_tokens
+            )
 
         # Must stay ahead of the target verify launch below.
         grammar_tree = (
@@ -2934,6 +3186,8 @@ class DFlashWorkerV2(BaseSpecWorker):
             bs=bs,
             target_predict=target_predict,
         )
+        if prompt_lookup is not None:
+            self._prompt_lookup_end(batch, prefix_lens, out_tokens)
 
         sampling_mask_capture = SpeculativeSamplingMaskCapture.from_logits(
             sampling_info,

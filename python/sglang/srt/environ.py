@@ -1475,6 +1475,17 @@ class Envs:
     SGLANG_OPT_DEEPGEMM_MEGA_GATE = EnvBool(False)
 
     # ===================================================================
+    # Muse Spark fused NVFP4 MoE (layers/muse_spark/muse_spark_fused_nvfp4_moe.py)
+    # ===================================================================
+    # With the Marlin MoE runner on Hopper, run the routed experts of the
+    # NVFP4 layers the fused W4A16 kernel supports with that kernel, which
+    # replaces Marlin's copy of the experts.
+    SGLANG_MUSE_FUSED_NVFP4_MOE = EnvBool(True)
+    # Batches of at least this many tokens use the large-batch fused kernel;
+    # 0 disables it.
+    SGLANG_MUSE_FUSED_NVFP4_MOE_PREFILL_TOKENS = EnvInt(2048)
+
+    # ===================================================================
     # Top-k kernels
     # ===================================================================
     SGLANG_OPT_USE_FUSED_HASH_TOPK = EnvBool(True)
@@ -1567,6 +1578,14 @@ class Envs:
     SGLANG_OPT_FUSED_KDA_VERIFY = EnvBool(False)
     # A/B: keep the DFLASH draft greedy head eager (not folded in-graph).
     SGLANG_DFLASH_EAGER_DRAFT_SAMPLER = EnvBool(False)
+    # DFLASH prompt lookup (speculative/dflash_lookup.py): when a request's
+    # last tokens repeat earlier ones of its own, the tokens that followed them
+    # replace the draft block. Compare depth, and the match needed by greedy
+    # and by sampled requests.
+    SGLANG_DFLASH_PROMPT_LOOKUP = EnvBool(True)
+    SGLANG_DFLASH_PROMPT_LOOKUP_NCMP = EnvInt(16)
+    SGLANG_DFLASH_PROMPT_LOOKUP_MIN_MATCH = EnvInt(8)
+    SGLANG_DFLASH_PROMPT_LOOKUP_MIN_MATCH_SAMPLED = EnvInt(16)
     SGLANG_ENABLE_LILICORR_SAMPLING = EnvBool(False)
     SGLANG_LILICORR_REQUIRE_SAMPLING = EnvBool(False)
     SGLANG_RAGGED_VERIFY_MODE = EnvStr("static")
