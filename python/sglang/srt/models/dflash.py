@@ -13,6 +13,7 @@ import torch.nn.functional as F
 from torch import nn
 
 from sglang.kernels.ops.speculative.dflash import selector_walk_triton
+from sglang.kernels.ops.speculative.dflash_candidate_pack import compact_candidate_topk
 from sglang.kernels.ops.speculative.lilicorr import lilicorr_topk_lse
 from sglang.srt.configs.draft_parallel import DraftParallelSpec, DraftTPExecution
 from sglang.srt.configs.laguna import normalize_gating
@@ -127,7 +128,8 @@ def candidate_topk(
             "DFlash candidate top-k requires a dense FP16/BF16/FP32 target lm_head "
             "or a supported lm_head.quant_method."
         )
-    tp = get_parallel().tp_size == 1
+    parallel = get_parallel()
+    tp = parallel.tp_size == 1
     num_org = (
         int(lm_head.org_vocab_size)
         if tp
@@ -143,15 +145,33 @@ def candidate_topk(
         vals, ids = _radix_topk(logits, k)
     if tp:
         return ids.long(), vals, lse
-    global_ids = ids.long() + int(lm_head.shard_indices.org_vocab_start_index)
-    gathered_vals = tensor_model_parallel_all_gather(vals.float(), dim=-1)
-    gathered_ids = tensor_model_parallel_all_gather(global_ids, dim=-1)
-    top_vals, sel = torch.topk(gathered_vals, k, dim=-1)
+    org_vocab_start = int(lm_head.shard_indices.org_vocab_start_index)
+    compact = compact_candidate_topk(
+        vals,
+        ids,
+        k=k,
+        num_org=num_org,
+        org_vocab_size=int(getattr(lm_head, "org_vocab_size", -1)),
+        org_vocab_start=org_vocab_start,
+        tp_size=parallel.tp_size,
+        tp_rank=int(getattr(parallel, "tp_rank", -1)),
+        all_gather=tensor_model_parallel_all_gather,
+    )
+    if compact is None:
+        global_ids = ids.long() + org_vocab_start
+        # Retain the leader's single two-FP32-plane gather outside the compact gate.
+        packed = torch.stack((vals.float(), global_ids.float()), dim=0)
+        gathered = tensor_model_parallel_all_gather(packed, dim=-1)
+        gathered_vals, gathered_ids = gathered[0], gathered[1]
+        top_vals, sel = torch.topk(gathered_vals, k, dim=-1)
+        selected_ids = torch.gather(gathered_ids, -1, sel).long()
+    else:
+        selected_ids, top_vals = compact
     if lse is not None:
         lse = torch.logsumexp(
             tensor_model_parallel_all_gather(lse.unsqueeze(-1), dim=-1), dim=-1
         )
-    return torch.gather(gathered_ids, -1, sel).long(), top_vals, lse
+    return selected_ids, top_vals, lse
 
 
 def _get_dflash_attention_type(config, *, default: AttentionType) -> AttentionType:

@@ -25,6 +25,7 @@ the kernel captured in the graph dereferences its row at replay time.
 """
 
 import logging
+import os
 from contextlib import contextmanager
 from typing import List, NamedTuple, Optional, Tuple
 
@@ -122,7 +123,9 @@ class CustomAllReduceV2:
         :param max_size: direction-agnostic memory cap. Each workspace is
                          sized to what the tuned config wants, clipped to
                          this bound. Defaults to
-                         ``SGLANG_CUSTOM_ALL_REDUCE_V2_MAX_SIZE_KB`` (16 MB).
+                         ``SGLANG_CUSTOM_ALL_REDUCE_V2_MAX_SIZE_KB`` (16 MB),
+                         raised to the tuned pull extent when
+                         ``SGLANG_ENABLE_MUSE_SPARK_LARGE_PREFILL_AR`` is on.
         :param max_pull_size: explicit pull buffer size; overrides both
                               the tuned size and ``max_size``. ``0`` builds a
                               push-only instance.
@@ -144,6 +147,16 @@ class CustomAllReduceV2:
         self.rank = dist.get_rank(group=self.group)
         self.world_size = dist.get_world_size(group=self.group)
         base_config = get_all_reduce_config(self.world_size)
+        if (
+            envs.SGLANG_ENABLE_MUSE_SPARK_LARGE_PREFILL_AR.get()
+            and max_size == _DEFAULT_MAX_SIZE
+            and "SGLANG_CUSTOM_ALL_REDUCE_V2_MAX_SIZE_KB" not in os.environ
+            and max_pull_size is None
+            and max_push_size is None
+            and max_pull_blocks is None
+            and max_push_blocks is None
+        ):
+            max_size = max(max_size, base_config.max_pull_bytes)
         if max_pull_size is None:
             max_pull_size = min(base_config.max_pull_bytes, max_size)
         if max_push_size is None:
@@ -393,7 +406,11 @@ class CustomAllReduceV2:
         if nbytes <= heuristic.one_shot_pull_threshold:
             return AllReduceConfig(AllReduceAlgo.ONE_SHOT_PULL, use_graph=can_use_graph)
         if can_use_multicast and heuristic.mc.contains(nbytes):
-            return AllReduceConfig(AllReduceAlgo.TWO_SHOT_PULL, use_multicast=True)
+            return AllReduceConfig(
+                AllReduceAlgo.TWO_SHOT_PULL,
+                use_graph=can_use_graph,
+                use_multicast=True,
+            )
         if nbytes <= heuristic.two_shot_pull_threshold:
             return AllReduceConfig(AllReduceAlgo.TWO_SHOT_PULL, use_graph=can_use_graph)
         return None

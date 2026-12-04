@@ -136,6 +136,7 @@ _run_direct_dense = None
 _warp_splitk_tactic = None
 _run_warp_splitk_dense = None
 _enable_bf16_splitk_gemm = False
+_enable_okc_warp_splitk = False
 
 # GB300 TP16 tactics measured under CUDA graph replay with PDL and cold weights.
 # Unlisted shapes, including M=64, retain the existing TGV/cuBLAS path.
@@ -269,6 +270,23 @@ _BF16_WARP_SPLITK_TUNED_TACTICS = {
     (32, 1024, 4096): (16, 16, 256, 10, 2),
 }
 
+_OKC_WARP_SPLITK_TUNED_TACTICS = {
+    (8, 2304, 8192): (32, 8, 256, 7, 1),
+    (16, 2304, 8192): (32, 16, 256, 9, 2),
+    (24, 2304, 8192): (32, 32, 256, 6, 2),
+    (32, 2304, 8192): (32, 32, 256, 6, 2),
+    (8, 8192, 1024): (32, 8, 128, 4, 1),
+    (16, 8192, 1024): (32, 16, 128, 4, 1),
+    (32, 8192, 1024): (32, 32, 128, 4, 2),
+    (8, 512, 8192): (16, 8, 256, 16, 2),
+    (16, 512, 8192): (16, 8, 256, 16, 2),
+    (24, 512, 8192): (16, 16, 256, 13, 2),
+    (32, 512, 8192): (16, 16, 256, 11, 2),
+    (8, 1024, 4096): (16, 8, 256, 16, 2),
+    (16, 1024, 4096): (16, 8, 256, 16, 2),
+    (24, 1024, 4096): (16, 16, 256, 13, 2),
+    (32, 1024, 4096): (32, 16, 256, 7, 1),
+}
 
 def use_bf16_splitk_gemm(m: int, n: int, k: int) -> bool:
     key = (m, n, k)
@@ -290,11 +308,31 @@ def precompile_splitk_tactics() -> bool:
     return True
 
 
+def precompile_okc_warp_splitk_tactics() -> bool:
+    if not _enable_okc_warp_splitk:
+        return False
+    device = torch.cuda.current_device()
+    for (m, n, k), tactic in _OKC_WARP_SPLITK_TUNED_TACTICS.items():
+        x = torch.zeros(m, k, dtype=torch.bfloat16, device=device)
+        weight = torch.zeros(n, k, dtype=torch.bfloat16, device=device)
+        out = torch.empty(m, n, dtype=torch.bfloat16, device=device)
+        _run_warp_splitk_dense(x, weight.T, out, False, _warp_splitk_tactic(*tactic))
+    torch.cuda.synchronize()
+    return True
 def should_enable_bf16_splitk_gemm(backend: Bf16GemmBackend) -> bool:
     """Return whether the optional Split-K path should be initialized."""
     return backend.is_cutedsl() and envs.SGLANG_ENABLE_BF16_SPLITK_GEMM.get()
 
 
+def should_enable_okc_warp_splitk(backend: Bf16GemmBackend) -> bool:
+    import os
+    if not _is_cuda or not backend.is_auto():
+        return False
+    if get_exec().deterministic.enable_deterministic_inference:
+        return False
+    if os.environ.get("SGLANG_OKC_WARP_SPLITK", "1") == "0":
+        return False
+    return torch.cuda.get_device_capability() == (9, 0)
 def initialize_bf16_gemm_config() -> None:
     global _BF16_GEMM_BACKEND
     global _cutedsl_bf16_gemm, _use_cutedsl_bf16_gemm
@@ -305,6 +343,7 @@ def initialize_bf16_gemm_config() -> None:
     global _run_direct_dense
     global _warp_splitk_tactic, _run_warp_splitk_dense
     global _enable_bf16_splitk_gemm
+    global _enable_okc_warp_splitk
 
     backend_str = get_exec().kernel.bf16_gemm_backend
     if backend_str == "auto" and get_platform().is_sm100:
@@ -372,6 +411,21 @@ def initialize_bf16_gemm_config() -> None:
         _run_warp_splitk_dense = run_warp_splitk_dense
         _enable_bf16_splitk_gemm = True
 
+    _enable_okc_warp_splitk = False
+    if should_enable_okc_warp_splitk(backend):
+        try:
+            from flashinfer.gemm.kernels.dense_bf16_gemm_warp_splitk import (
+                WarpSplitKTactic,
+                run_warp_splitk_dense,
+            )
+        except ImportError:
+            logger.warning(
+                "flashinfer warp-split-K BF16 GEMM unavailable; staying on cuBLAS"
+            )
+        else:
+            _warp_splitk_tactic = WarpSplitKTactic
+            _run_warp_splitk_dense = run_warp_splitk_dense
+            _enable_okc_warp_splitk = True
     _BF16_GEMM_BACKEND = backend
 
 
@@ -418,6 +472,27 @@ def _bf16_splitk_gemm(
     return out.view(*x.shape[:-1], weight.shape[0])
 
 
+def use_okc_warp_splitk(x: torch.Tensor, weight: torch.Tensor, m: int) -> bool:
+    if (m, weight.shape[0], weight.shape[1]) not in _OKC_WARP_SPLITK_TUNED_TACTICS:
+        return False
+    return (
+        x.dtype == torch.bfloat16
+        and weight.dtype == torch.bfloat16
+        and x.is_contiguous()
+        and weight.is_contiguous()
+        and x.data_ptr() % 32 == 0
+        and weight.data_ptr() % 32 == 0
+    )
+def _okc_warp_splitk_gemm(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    x_2d = x.view(-1, x.shape[-1])
+    out = torch.empty((x_2d.shape[0], weight.shape[0]), dtype=x.dtype, device=x.device)
+    tactic = _warp_splitk_tactic(
+        *_OKC_WARP_SPLITK_TUNED_TACTICS[
+            (x_2d.shape[0], weight.shape[0], weight.shape[1])
+        ]
+    )
+    _run_warp_splitk_dense(x_2d, weight.T, out, False, tactic)
+    return out.view(*x.shape[:-1], weight.shape[0])
 def _bf16_gemm_dispatch_impl(
     x: torch.Tensor,
     weight: torch.Tensor,
@@ -449,6 +524,12 @@ def _bf16_gemm_dispatch_impl(
         output = _cutedsl_bf16_gemm(x.view(-1, x.shape[-1]), weight, bias).view(
             *x.shape[:-1], -1
         )
+    elif (
+        _enable_okc_warp_splitk
+        and bias is None
+        and use_okc_warp_splitk(x, weight, m)
+    ):
+        output = _okc_warp_splitk_gemm(x, weight)
     elif addend is not None:
         # cuBLAS folds the addend in through the GEMM beta input;
         # a bias would need a third operand, so callers must exclude it.
@@ -595,7 +676,11 @@ class UnquantizedLinearMethod(LinearMethodBase):
             return tgemm.mm(x, layer.weight, bias, otype=x.dtype)
 
         elif (
-            (get_bf16_gemm_backend().is_cutedsl() or get_bf16_gemm_backend().is_gemv())
+            (
+                get_bf16_gemm_backend().is_cutedsl()
+                or get_bf16_gemm_backend().is_gemv()
+                or _enable_okc_warp_splitk
+            )
             and x.is_cuda
             and x.dtype == torch.bfloat16
             and layer.weight.dtype == torch.bfloat16

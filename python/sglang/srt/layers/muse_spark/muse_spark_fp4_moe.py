@@ -29,6 +29,7 @@ from sglang.kernels.ops.layernorm.muse_spark_rmsnorm_nvfp4_quant import (
 from sglang.kernels.ops.moe.muse_spark_post_expert_finalize_triton import (
     fused_post_expert_norm_weighted_sum,
 )
+from sglang.kernels.ops.moe import okc_persistent_moe
 from sglang.srt.layers.moe import MoeRunnerBackend, get_moe_runner_backend
 from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
 from sglang.srt.layers.muse_spark.muse_spark_nvfp4_moe import (
@@ -517,6 +518,40 @@ class MuseSpark1xFp4Experts(nn.Module):
             has_inactive_prefix_count=expert_map is None,
         ).view(num_tokens, topk, size_k), local_topk_ids
 
+    def _forward_okc_persistent(
+        self,
+        hidden_states: torch.Tensor,
+        topk_scores: torch.Tensor,
+        topk_ids: torch.Tensor,
+        post_expert_norm: nn.Module,
+        packed: dict,
+    ) -> torch.Tensor:
+        if self._post_expert_norm is not post_expert_norm:
+            self.set_post_expert_norm(post_expert_norm)
+            self._okc_norm_w = None
+        if getattr(self, "_okc_norm_w", None) is None:
+            if (
+                self._post_expert_norm_weight is None
+                or not self._post_expert_norm_weight_first
+                or self._post_expert_norm_eps != okc_persistent_moe.NORM_EPS
+            ):
+                raise ValueError(
+                    "okc_persistent_moe fuses the weight-first post-expert RMSNorm "
+                    f"with eps {okc_persistent_moe.NORM_EPS}; this layer has "
+                    f"weight_first={self._post_expert_norm_weight_first}, "
+                    f"eps={self._post_expert_norm_eps}. Set SGLANG_OKC_PERSISTENT_MOE=0."
+                )
+            self._okc_norm_w = okc_persistent_moe.norm_weight_offset(
+                self._post_expert_norm_weight
+            )
+        return okc_persistent_moe.moe(
+            hidden_states.to(torch.bfloat16),
+            topk_ids,
+            topk_scores,
+            packed,
+            self._okc_norm_w,
+            self.local_expert_offset,
+        ).to(hidden_states.dtype)
     def _forward_marlin(
         self,
         hidden_states: torch.Tensor,
@@ -538,6 +573,11 @@ class MuseSpark1xFp4Experts(nn.Module):
             )
         if pre_expert_norm is not None:
             hidden_states = pre_expert_norm(hidden_states)
+        okc_packed = getattr(self, "okc_moe_packed", None)
+        if okc_packed is not None:
+            return self._forward_okc_persistent(
+                hidden_states, topk_scores, topk_ids, post_expert_norm, okc_packed
+            )
         expert_outputs, local_topk_ids = self._marlin_expert_outputs(
             hidden_states, topk_scores, topk_ids
         )

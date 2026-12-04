@@ -6,6 +6,66 @@ import triton.language as tl
 
 
 @triton.jit
+def _dflash_pack_greedy_kernel(values_ptr, ids_ptr, out_ptr, n, BLOCK: tl.constexpr):
+    offs = tl.arange(0, BLOCK)
+    mask = offs < n
+    values = tl.load(values_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+    ids = tl.load(ids_ptr + offs, mask=mask, other=0).to(tl.float32)
+    tl.store(out_ptr + offs, values, mask=mask)
+    tl.store(out_ptr + n + offs, ids, mask=mask)
+
+
+@triton.jit
+def _dflash_select_packed_greedy_kernel(
+    gathered_ptr, out_ptr, n, TP: tl.constexpr, BLOCK: tl.constexpr
+):
+    offs = tl.arange(0, BLOCK)
+    mask = offs < n
+    best_value = tl.load(gathered_ptr + offs, mask=mask, other=-float("inf"))
+    best_rank = tl.zeros((BLOCK,), dtype=tl.int32)
+    for rank in tl.static_range(1, TP):
+        value = tl.load(
+            gathered_ptr + rank * 2 * n + offs, mask=mask, other=-float("inf")
+        )
+        # Match torch.argmax: first maximum wins, and a NaN is a maximum.
+        better = (value > best_value) | ((value != value) & (best_value == best_value))
+        best_value = tl.where(better, value, best_value)
+        best_rank = tl.where(better, rank, best_rank)
+    selected = tl.load(
+        gathered_ptr + best_rank * 2 * n + n + offs, mask=mask, other=0.0
+    )
+    tl.store(out_ptr + offs, selected.to(tl.int64), mask=mask)
+
+
+def _pack_dflash_greedy_candidates_unchecked(
+    values: torch.Tensor, ids: torch.Tensor, out: torch.Tensor
+) -> None:
+    n = values.numel()
+    _dflash_pack_greedy_kernel[(1,)](
+        values,
+        ids,
+        out,
+        n,
+        BLOCK=triton.next_power_of_2(n),
+        num_warps=1,
+    )
+
+
+def _select_packed_dflash_greedy_unchecked(
+    gathered: torch.Tensor, out: torch.Tensor, tp_size: int
+) -> None:
+    n = out.numel()
+    _dflash_select_packed_greedy_kernel[(1,)](
+        gathered,
+        out,
+        n,
+        TP=tp_size,
+        BLOCK=triton.next_power_of_2(n),
+        num_warps=1,
+    )
+
+
+@triton.jit
 def _dflash_accept_bonus_contig_kernel(
     candidates_ptr,
     target_top1_ptr,

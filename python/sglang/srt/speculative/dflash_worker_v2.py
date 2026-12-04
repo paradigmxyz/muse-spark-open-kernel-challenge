@@ -11,8 +11,10 @@ from sglang.kernels.ops.speculative.cache_locs import (
 )
 from sglang.kernels.ops.speculative.dflash import (
     _compute_dflash_accept_bonus_triton_unchecked,
+    _pack_dflash_greedy_candidates_unchecked,
     _prepare_dflash_draft_block_unchecked,
     compute_dflash_correct_drafts_and_bonus,
+    _select_packed_dflash_greedy_unchecked,
 )
 from sglang.kernels.ops.speculative.dspark.dspark_accept import (
     accept_sampling,
@@ -111,6 +113,8 @@ from sglang.srt.speculative.spec_utils import (
 from sglang.srt.utils import async_h2d, is_cuda, is_hip, is_npu, is_xpu
 
 _is_npu = is_npu()
+_PACKED_GREEDY_ENABLED = os.environ.get("SGLANG_OKC_DFLASH_PACKED_GREEDY", "1") != "0"
+_FP32_EXACT_ID_LIMIT = 1 << 24
 
 
 if TYPE_CHECKING:
@@ -153,6 +157,15 @@ class _DflashDraftSampler:
         self.org_vocab_start = int(org_vocab_start)
         self.tp_group = tp_group
         self.tp_size = int(tp_group.world_size) if tp_group is not None else 1
+        self._packed_greedy = (
+            _PACKED_GREEDY_ENABLED
+            and self.tp_size > 1
+            and weight.is_cuda
+            and weight.dtype in (torch.bfloat16, torch.float16, torch.float32)
+            and 0 <= org_vocab_start
+            and 0 < num_org
+            and org_vocab_start + num_org <= _FP32_EXACT_ID_LIMIT
+        )
         max_tokens = int(max_bs) * (self.block_size - 1)
         device = weight.device
         self.out = torch.empty((max_tokens,), dtype=torch.int64, device=device)
@@ -176,6 +189,15 @@ class _DflashDraftSampler:
             self.selected_ids = torch.empty(
                 (1, max_tokens), dtype=torch.int64, device=device
             )
+            if self._packed_greedy:
+                self.local_packed = torch.empty(
+                    (2 * max_tokens,), dtype=torch.float32, device=device
+                )
+                self.gathered_packed = torch.empty(
+                    (self.tp_size * 2 * max_tokens,),
+                    dtype=torch.float32,
+                    device=device,
+                )
 
     def __call__(self, hidden_states, input_ids=None):
         # draft tokens are block positions 1: (pos 0 is the seeded bonus token)
@@ -198,6 +220,15 @@ class _DflashDraftSampler:
         torch.max(logits, dim=-1, out=(local_max, local_arg))
         if self.org_vocab_start:
             local_arg.add_(self.org_vocab_start)
+        if self._packed_greedy:
+            local_packed = self.local_packed[: 2 * n]
+            gathered_packed = self.gathered_packed[: self.tp_size * 2 * n]
+            _pack_dflash_greedy_candidates_unchecked(local_max, local_arg, local_packed)
+            self.tp_group.all_gather_into_tensor(gathered_packed, local_packed)
+            _select_packed_dflash_greedy_unchecked(
+                gathered_packed, self.out[:n], self.tp_size
+            )
+            return
         gathered_max = self.gathered_max[: self.tp_size * n]
         gathered_ids = self.gathered_ids[: self.tp_size * n]
         self.tp_group.all_gather_into_tensor(gathered_max, local_max)
@@ -573,7 +604,7 @@ class DFlashWorkerV2(BaseSpecWorker):
             None  # [cap_bs, block_size]
         )
         self._draft_block_tokens_buf: Optional[torch.Tensor] = (
-            None  # [cap_bs, block_size]
+            None  # Alias of ids; [cap_bs, block_size]
         )
         self._draft_verify_out_cache_loc_buf: Optional[torch.Tensor] = (
             None  # [cap_bs, block_size]
@@ -587,6 +618,9 @@ class DFlashWorkerV2(BaseSpecWorker):
         self._draft_greedy_gathered_max_buf: Optional[torch.Tensor] = None
         self._draft_greedy_gathered_ids_buf: Optional[torch.Tensor] = None
         self._draft_greedy_gather_cap: int = 0
+        self._dg_local_buf: Optional[torch.Tensor] = None
+        self._dg_gathered_buf: Optional[torch.Tensor] = None
+        self._draft_greedy_packed_cap: int = 0
         self._draft_greedy_local_max_buf: Optional[torch.Tensor] = None
         self._draft_greedy_local_arg_buf: Optional[torch.Tensor] = None
         self._draft_greedy_local_cap: int = 0
@@ -1108,9 +1142,7 @@ class DFlashWorkerV2(BaseSpecWorker):
         self._draft_block_positions_buf = torch.empty(
             (new_cap, block_size), dtype=torch.int64, device=device
         )
-        self._draft_block_tokens_buf = torch.empty(
-            (new_cap, block_size), dtype=torch.long, device=device
-        )
+        self._draft_block_tokens_buf = self._draft_block_ids_buf
         self._draft_verify_out_cache_loc_buf = torch.empty(
             (new_cap, block_size), dtype=torch.int64, device=device
         )
@@ -1648,6 +1680,15 @@ class DFlashWorkerV2(BaseSpecWorker):
         num_added = int(shard.num_added_elements)
         org_vocab_start = int(shard.org_vocab_start_index)
         added_vocab_start = int(shard.added_vocab_start_index)
+        packed_ids_exact = (
+            org_vocab_start >= 0
+            and added_vocab_start >= 0
+            and num_org + num_added > 0
+            and (num_org == 0 or org_vocab_start + num_org <= _FP32_EXACT_ID_LIMIT)
+            and (
+                num_added == 0 or added_vocab_start + num_added <= _FP32_EXACT_ID_LIMIT
+            )
+        )
 
         def _ensure_local_reduce_buffers(
             chunk_len: int,
@@ -1753,6 +1794,43 @@ class DFlashWorkerV2(BaseSpecWorker):
 
             if tp_size == 1:
                 out_tokens[start:end] = global_ids.to(torch.long)
+                continue
+
+            use_packed_greedy = (
+                _PACKED_GREEDY_ENABLED
+                and packed_ids_exact
+                and hs.is_cuda
+                and local_max.dtype in (torch.bfloat16, torch.float16, torch.float32)
+                and local_max.is_contiguous()
+                and global_ids.is_contiguous()
+            )
+            if use_packed_greedy:
+                chunk_cap = int(chunk_size)
+                if (
+                    self._draft_greedy_packed_cap < 2 * chunk_len
+                    or self._dg_local_buf is None
+                    or self._dg_gathered_buf is None
+                    or self._dg_local_buf.device != hs.device
+                ):
+                    cap = 2 * chunk_cap
+                    self._dg_local_buf = torch.empty(
+                        (cap,), dtype=torch.float32, device=hs.device
+                    )
+                    self._dg_gathered_buf = torch.empty(
+                        (tp_size * cap,), dtype=torch.float32, device=hs.device
+                    )
+                    self._draft_greedy_packed_cap = cap
+                local_packed = self._dg_local_buf[: 2 * chunk_len]
+                gathered_packed = self._dg_gathered_buf[
+                    : tp_size * 2 * chunk_len
+                ]
+                _pack_dflash_greedy_candidates_unchecked(
+                    local_max, global_ids, local_packed
+                )
+                tp_group.all_gather_into_tensor(gathered_packed, local_packed)
+                _select_packed_dflash_greedy_unchecked(
+                    gathered_packed, out_tokens[start:end], tp_size
+                )
                 continue
 
             # Gather per-rank maxima and associated global ids, then select the global max.
@@ -2163,9 +2241,7 @@ class DFlashWorkerV2(BaseSpecWorker):
         ]
         self._accept_bonus_buffer_cap = new_cap
 
-    def _next_accept_bonus_buffers(
-        self, bs: int
-    ) -> tuple[
+    def _next_accept_bonus_buffers(self, bs: int) -> tuple[
         torch.Tensor,
         torch.Tensor,
         torch.Tensor,
@@ -2807,8 +2883,9 @@ class DFlashWorkerV2(BaseSpecWorker):
                     lm_head=lm_head,
                 ).view(bs, int(self.block_size) - 1)
 
+        # The draft consumed block_ids; its anchor column is already the first
+        # verify candidate, so only the predicted suffix needs to be written.
         draft_tokens = self._draft_block_tokens_buf[:bs]
-        draft_tokens[:, 0].copy_(block_ids[:, 0])
         draft_tokens[:, 1:].copy_(draft_next)
 
         # Must stay ahead of the target verify launch below.
