@@ -441,6 +441,23 @@ def _accumulate_decode_moment(
 
 
 _is_npu = is_npu()
+
+_okc_mixed_fired_logged = False
+
+
+def _log_okc_mixed_fired(new_batch: ScheduleBatch, running_batch: ScheduleBatch) -> None:
+    # One-shot runtime proof that the mixed-chunk default armed: the first
+    # batch that actually merged decode rows into a prefill chunk.
+    global _okc_mixed_fired_logged
+    if _okc_mixed_fired_logged:
+        return
+    _okc_mixed_fired_logged = True
+    logger.info(
+        "[okc-mixed] FIRED: first mixed batch (%s prefill tokens + %s decode reqs)",
+        new_batch.extend_num_tokens,
+        running_batch.batch_size(),
+    )
+
 _is_hip = is_hip()
 
 
@@ -4391,6 +4408,7 @@ class Scheduler(
             # rows. They then sit out this step and decode on the next decode
             # step, which fits them; a mixed step does not retract them.
             if not running_batch.is_empty() and running_batch.check_decode_mem():
+                _log_okc_mixed_fired(new_batch, running_batch)
                 running_batch.prepare_for_decode()
                 new_batch.mix_with_running(running_batch)
                 new_batch.decoding_reqs = running_batch.reqs

@@ -48,6 +48,7 @@ from sglang.srt.configs.muse_spark import (
 from sglang.srt.distributed import tensor_model_parallel_all_reduce
 from sglang.srt.environ import envs
 from sglang.srt.layers import layernorm_sp
+from sglang.srt.layers import muse_spark_attn
 from sglang.srt.layers.attention.trtllm_mha_backend import TRTLLMHAAttnBackend
 from sglang.srt.layers.aux_hidden_states import pack_aux_hidden_states
 from sglang.srt.layers.communication.muse_spark_gemm_ag import (
@@ -193,6 +194,64 @@ def _use_split_bf16_router(num_tokens: int) -> bool:
     return True
 
 
+@functools.lru_cache(maxsize=1)
+def _normroute_enabled() -> bool:
+    if envs.SGLANG_OKC_NORMROUTE.get():
+        logger.info(
+            "[okc-normroute] FIRED: pre-expert norm enqueued before the router join"
+        )
+        return True
+    logger.info("[okc-normroute] DISABLED: SGLANG_OKC_NORMROUTE=0")
+    return False
+
+
+def _okc_fused_finalize_ar(
+    experts: MuseSpark1xFp4Experts,
+    expert_input: torch.Tensor,
+    topk_scores: torch.Tensor,
+    topk_ids: torch.Tensor,
+    post_expert_norm,
+    pre_expert_norm,
+    ar_workspace,
+):
+    """Fused finalize + one-shot push AR over the raw uncombined expert rows.
+
+    Returns None (caller runs stock, with the ordinary TP all-reduce) unless
+    this is the Marlin/WGS raw-output path with the fused kernel's
+    weight-first norm form. Every eligibility condition is checked BEFORE any
+    expert compute runs, so a None return never leaves an unreduced partial:
+    the caller's ordinary path owns the all-reduce in that case.
+    """
+    if (
+        post_expert_norm is None
+        or not isinstance(experts, MuseSpark1xFp4Experts)
+        or not experts.use_marlin
+    ):
+        return None
+    if experts._post_expert_norm is not post_expert_norm:
+        experts.set_post_expert_norm(post_expert_norm)
+    norm_weight = experts._post_expert_norm_weight
+    if norm_weight is None or not experts._post_expert_norm_weight_first:
+        return None
+    num_tokens = expert_input.shape[0]
+    if not 0 < num_tokens <= ar_workspace.max_tokens or not ar_workspace.can_fuse(
+        get_parallel().tp_group, num_tokens
+    ):
+        return None
+    if pre_expert_norm is not None:
+        expert_input = pre_expert_norm(expert_input)
+    expert_outputs, local_topk_ids = experts._marlin_expert_outputs(
+        expert_input, topk_scores, topk_ids
+    )
+    return ar_workspace.finalize_ar(
+        expert_outputs,
+        topk_scores,
+        local_topk_ids,
+        norm_weight,
+        experts._post_expert_norm_eps,
+    )
+
+
 def _fused_norm_boundary(
     post_norm: nn.Module, residual_add: nn.Module, pre_norm: nn.Module
 ) -> FusedPostNormResidualPreNorm:
@@ -261,6 +320,7 @@ class MuseSpark1xAttention(nn.Module):
         self.use_o_norm = True
         self.use_qk_norm = True
         self.use_rope = config.layer_rope_theta[layer_idx] > 0
+        self.rope_theta = float(config.layer_rope_theta[layer_idx])
         sliding_window = (
             config.sliding_window - 1
             if config.layer_types[layer_idx] == "sliding_attention"
@@ -334,6 +394,9 @@ class MuseSpark1xAttention(nn.Module):
             if self.use_rope
             else None
         )
+        # OKC serving lever (SGLANG_OKC_ATTN): the fused gated-attention
+        # plan; None keeps the stock path (set by muse_spark_attn.prepare).
+        self._okc_attn = None
         self.attn = RadixAttention(
             self.num_heads,
             self.head_dim,
@@ -410,6 +473,13 @@ class MuseSpark1xAttention(nn.Module):
         if hidden_states.shape[0] == 0:
             return hidden_states
         qkv, _ = self.qkv_proj(hidden_states)
+        fused = muse_spark_attn.maybe_gated_attention(self, qkv, forward_batch)
+        if fused is not None:
+            # The fused kernel covers everything up to (but excluding) the
+            # row-parallel output projection, exactly like the stock path's
+            # gated-attention block; finish with the same o_proj.
+            output, _ = self.o_proj(fused)
+            return output
         split_sizes = [self.q_size, self.kv_size, self.kv_size]
         if self.use_o_gate:
             q, k, v, o_gate = qkv.split(split_sizes + [self.q_size], dim=-1)
@@ -788,12 +858,27 @@ class MuseSpark1xMoE(nn.Module):
                 hidden_states.float() if self.router_in_fp32 else hidden_states
             )
         sp_active = getattr(get_forward(), "sp_active", False)
+        use_marlin = (
+            isinstance(self.experts, MuseSpark1xFp4Experts) and self.experts.use_marlin
+        )
         prepare_early = (
             self.nvfp4_checkpoint
             # Measured to help up to 128 tokens (decode c<=128); untested above.
             and hidden_states.shape[0] <= 128
             and not sp_active
-            and not getattr(self.experts, "use_marlin", False)
+            and not use_marlin
+        )
+        # The pre-expert RMSNorm reads only the main-stream pooler output, never
+        # routing, so the standalone-op paths enqueue it before the router join;
+        # it then overlaps the side-stream router instead of extending the
+        # post-join critical path (mechanism from upstream sglang#47985). The
+        # NVFP4 fused norm/quant (prepare_input) and SP normalization keep their
+        # own call sites.
+        hoist_pre_expert_norm = (
+            _normroute_enabled()
+            and not sp_active
+            and self.pre_expert_norm is not None
+            and (not self.nvfp4_checkpoint or use_marlin)
         )
         prepared_input = None
         use_side_stream = not _is_cpu and torch.cuda.is_available()
@@ -823,6 +908,8 @@ class MuseSpark1xMoE(nn.Module):
             prepared_input = self.experts.prepare_input(
                 expert_input, self.pre_expert_norm
             )
+        if hoist_pre_expert_norm:
+            expert_input = self.pre_expert_norm(expert_input)
         with (
             torch.cuda.stream(side_stream)
             if use_side_stream
@@ -862,18 +949,41 @@ class MuseSpark1xMoE(nn.Module):
                 expert_input, topk_scores, topk_ids, router_logits
             )
         if self.nvfp4_checkpoint:
-            output = self.experts(
-                expert_input,
-                topk_scores,
-                topk_ids,
-                self.experts.post_expert_norm,
-                pre_expert_norm=self.pre_expert_norm,
-                prepared_input=prepared_input,
-                packed_topk_ids=packed_topk_ids,
-                ar_workspace=ar_workspace,
-            )
+            output = None
+            if ar_workspace is not None:
+                output = _okc_fused_finalize_ar(
+                    self.experts,
+                    expert_input,
+                    topk_scores,
+                    topk_ids,
+                    self.experts.post_expert_norm,
+                    None if hoist_pre_expert_norm else self.pre_expert_norm,
+                    ar_workspace,
+                )
+            if output is None:
+                output = self.experts(
+                    expert_input,
+                    topk_scores,
+                    topk_ids,
+                    self.experts.post_expert_norm,
+                    pre_expert_norm=(
+                        None if hoist_pre_expert_norm else self.pre_expert_norm
+                    ),
+                    prepared_input=prepared_input,
+                    packed_topk_ids=packed_topk_ids,
+                    ar_workspace=None,
+                )
+                # The fused path declined, but the caller's outer guard passed
+                # its workspace down and will skip its own all-reduce; reduce
+                # here exactly once so the batch never escapes unreduced.
+                if (
+                    self.tp_size > 1
+                    and self.moe_tp_size == 1
+                    and not getattr(get_forward(), "sp_active", False)
+                ):
+                    output = tensor_model_parallel_all_reduce(output)
         else:
-            if self.pre_expert_norm is not None:
+            if self.pre_expert_norm is not None and not hoist_pre_expert_norm:
                 expert_input = self.pre_expert_norm(expert_input)
             output = self.experts(
                 expert_input,
@@ -1158,6 +1268,8 @@ class MuseSpark1xModel(nn.Module):
                     )
                 for moe_layer in moe_layers:
                     moe_layer.set_finalize_ar_workspace(self._finalize_ar_workspace)
+        if self._finalize_ar_workspace is None:
+            self._try_init_okc_finalize_ar()
         if layernorm_sp.layernorm_sp_enabled():
             # Scope CUTLASS collectives to Muse; leave the generic Qwen SP
             # path unchanged. Decode never calls the SP participant hooks.
@@ -1197,6 +1309,69 @@ class MuseSpark1xModel(nn.Module):
         )
         # Layer indices whose output residual stream feeds the DFLASH draft context.
         self.layers_to_capture: List[int] = []
+
+    def _try_init_okc_finalize_ar(self) -> None:
+        """Bind the SM90 fused Marlin finalize + one-shot push AR workspace."""
+        from sglang.srt.distributed.device_communicators.custom_all_reduce_v2 import (
+            CustomAllReduceV2,
+        )
+
+        moe_layers = [layer.mlp for layer in self.layers if layer.is_moe_layer]
+        parallel = get_parallel()
+        tp_group = parallel.tp_group
+        comm = tp_group.ca_comm
+        if not is_cuda():
+            return
+        if not envs.SGLANG_OKC_FINAR.get():
+            logger.info("[okc-finar] DISABLED: SGLANG_OKC_FINAR=0")
+            return
+        if (
+            not moe_layers
+            or parallel.tp_size not in (4, 8)
+            or parallel.moe_ep_size != parallel.tp_size
+            or is_dp_attention_enabled()
+            or torch.cuda.get_device_capability()[0] != 9
+        ):
+            logger.info("[okc-finar] DISABLED: requires Hopper TP4/EP4 or TP8/EP8")
+            return
+        if not isinstance(comm, CustomAllReduceV2) or comm.disabled:
+            logger.info(
+                "[okc-finar] DISABLED: custom all-reduce v2 with a push plane required"
+            )
+            return
+        fused_layers = [m for m in moe_layers if m.nvfp4_checkpoint]
+        if not fused_layers:
+            logger.info("[okc-finar] DISABLED: no NVFP4 MoE layers")
+            return
+        from sglang.kernels.ops.muse_spark.moe_finalize_push_ar import (
+            MoeFinalizePushARWorkspace,
+        )
+
+        try:
+            workspace = MoeFinalizePushARWorkspace(
+                comm,
+                tp_group.device_group,
+                hidden_dim=fused_layers[0].expert_hidden_size,
+                topk=fused_layers[0].top_k,
+                max_tokens_cap=envs.SGLANG_OKC_FINAR_MAX_TOKENS.get(),
+            )
+            # Compile here, not at the first fused call: the first fused call
+            # runs inside decode-graph capture, where a JIT failure would abort
+            # the server instead of disabling the lane.
+            workspace.probe()
+        except Exception as exc:
+            logger.warning("[okc-finar] DISABLED: %s", exc)
+            return
+        # Bind only the NVFP4 layers: the BF16-expert boundary layers would
+        # otherwise trade the stock custom-AR reduce for a plain NCCL one.
+        for moe_layer in fused_layers:
+            moe_layer.set_finalize_ar_workspace(workspace)
+        logger.info(
+            "[okc-finar] FIRED: fused Marlin finalize + one-shot push AR, "
+            "max_tokens=%s, hidden=%s",
+            workspace.max_tokens,
+            workspace.hidden_dim,
+        )
 
     def forward(
         self,
@@ -1635,6 +1810,15 @@ class MuseSparkTextForCausalLM(nn.Module):
                 and not self.int4_checkpoint
             ):
                 module.experts.prepare_trtllm_weights(module.experts.post_expert_norm)
+        # OKC serving lever (SGLANG_OKC_ATTN): build, warm and plan the fused
+        # gated-attention kernel post-load, strictly before CUDA graph capture.
+        muse_spark_attn.prepare(
+            [
+                module
+                for module in self.modules()
+                if isinstance(module, MuseSpark1xAttention)
+            ]
+        )
 
 
 __all__ = [
