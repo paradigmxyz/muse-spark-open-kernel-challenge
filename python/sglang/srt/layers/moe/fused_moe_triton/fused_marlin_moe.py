@@ -243,14 +243,18 @@ def fused_marlin_moe(
     topk = topk_ids.shape[1]
     gemm1_n = 2 * N if is_gated else N
 
-    # M block size selection logic
-    # TODO: tune this further for specific models
-    for block_size_m in [8, 16, 32, 48, 64]:
-        if M * topk / E / block_size_m < 0.9:
-            break
-
     if global_num_experts == -1:
         global_num_experts = E
+
+    # M block size selection logic
+    # TODO: tune this further for specific models
+    # Under EP a rank keeps E / global_num_experts of the routes, so the
+    # per-expert load is still routes / global_num_experts.
+    routes_per_expert = M * topk / (E if expert_map is None else global_num_experts)
+    for block_size_m in [8, 16, 32, 48, 64]:
+        if routes_per_expert / block_size_m < 0.9:
+            break
+
     if (
         M == 1
         and topk <= 32
