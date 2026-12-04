@@ -59,6 +59,18 @@ def nvfp4_marlin_process_global_scale(global_scale: torch.Tensor) -> torch.Tenso
     return global_scale
 
 
+def nvfp4_marlin_global_scale_value(global_scale: torch.Tensor) -> torch.Tensor:
+    """FP32 value of a scale from ``nvfp4_marlin_process_global_scale``.
+
+    The processing only shifts the exponent by a power of two, so this is exact.
+    """
+    assert global_scale.dtype in [torch.half, torch.bfloat16]
+    fp4_exponent = 2
+    target_exponent = 5 if global_scale.dtype == torch.half else 8
+    exponent_bias = 2 ** (target_exponent - 1) - 2 ** (fp4_exponent - 1)
+    return global_scale.float() * (2.0 ** (7 - exponent_bias))
+
+
 def fake_apply_fp4_marlin_linear(
     input: torch.Tensor,
     weight: torch.Tensor,

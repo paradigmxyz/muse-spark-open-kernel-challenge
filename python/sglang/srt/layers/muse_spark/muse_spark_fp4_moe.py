@@ -14,6 +14,8 @@ as the no-post-norm fallback and reference.
 
 from __future__ import annotations
 
+import contextlib
+import logging
 from typing import TYPE_CHECKING, Optional
 
 import torch
@@ -35,6 +37,10 @@ from sglang.srt.layers.muse_spark.muse_spark_nvfp4_moe import (
     MuseSparkNvFp4FusedMoEMethod,
 )
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
+from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
+    eager_on_graph,
+    is_in_breakable_cuda_graph,
+)
 from sglang.srt.utils.common import get_device_capability, is_cuda
 
 if TYPE_CHECKING:
@@ -51,6 +57,49 @@ _NVFP4_PER_TOKEN_SCALE_INV = 1.0 / (448.0 * 6.0)
 
 _MARLIN_SHAPE_ALIGNMENT = 64
 _MARLIN_BLOCK_SIZE_M_CANDIDATES = (8, 16, 32, 48, 64)
+# The block-size rule divides every route by the local expert count, so under
+# EP8 it sees 8x more rows per local expert than there are and picks 3-4
+# m-block tiles (2 CTAs/SM) for blocks that are mostly padding. (max tokens,
+# largest block_size_m): the first bound that holds caps the candidates; above
+# the last one the rule applies unchanged. On H200 (NVFP4, H = I = 4096, 32
+# local experts) one-m-block tiles are 1.2-1.6x faster up to 256 tokens with
+# balanced routing; when a few experts take nearly all routes, small blocks
+# re-read those experts' weights, so batches above 128 tokens stop at 32.
+_MARLIN_BLOCK_SIZE_M_CAPS = ((128, 16), (512, 32))
+# Up to this many tokens under EP only this rank's routes are aligned: the
+# other ranks' routes (-1) are dropped instead of padded into blocks that
+# Marlin skips.
+_MARLIN_LOCAL_ALIGN_MAX_TOKENS = 256
+# Bound the two temporary BF16 weight buffers together, independently of routing.
+_DENSE_WEIGHT_BUFFER_BYTES = 384 * 1024 * 1024
+# Enough lock words for 4 resident CTAs on up to 1024 SMs.
+_MARLIN_WORKSPACE_INTS = 4096
+
+logger = logging.getLogger(__name__)
+
+# From this many routed rows per expert (on average) a dense BF16 GEMM is
+# compute bound, while Marlin still dequantizes each weight tile again for
+# every block of rows. Prefill batches that large expand each local expert's
+# NVFP4 weight to BF16 once and run cuBLAS instead; decode stays on Marlin.
+_DENSE_MIN_ROWS_PER_EXPERT = 256
+# Both paths multiply the same weights and round at the same points; only the
+# summation order differs, so a correct expansion stays within a few BF16 ulps
+# of Marlin while a layout or scale mistake shows up as O(1) error.
+_DENSE_CHECK_MAX_REL_ERROR = 4e-3
+_dense_experts_verified: Optional[bool] = None
+
+
+@contextlib.contextmanager
+def _fp32_gemm_reductions():
+    # Marlin reduces split-K partial sums in FP32 (use_fp32_reduce=True); keep
+    # cuBLAS from reducing them in BF16.
+    matmul = torch.backends.cuda.matmul
+    saved = matmul.allow_bf16_reduced_precision_reduction
+    matmul.allow_bf16_reduced_precision_reduction = False
+    try:
+        yield
+    finally:
+        matmul.allow_bf16_reduced_precision_reduction = saved
 
 
 def _resolve_moe_runner_backend():
@@ -132,6 +181,17 @@ class MuseSpark1xFp4Experts(nn.Module):
         capability = get_device_capability() if is_cuda() else None
         self.use_marlin = self.moe_runner_backend.is_marlin()
         self._sm_major = capability[0] if capability is not None else 0
+        # Two bytes per element: gate/up [H, 2I] and down [I, H].
+        expert_bytes = 6 * hidden_size * intermediate_size
+        self._dense_group_size = (
+            min(
+                4 if self._sm_major == 9 else 1,
+                num_local_experts,
+                _DENSE_WEIGHT_BUFFER_BYTES // expert_bytes,
+            )
+            if expert_bytes
+            else 0
+        )
         if not self.use_marlin and capability is not None and capability < (10, 0):
             raise ValueError(
                 f"--moe-runner-backend {self.moe_runner_backend.value} needs a "
@@ -175,6 +235,28 @@ class MuseSpark1xFp4Experts(nn.Module):
                 num_local_experts, dtype=torch.int32
             )
         self.register_buffer("_expert_map", expert_map, persistent=False)
+        # _expert_map shifted by one with -1 in front, so one gather on id + 1
+        # maps a global id and keeps the -1 drop sentinel.
+        self.register_buffer(
+            "_expert_map_lookup",
+            (
+                None
+                if expert_map is None
+                else torch.cat([expert_map.new_full((1,), -1), expert_map])
+            ),
+            persistent=False,
+        )
+        # Marlin's split-K lock words (4 per SM). Every launch leaves them at
+        # zero, so one buffer per layer replaces a zero-filled one per call.
+        self.register_buffer(
+            "_marlin_workspace",
+            (
+                torch.zeros(_MARLIN_WORKSPACE_INTS, dtype=torch.int32)
+                if self.use_marlin
+                else None
+            ),
+            persistent=False,
+        )
 
         self.quant_method = MuseSparkNvFp4FusedMoEMethod(quant_config)
         if not self.use_marlin and not self.quant_method.enable_flashinfer_trtllm_moe:
@@ -389,9 +471,6 @@ class MuseSpark1xFp4Experts(nn.Module):
         from sglang.kernels.ops.activation.activation import silu_and_mul
         from sglang.kernels.ops.moe.moe_wna16_marlin import moe_wna16_marlin_gemm
         from sglang.srt.layers.moe.fused_moe_triton import moe_align_block_size
-        from sglang.srt.layers.moe.token_dispatcher.standard import (
-            _map_topk_ids_to_local_experts,
-        )
         from sglang.srt.layers.quantization.marlin_utils import marlin_make_workspace
 
         hidden_states = hidden_states.contiguous()
@@ -401,15 +480,29 @@ class MuseSpark1xFp4Experts(nn.Module):
         gemm1_n = 2 * size_n
         expert_map = self._expert_map
 
-        local_topk_ids = topk_ids.to(torch.int32)
-        if expert_map is not None:
-            local_topk_ids = _map_topk_ids_to_local_experts(local_topk_ids, expert_map)
-        local_topk_ids = local_topk_ids.contiguous()
+        local_topk_ids = self._local_topk_ids(topk_ids)
         topk_weights = topk_scores.to(torch.float32).contiguous()
 
-        for block_size_m in _MARLIN_BLOCK_SIZE_M_CANDIDATES:
+        candidates = _MARLIN_BLOCK_SIZE_M_CANDIDATES
+        if expert_map is not None:
+            for max_tokens, largest in _MARLIN_BLOCK_SIZE_M_CAPS:
+                if num_tokens <= max_tokens:
+                    candidates = tuple(b for b in candidates if b <= largest)
+                    break
+        for block_size_m in candidates:
             if num_tokens * topk / self.num_local_experts / block_size_m < 0.9:
                 break
+        if (
+            expert_map is not None
+            and self._sm_major == 9
+            and num_tokens * topk < 0.9 * 48 * self.global_num_experts
+        ):
+            # Routes are spread across global experts. Cap wide tiles when a
+            # 48-row tile is already underfilled; keep smaller decode choices.
+            block_size_m = min(block_size_m, 48)
+        local_align = (
+            expert_map is not None and num_tokens <= _MARLIN_LOCAL_ALIGN_MAX_TOKENS
+        )
 
         if num_tokens == 1 and topk <= 32 and expert_map is None:
             from sglang.kernels.ops.moe.moe_align_single_token import (
@@ -420,6 +513,13 @@ class MuseSpark1xFp4Experts(nn.Module):
                 moe_align_single_token(
                     local_topk_ids, block_size_m, return_inactive_prefix_count=True
                 )
+            )
+        elif local_align:
+            sorted_token_ids, expert_ids, num_tokens_post_padded = moe_align_block_size(
+                local_topk_ids,
+                block_size_m,
+                self.num_local_experts,
+                ignore_invalid_expert=True,
             )
         else:
             align_num_experts = (
@@ -436,7 +536,9 @@ class MuseSpark1xFp4Experts(nn.Module):
 
         # Both aligners emit ascending block IDs with inactive blocks first;
         # no expert remapping occurs after this ordering is established.
-        workspace = marlin_make_workspace(hidden_states.device, max_blocks_per_sm=4)
+        workspace = self._marlin_workspace
+        if workspace is None or workspace.device != hidden_states.device:
+            workspace = marlin_make_workspace(hidden_states.device, max_blocks_per_sm=4)
         cache2 = torch.empty(
             (num_tokens * topk, size_n),
             device=hidden_states.device,
@@ -517,6 +619,167 @@ class MuseSpark1xFp4Experts(nn.Module):
             has_inactive_prefix_count=expert_map is None,
         ).view(num_tokens, topk, size_k), local_topk_ids
 
+    def _local_topk_ids(self, topk_ids: torch.Tensor) -> torch.Tensor:
+        """Global expert ids -> this rank's expert ids, -1 where not local."""
+        local_topk_ids = topk_ids.to(torch.int32)
+        lookup = self._expert_map_lookup
+        if lookup is not None:
+            # index_select takes the int32 ids as they are; indexing would
+            # first cast them to int64 in a separate kernel.
+            local_topk_ids = lookup.index_select(
+                0, (local_topk_ids + 1).reshape(-1)
+            ).view(local_topk_ids.shape)
+        return local_topk_ids.contiguous()
+
+    def _use_dense_experts(self, hidden_states: torch.Tensor, top_k: int) -> bool:
+        # Shape-only, so every rank breaks its prefill graph at the same places;
+        # the self-check's verdict is applied inside the break.
+        if hidden_states.dtype != torch.bfloat16 or not self._dense_group_size:
+            return False
+        if hidden_states.shape[0] * top_k < (
+            _DENSE_MIN_ROWS_PER_EXPERT * self.global_num_experts
+        ):
+            return False
+        # The dense path syncs once for the per-expert row counts, so it runs
+        # eagerly: directly, or as a break in the breakable prefill graph.
+        return not torch.compiler.is_compiling() and (
+            not torch.cuda.is_current_stream_capturing() or is_in_breakable_cuda_graph()
+        )
+
+    def _dense_global_scales(self) -> tuple[list[float], list[float]]:
+        scales = getattr(self, "_dense_global_scales_cache", None)
+        if scales is None:
+            from sglang.srt.layers.quantization.marlin_utils_fp4 import (
+                nvfp4_marlin_global_scale_value,
+            )
+
+            scales = (
+                nvfp4_marlin_global_scale_value(self.w13_weight_scale_2).tolist(),
+                nvfp4_marlin_global_scale_value(self.w2_weight_scale_2).tolist(),
+            )
+            self._dense_global_scales_cache = scales
+        return scales
+
+    def _dense_expert_outputs(
+        self,
+        hidden_states: torch.Tensor,
+        local_topk_ids: torch.Tensor,
+        out: torch.Tensor,
+    ) -> None:
+        """Marlin-equivalent expert outputs for prefill-sized batches.
+
+        Writes ``out[t, k]`` for every slot routed to a local expert; other
+        slots are left unwritten, as Marlin leaves them, and the finalize
+        skips them through ``slot_expert_ids``.
+        """
+        from sglang.kernels.ops.activation.activation import silu_and_mul
+        from sglang.kernels.ops.quantization.marlin_nvfp4_dequant import (
+            marlin_nvfp4_dequant_experts,
+        )
+
+        num_tokens, hidden_size = hidden_states.shape
+        top_k = local_topk_ids.shape[1]
+        intermediate_size = self.intermediate_size_per_partition
+        w13_scales, w2_scales = self._dense_global_scales()
+
+        flat_ids = local_topk_ids.view(-1)
+        sorted_ids, order = torch.sort(flat_ids, stable=True)
+        # The local IDs are already sorted. Lower bounds give every expert's
+        # slice (including empty ones) without a second histogram of all routes.
+        keys = torch.arange(
+            self.num_local_experts + 1, device=flat_ids.device, dtype=flat_ids.dtype
+        )
+        bounds = torch.searchsorted(sorted_ids, keys).tolist()
+        first = bounds[0]  # All non-local slots (-1) sort before this offset.
+        if first == order.numel():
+            return
+        token_rows = order[first:] // top_k
+        out_rows = out.view(num_tokens * top_k, hidden_size)
+        chunk = self._dense_group_size
+        w13_buf = hidden_states.new_empty((chunk, hidden_size, 2 * intermediate_size))
+        w2_buf = hidden_states.new_empty((chunk, intermediate_size, hidden_size))
+        with _fp32_gemm_reductions():
+            for lo in range(0, self.num_local_experts, chunk):
+                hi = min(lo + chunk, self.num_local_experts)
+                if bounds[lo] == bounds[hi]:
+                    continue
+                # One launch expands the weights of the next few experts.
+                marlin_nvfp4_dequant_experts(
+                    self.w13_weight[lo:hi], self.w13_weight_scale[lo:hi], w13_buf[: hi - lo]
+                )
+                marlin_nvfp4_dequant_experts(
+                    self.w2_weight[lo:hi], self.w2_weight_scale[lo:hi], w2_buf[: hi - lo]
+                )
+                for expert in range(lo, hi):
+                    start, end = bounds[expert], bounds[expert + 1]
+                    if start == end:
+                        continue
+                    rows = order[start:end]
+                    x = hidden_states.index_select(0, token_rows[start - first : end - first])
+                    # Marlin's epilogue rounds the FP32 sum to BF16 and then
+                    # multiplies by the BF16 global scale (one per expert: the gate
+                    # column's, see _forward_marlin); round the same way.
+                    gate_up = torch.mm(x, w13_buf[expert - lo]).mul_(w13_scales[expert])
+                    act = silu_and_mul(gate_up)
+                    down = torch.mm(act, w2_buf[expert - lo]).mul_(w2_scales[expert])
+                    out_rows.index_copy_(0, rows, down)
+
+    @torch.no_grad()
+    def _check_dense_experts(self) -> bool:
+        """Compare the dense path with Marlin once, on a small seeded batch."""
+        global _dense_experts_verified
+        if _dense_experts_verified is not None:
+            return _dense_experts_verified
+        try:
+            device = self.w13_weight.device
+            generator = torch.Generator(device=device).manual_seed(0)
+            num_tokens, top_k = 64, self.top_k
+            x = torch.randn(
+                (num_tokens, self.hidden_size),
+                generator=generator,
+                device=device,
+                dtype=torch.bfloat16,
+            )
+            scores = torch.rand((num_tokens, top_k), generator=generator, device=device)
+            local_ids = (
+                torch.arange(num_tokens * top_k, device=device, dtype=torch.int32).view(
+                    num_tokens, top_k
+                )
+                % self.num_local_experts
+            )
+            ref, local_ids = self._marlin_expert_outputs(
+                x, scores, local_ids + self.local_expert_offset
+            )
+            out = torch.empty_like(ref)
+            self._dense_expert_outputs(x, local_ids, out)
+            ref = ref.float()
+            diff = out.float() - ref
+            error = (diff.norm() / ref.norm().clamp_min(1e-30)).item()
+            equal = (diff == 0).float().mean().item()
+            _dense_experts_verified = error <= _DENSE_CHECK_MAX_REL_ERROR
+        except Exception:
+            logger.warning(
+                "Dense NVFP4 prefill experts failed to run; keeping Marlin.",
+                exc_info=True,
+            )
+            _dense_experts_verified = False
+            return False
+        if _dense_experts_verified:
+            logger.info(
+                "Dense NVFP4 prefill experts match Marlin "
+                "(rel err %.2e, %.1f%% of outputs bitwise equal).",
+                error,
+                100 * equal,
+            )
+        else:
+            logger.warning(
+                "Dense NVFP4 prefill experts disagree with Marlin "
+                "(rel err %.2e, %.1f%% of outputs bitwise equal); keeping Marlin.",
+                error,
+                100 * equal,
+            )
+        return _dense_experts_verified
+
     def _forward_marlin(
         self,
         hidden_states: torch.Tensor,
@@ -538,9 +801,23 @@ class MuseSpark1xFp4Experts(nn.Module):
             )
         if pre_expert_norm is not None:
             hidden_states = pre_expert_norm(hidden_states)
-        expert_outputs, local_topk_ids = self._marlin_expert_outputs(
-            hidden_states, topk_scores, topk_ids
-        )
+        if self._use_dense_experts(hidden_states, topk_ids.shape[1]):
+            local_topk_ids = self._local_topk_ids(topk_ids)
+            expert_outputs = hidden_states.new_empty(
+                (hidden_states.shape[0], topk_ids.shape[1], self.hidden_size)
+            )
+            _prefill_expert_outputs_with_output(
+                self,
+                hidden_states.contiguous(),
+                topk_scores,
+                topk_ids,
+                local_topk_ids,
+                expert_outputs,
+            )
+        else:
+            expert_outputs, local_topk_ids = self._marlin_expert_outputs(
+                hidden_states, topk_scores, topk_ids
+            )
         if self._post_expert_norm is not post_expert_norm:
             self.set_post_expert_norm(post_expert_norm)
         if self._post_expert_norm_weight is not None:
@@ -726,6 +1003,27 @@ class MuseSpark1xFp4Experts(nn.Module):
             out_dtype=hidden_states.dtype,
             ar_workspace=ar_workspace,
         )
+
+
+def _prefill_expert_outputs_impl(
+    experts: MuseSpark1xFp4Experts,
+    hidden_states: torch.Tensor,
+    topk_scores: torch.Tensor,
+    topk_ids: torch.Tensor,
+    local_topk_ids: torch.Tensor,
+    out: torch.Tensor,
+) -> None:
+    if experts._check_dense_experts():
+        experts._dense_expert_outputs(hidden_states, local_topk_ids, out)
+    else:
+        marlin_out, _ = experts._marlin_expert_outputs(
+            hidden_states, topk_scores, topk_ids
+        )
+        out.copy_(marlin_out)
+
+
+# A graph break inside the breakable prefill CUDA graph; a plain call otherwise.
+_prefill_expert_outputs_with_output = eager_on_graph(True)(_prefill_expert_outputs_impl)
 
 
 def finalize_with_post_expert_norm(

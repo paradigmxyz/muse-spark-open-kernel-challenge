@@ -33,6 +33,22 @@ if TYPE_CHECKING:
 SMALL_PROJECTION_MAX_TOKENS = 8
 MAX_TOKENS = 512
 _VEC = 8
+# Hopper TP8 row bounds per weight shape (N, K). SM90 runs the gather inline
+# (the deferred FFN-boundary gather needs SM10x), so slicing pays only while
+# reading 1/8 of the weight saves more than the gather costs. 8xH200 numbers
+# from sgl-project/sglang#45015 (cold weights, max over ranks): the pooler
+# (4096, 8192) goes 23.0 -> 16.1 us at 8 rows and 33.4 -> 27.1 us at 256; the
+# unpooler (8192, 4096) goes 20.0 -> 14.8 us at 16 rows but 21.9 -> 23.6 us at
+# 128. The DFlash2 context projection (8192, 40960) pays the same 8192-wide
+# gather as the unpooler (about 30 us at 256 rows by the numbers above) but
+# reads 671 MB per call, about 150 us, of which the slice reads 1/8.
+SM90_TP8_MAX_TOKENS = {(4096, 8192): 256, (8192, 4096): 64, (8192, 40960): 256}
+
+
+def _sm90_tp8_max_tokens(comm: CustomAllReduceV2, x: torch.Tensor, n: int) -> int:
+    if comm.world_size != 8 or torch.cuda.get_device_capability(x.device) != (9, 0):
+        return 0
+    return SM90_TP8_MAX_TOKENS.get((n, x.shape[1]), 0)
 
 
 @cache_once
@@ -74,6 +90,7 @@ def gemm_ag_supported(
                 and n in (4096, 8192)
                 and torch.cuda.get_device_capability(x.device) == (10, 3)
             )
+            or m <= _sm90_tp8_max_tokens(comm, x, n)
         )
         and weight.shape[1] == k
         and n % (comm.world_size * _VEC) == 0

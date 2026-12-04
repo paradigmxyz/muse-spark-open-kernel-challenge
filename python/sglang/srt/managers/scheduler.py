@@ -461,6 +461,7 @@ class Scheduler(
     # overrides init_load_publisher (which would otherwise not set it).
     _last_stall_publish_ts: float = float("-inf")
     kv_checksum_computer: Optional[KvChecksumComputer] = None
+    prefill_decode_interval_max_tokens: Optional[int] = None
 
     def __init__(
         self,
@@ -1355,6 +1356,9 @@ class Scheduler(
         self.prefill_decode_interval_min_bs = (
             get_schedule().prefill_decode_interval_min_bs
         )
+        self.prefill_decode_interval_max_tokens = (
+            get_schedule().prefill_decode_interval_max_tokens
+        )
         uses_transformers_backend = (
             get_resolved_model_impl(self.model_config) == ModelImpl.TRANSFORMERS
         )
@@ -1410,7 +1414,9 @@ class Scheduler(
         self._prefill_decode_interval_remaining -= 1
         return True
 
-    def _arm_prefill_decode_interval(self, batch: Optional[ScheduleBatch]) -> None:
+    def _arm_prefill_decode_interval(
+        self, batch: Optional[ScheduleBatch], in_chunked_prefill: bool = False
+    ) -> None:
         if self.prefill_decode_interval == 0 or batch is None:
             return
 
@@ -1422,8 +1428,21 @@ class Scheduler(
             if self.require_mlp_sync
             else batch.forward_mode.is_extend()
         )
-        if is_extend:
-            self._prefill_decode_interval_remaining = self.prefill_decode_interval
+        if not is_extend:
+            return
+
+        # With a token limit, only a small prefill batch that holds no chunk of
+        # a chunked request starts the interval. The limit reads this rank's
+        # batch, which DP attention does not synchronize, so it is skipped there.
+        max_tokens = self.prefill_decode_interval_max_tokens
+        if (
+            max_tokens is not None
+            and not self.require_mlp_sync
+            and (in_chunked_prefill or batch.extend_num_tokens > max_tokens)
+        ):
+            return
+
+        self._prefill_decode_interval_remaining = self.prefill_decode_interval
 
     def init_metrics_reporter(self) -> None:
         # Override point for deployments that need a specialized reporter.
@@ -3967,6 +3986,9 @@ class Scheduler(
         if running_batch.batch_size() < running_bs:
             running_batch.batch_is_full = False
 
+        # Read before the prefill pass clears it on the request's last chunk.
+        resumes_chunked_req = self.chunked_req is not None
+
         if self.dllm_config is not None:
             new_batch = self.get_new_batch_dllm(running_batch)
         elif self._should_defer_prefill(running_batch):
@@ -4012,7 +4034,10 @@ class Scheduler(
         # A converted running batch stays the running batch; next step it comes
         # back as last_batch and is filtered in place, not merged with itself.
         ret = self.dp_attn_adapter.maybe_convert_decode_to_extend(ret)
-        self._arm_prefill_decode_interval(ret)
+        self._arm_prefill_decode_interval(
+            ret,
+            in_chunked_prefill=resumes_chunked_req or self.chunked_req is not None,
+        )
 
         # Handle ngram embedding
         ret = self.ngram_embedding_manager.prepare_for_forward(

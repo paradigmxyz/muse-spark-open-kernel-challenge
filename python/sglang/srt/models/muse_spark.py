@@ -53,6 +53,8 @@ from sglang.srt.layers.aux_hidden_states import pack_aux_hidden_states
 from sglang.srt.layers.communication.muse_spark_gemm_ag import (
     gemm_ag,
     gemm_local,
+    gemm_nccl_ag,
+    nccl_split_min_tokens,
     reserve_projection_workspace,
 )
 from sglang.srt.layers.cp.utils import is_cp_active
@@ -103,6 +105,12 @@ from sglang.srt.utils.common import get_device_capability, is_cuda
 _is_cpu = is_cpu()
 
 logger = logging.getLogger(__name__)
+
+# On Hopper the router's side-stream branch starts 20-30 us after the fork in
+# captured graphs, longer than the router itself takes for DFlash verify
+# batches of 17-256 rows, so those run the router inline.
+_INLINE_ROUTER_MIN_TOKENS = 17
+_INLINE_ROUTER_MAX_TOKENS = 256
 
 # FusedMoE shard ids that expert weight loaders expect per checkpoint projection.
 _EXPERT_SHARD_IDS = {"gate_proj": "w1", "up_proj": "w3", "down_proj": "w2"}
@@ -191,6 +199,13 @@ def _use_split_bf16_router(num_tokens: int) -> bool:
     if num_tokens <= ROUTER_GEMM_MAX_TOKENS or not _split_bf16_router_supported():
         return False
     return True
+
+
+def _inline_router(num_tokens: int) -> bool:
+    return (
+        _INLINE_ROUTER_MIN_TOKENS <= num_tokens <= _INLINE_ROUTER_MAX_TOKENS
+        and _split_bf16_router_supported()
+    )
 
 
 def _fused_norm_boundary(
@@ -547,7 +562,7 @@ class MuseSpark1xMoE(nn.Module):
             self.pre_expert_proj is not None
             and self.tp_size in (4, 8)
             and torch.cuda.is_available()
-            and torch.cuda.get_device_capability() == (10, 3)
+            and torch.cuda.get_device_capability() in ((9, 0), (10, 3))
         ):
             ca_comm = get_parallel().tp_group.ca_comm
             reserve_projection_workspace(
@@ -735,8 +750,25 @@ class MuseSpark1xMoE(nn.Module):
                 if self._defers_unpool_gather(comm, output.shape[0]):
                     return gemm_local(comm, output, self.post_expert_proj.weight)
                 return gemm_ag(comm, output, self.post_expert_proj.weight)
-            output = bf16_gemm_dispatch(output, self.post_expert_proj.weight, None)
+            output = self._replicated_projection(output, self.post_expert_proj.weight)
         return output
+
+    def _replicated_projection(
+        self, x: torch.Tensor, weight: torch.Tensor
+    ) -> torch.Tensor:
+        """``x @ weight.T`` for a projection held in full on every TP rank.
+
+        ``x`` must be the same on every rank, which holds outside sequence
+        parallelism (after the attention or expert all-reduce).
+        """
+        if (
+            self.tp_size > 1
+            and x.shape[0] >= nccl_split_min_tokens(x.device, self.tp_size)
+            and weight.shape[0] % self.tp_size == 0
+            and not getattr(get_forward(), "sp_active", False)
+        ):
+            return gemm_nccl_ag(get_parallel().tp_group, x, weight)
+        return bf16_gemm_dispatch(x, weight, None)
 
     def _defers_unpool_gather(self, comm, num_tokens: int) -> bool:
         boundary = self.unpool_gather_boundary
@@ -796,7 +828,11 @@ class MuseSpark1xMoE(nn.Module):
             and not getattr(self.experts, "use_marlin", False)
         )
         prepared_input = None
-        use_side_stream = not _is_cpu and torch.cuda.is_available()
+        use_side_stream = (
+            not _is_cpu
+            and torch.cuda.is_available()
+            and not _inline_router(hidden_states.shape[0])
+        )
         main_stream = torch.cuda.current_stream() if use_side_stream else None
         side_stream = self._side_stream() if use_side_stream else None
         if use_side_stream:
@@ -811,13 +847,20 @@ class MuseSpark1xMoE(nn.Module):
             if (
                 self.tp_size in (4, 8)
                 and not sp_active
-                and torch.cuda.get_device_capability(hidden_states.device) == (10, 3)
+                and (
+                    torch.cuda.get_device_capability(hidden_states.device) == (10, 3)
+                    or (
+                        self.tp_size == 8
+                        and torch.cuda.get_device_capability(hidden_states.device)
+                        == (9, 0)
+                    )
+                )
                 and gemm_ag_supported(comm, hidden_states, self.pre_expert_proj.weight)
             ):
                 expert_input = gemm_ag(comm, hidden_states, self.pre_expert_proj.weight)
             else:
-                expert_input = bf16_gemm_dispatch(
-                    hidden_states, self.pre_expert_proj.weight, None
+                expert_input = self._replicated_projection(
+                    hidden_states, self.pre_expert_proj.weight
                 )
         if prepare_early:
             prepared_input = self.experts.prepare_input(

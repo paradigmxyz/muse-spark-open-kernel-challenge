@@ -304,10 +304,13 @@ def _sm90_configs(num_sm: int) -> dict[int, AllReduceConfig]:
             graph=(128.0 * KB, 128.0 * KB, 32.00 * MB, Range(1 * MB, 32 * MB)),
             eager=(128.0 * KB, 128.0 * KB, 32.00 * MB, Range(0, 32 * MB)),
         ),
+        # Every other size in these tables stops at 128 MB. The multicast pull
+        # reaches 256 MB here, one 16K-row prefill chunk of an 8192-wide stream;
+        # that last octave is an extension of the sweep, not part of it.
         8: config(
             8,
-            graph=(128.0 * KB, 128.0 * KB, 32.00 * MB, Range(512 * KB, 128 * MB)),
-            eager=(128.0 * KB, 128.0 * KB, 128.0 * MB, Range(0, 128 * MB)),
+            graph=(128.0 * KB, 128.0 * KB, 32.00 * MB, Range(512 * KB, 256 * MB)),
+            eager=(128.0 * KB, 128.0 * KB, 128.0 * MB, Range(0, 256 * MB)),
         ),
     }
 

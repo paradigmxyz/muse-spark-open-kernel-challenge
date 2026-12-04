@@ -839,9 +839,19 @@ class DFlashDraftModel(nn.Module):
                 "This usually means the target model is capturing a different number of layer features than "
                 "the draft checkpoint/config expects."
             )
-        projected = self.fc(target_hidden)
-        if self.quantizable:
-            projected = projected[0]
+        projected = None
+        if not self.quantizable:
+            # The fc weight is replicated on every TP rank and target_hidden is
+            # the same on every rank, so each rank can compute 1/world of it.
+            from sglang.srt.layers.communication.muse_spark_gemm_ag import (
+                split_replicated_projection,
+            )
+
+            projected = split_replicated_projection(target_hidden, self.fc.weight)
+        if projected is None:
+            projected = self.fc(target_hidden)
+            if self.quantizable:
+                projected = projected[0]
         return self.hidden_norm(projected)
 
     @torch.no_grad()
