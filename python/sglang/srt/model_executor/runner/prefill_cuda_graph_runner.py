@@ -2023,6 +2023,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             spec_algorithm=forward_batch.spec_algorithm,
             spec_info=padded_spec_info,
             capture_hidden_mode=forward_batch.capture_hidden_mode,
+            extend_logits_indices=forward_batch.extend_logits_indices,
             num_token_non_padded=num_token_non_padded,
             global_num_token_non_padded_cpu=forward_batch.global_num_token_non_padded_cpu,
             attn_tp_sequence_sharded=self.model_runner.attn_tp_sequence_sharded(

@@ -629,6 +629,7 @@ class TpModelWorker(BaseTpWorker):
         *,
         capture_hidden_mode: Optional[CaptureHiddenMode] = None,
         return_kv_loc_plan: bool = False,
+        extend_logits_indices: Optional[torch.Tensor] = None,
     ) -> GenerationBatchResult:
         # Get forward batch from schedule batch
         folded = None
@@ -655,6 +656,7 @@ class TpModelWorker(BaseTpWorker):
                 self.model_runner,
                 capture_hidden_mode=capture_hidden_mode,
                 return_hidden_states_before_norm=False,
+                extend_logits_indices=extend_logits_indices,
             )
             if folded is not None:
                 apply_folded_extend(folded, forward_batch)
@@ -663,6 +665,9 @@ class TpModelWorker(BaseTpWorker):
             assert forward_batch is not None
             assert capture_hidden_mode is None, (
                 "capture_hidden_mode override requires a ScheduleBatch input"
+            )
+            assert extend_logits_indices is None, (
+                "extend_logits_indices override requires a ScheduleBatch input"
             )
 
         # Deprecated kwarg: pre-planners mark the batch themselves now.

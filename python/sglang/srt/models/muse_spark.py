@@ -53,6 +53,8 @@ from sglang.srt.layers.aux_hidden_states import pack_aux_hidden_states
 from sglang.srt.layers.communication.muse_spark_gemm_ag import (
     gemm_ag,
     gemm_local,
+    prefill_gemm_ag,
+    prefill_gemm_ag_supported,
     reserve_projection_workspace,
 )
 from sglang.srt.layers.cp.utils import is_cp_active
@@ -71,6 +73,7 @@ from sglang.srt.layers.linear import (
 )
 from sglang.srt.layers.logits_processor import LogitsProcessor as OSSLogitsProcessor
 from sglang.srt.layers.moe.topk import StandardTopKOutput
+from sglang.srt.layers.muse_spark import muse_spark_attn
 from sglang.srt.layers.muse_spark.muse_spark_bf16_moe import MuseSpark1xBf16Experts
 from sglang.srt.layers.muse_spark.muse_spark_fp4_moe import MuseSpark1xFp4Experts
 from sglang.srt.layers.muse_spark.muse_spark_layers import (
@@ -106,6 +109,9 @@ logger = logging.getLogger(__name__)
 
 # FusedMoE shard ids that expert weight loaders expect per checkpoint projection.
 _EXPERT_SHARD_IDS = {"gate_proj": "w1", "up_proj": "w3", "down_proj": "w2"}
+# Archs whose pooler runs as slice GEMM + all-gather past the small-M range;
+# the per-width M bounds live in muse_spark_all_gather.projection_max_tokens.
+_PROJECTION_SPLIT_CAPABILITIES = ((9, 0), (10, 3))
 
 
 class MuseSpark1xLogitsProcessor(OSSLogitsProcessor):
@@ -366,6 +372,7 @@ class MuseSpark1xAttention(nn.Module):
             if self.use_qk_norm
             else None
         )
+        muse_spark_attn.start_build()
 
     def _fused_kv_store(
         self, forward_batch: ForwardBatch
@@ -410,6 +417,13 @@ class MuseSpark1xAttention(nn.Module):
         if hidden_states.shape[0] == 0:
             return hidden_states
         qkv, _ = self.qkv_proj(hidden_states)
+        # None keeps the stock path below; the hook has then not touched the KV cache.
+        output = muse_spark_attn.verify_gated_attention(
+            attention=self, positions=positions, qkv=qkv, forward_batch=forward_batch
+        )
+        if output is not None:
+            output, _ = self.o_proj(output)
+            return output
         split_sizes = [self.q_size, self.kv_size, self.kv_size]
         if self.use_o_gate:
             q, k, v, o_gate = qkv.split(split_sizes + [self.q_size], dim=-1)
@@ -460,6 +474,26 @@ class MuseSpark1xMLP(nn.Module):
         gate, up = gate_up.chunk(2, dim=-1)
         output, _ = self.down_proj(F.silu(gate) * up)
         return output
+
+
+def _replicated_projection(
+    x: torch.Tensor, weight: torch.Tensor, *, tp_size: int
+) -> torch.Tensor:
+    """``x @ weight.T`` for rows that every TP rank holds identically.
+
+    Past the multicast range each rank computes one output-column shard and the
+    TP group gathers them (``prefill_gemm_ag``), reading 1/TP of the weight. SP
+    and DP attention give the ranks different rows, so they keep the full GEMM.
+    """
+    if (
+        tp_size > 1
+        and not getattr(get_forward(), "sp_active", False)
+        and not is_dp_attention_enabled()
+    ):
+        group = get_parallel().tp_group
+        if prefill_gemm_ag_supported(group, x, weight):
+            return prefill_gemm_ag(group, x, weight)
+    return bf16_gemm_dispatch(x, weight, None)
 
 
 class MuseSpark1xMoE(nn.Module):
@@ -547,12 +581,11 @@ class MuseSpark1xMoE(nn.Module):
             self.pre_expert_proj is not None
             and self.tp_size in (4, 8)
             and torch.cuda.is_available()
-            and torch.cuda.get_device_capability() == (10, 3)
+            and torch.cuda.get_device_capability() in _PROJECTION_SPLIT_CAPABILITIES
         ):
             ca_comm = get_parallel().tp_group.ca_comm
-            reserve_projection_workspace(
-                ca_comm, max(self.expert_hidden_size, self.hidden_size)
-            )
+            for n in (self.expert_hidden_size, self.hidden_size):
+                reserve_projection_workspace(ca_comm, n)
         self.pre_expert_norm = MuseSpark1xRMSNorm(
             self.expert_hidden_size,
             eps=config.rms_norm_eps,
@@ -735,7 +768,9 @@ class MuseSpark1xMoE(nn.Module):
                 if self._defers_unpool_gather(comm, output.shape[0]):
                     return gemm_local(comm, output, self.post_expert_proj.weight)
                 return gemm_ag(comm, output, self.post_expert_proj.weight)
-            output = bf16_gemm_dispatch(output, self.post_expert_proj.weight, None)
+            output = _replicated_projection(
+                output, self.post_expert_proj.weight, tp_size=self.tp_size
+            )
         return output
 
     def _defers_unpool_gather(self, comm, num_tokens: int) -> bool:
@@ -811,13 +846,14 @@ class MuseSpark1xMoE(nn.Module):
             if (
                 self.tp_size in (4, 8)
                 and not sp_active
-                and torch.cuda.get_device_capability(hidden_states.device) == (10, 3)
+                and torch.cuda.get_device_capability(hidden_states.device)
+                in _PROJECTION_SPLIT_CAPABILITIES
                 and gemm_ag_supported(comm, hidden_states, self.pre_expert_proj.weight)
             ):
                 expert_input = gemm_ag(comm, hidden_states, self.pre_expert_proj.weight)
             else:
-                expert_input = bf16_gemm_dispatch(
-                    hidden_states, self.pre_expert_proj.weight, None
+                expert_input = _replicated_projection(
+                    hidden_states, self.pre_expert_proj.weight, tp_size=self.tp_size
                 )
         if prepare_early:
             prepared_input = self.experts.prepare_input(

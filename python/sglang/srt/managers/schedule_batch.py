@@ -2524,6 +2524,9 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
     # CPU twin of mix_running_indices; lets the overlap tail resolve gather
     # pinned mirrors without a device sync.
     mix_running_indices_cpu: Optional[torch.Tensor] = None
+    # Tokens each running request carries in a MIXED batch: 1 = its pending token
+    # (a plain decode), > 1 = a speculative verify block.
+    mix_running_tail_len: int = 1
     input_embeds: torch.Tensor = None  # shape: [b, hidden_size], float32
 
     # Token replacement embeddings and absolute positions (optional).
@@ -3264,7 +3267,8 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         # For split prefill, we need to set the forward mode to SPLIT_PREFILL
         self.forward_mode = ForwardMode.SPLIT_PREFILL
 
-    def mix_with_running(self, running_batch: ScheduleBatch):
+    def mix_with_running(self, running_batch: ScheduleBatch, tail_len: int = 1):
+        assert tail_len == 1 or not self.spec_algorithm.is_none()
         self.forward_mode = ForwardMode.MIXED
         running_bs = running_batch.batch_size()
 
@@ -3289,20 +3293,27 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         self.mix_running_indices_cpu = running_batch.req_pool_indices_cpu
         if not self.spec_algorithm.is_none():
             # Spec keeps no per-step out_cache_loc on the running batch; gather
-            # each tail's bonus slot at the committed length (rebound under overlap).
+            # each tail's slots from the committed length on (rebound under overlap).
             tail_base = torch.tensor(
                 [r.seqlen - 1 for r in running_batch.reqs],
                 dtype=torch.int64,
                 device=self.seq_lens.device,
             )
-            running_out_cache_loc = self.req_to_token_pool.req_to_token[
-                running_batch.req_pool_indices.long(),
-                tail_base,
-            ].to(self.out_cache_loc.dtype)
+            tail_cols = tail_base[:, None] + torch.arange(
+                tail_len, device=tail_base.device
+            )
+            running_out_cache_loc = (
+                self.req_to_token_pool.req_to_token[
+                    running_batch.req_pool_indices.long()[:, None], tail_cols
+                ]
+                .reshape(-1)
+                .to(self.out_cache_loc.dtype)
+            )
             # The spec relay is unresolved at schedule time, so merge_batch
             # would null seq_lens_cpu; rebuild the tails from request state.
             running_seq_lens_cpu = torch.tensor(
-                [int(r.seqlen) for r in running_batch.reqs], dtype=torch.int64
+                [int(r.seqlen) - 1 + tail_len for r in running_batch.reqs],
+                dtype=torch.int64,
             )
             if self.seq_lens_cpu is None:
                 merged_seq_lens_cpu = running_seq_lens_cpu
@@ -3348,21 +3359,50 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         if merged_seq_lens_cpu is not None:
             self.seq_lens_cpu = merged_seq_lens_cpu
         if tail_base is not None:
-            # Spec seq_lens sit at the committed base (bonus token pending);
-            # this step commits it, so tails carry base + 1 or attention drops the row.
+            # Spec seq_lens sit at the committed base (bonus token pending); tails
+            # carry base + tail_len (this step's tokens) or attention drops rows.
             merged = self.seq_lens.clone()
-            merged[-running_bs:] = tail_base + 1
+            merged[-running_bs:] = tail_base + tail_len
             self.seq_lens = merged
 
         # NOTE: prefix_len is what has been cached, but we don't cache each decode step
         self.prefix_lens = self.prefix_lens + running_prefix_lens
-        self.extend_lens = self.extend_lens + [1] * running_bs
-        self.extend_num_tokens = self.extend_num_tokens + running_bs
+        self.extend_lens = self.extend_lens + [tail_len] * running_bs
+        self.extend_num_tokens = self.extend_num_tokens + tail_len * running_bs
+        self.mix_running_tail_len = tail_len
         # TODO (lianmin): Revisit this. It should be seq_len - 1
         self.extend_logprob_start_lens = (
             self.extend_logprob_start_lens + [0] * running_bs
         )
         self.is_prefill_only = False
+
+    def mixed_running_tails(self, spec_info: SpecInput) -> ScheduleBatch:
+        """The running rows of a MIXED batch as a DECODE batch at their committed
+        lengths (valid after the forward-entry late bind). Read-only on self:
+        a speculative worker verifies these rows inside the mixed forward."""
+        start = len(self.reqs) - len(self.decoding_reqs)
+        tail_len = self.mix_running_tail_len
+        seq_lens_cpu = self.seq_lens_cpu[start:] - tail_len
+        return ScheduleBatch(
+            reqs=self.decoding_reqs,
+            req_to_token_pool=self.req_to_token_pool,
+            token_to_kv_pool_allocator=self.token_to_kv_pool_allocator,
+            tree_cache=self.tree_cache,
+            model_config=self.model_config,
+            enable_overlap=self.enable_overlap,
+            device=self.device,
+            forward_mode=ForwardMode.DECODE,
+            spec_algorithm=self.spec_algorithm,
+            spec_info=spec_info,
+            req_pool_indices=self.req_pool_indices[start:],
+            seq_lens=self.seq_lens[start:] - tail_len,
+            seq_lens_cpu=seq_lens_cpu,
+            seq_lens_sum=int(seq_lens_cpu.sum()),
+            can_run_decode_cuda_graph=self.can_run_decode_cuda_graph,
+            sampling_info=self.sampling_info.select_rows(
+                start=start, stop=len(self.reqs), reqs=self.decoding_reqs
+            ),
+        )
 
     def convert_decode_to_extend(self):
         """View every decode request as a 1-token extend with its context as
@@ -4010,6 +4050,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             return_hidden_states=self.return_hidden_states,
             return_hidden_states_mode=self.return_hidden_states_mode,
             decoding_reqs=self.decoding_reqs,
+            mix_running_tail_len=self.mix_running_tail_len,
             spec_algorithm=self.spec_algorithm,
             spec_info=self.spec_info,
             dp_spec_prefill_coordination_metadata=self.dp_spec_prefill_coordination_metadata,

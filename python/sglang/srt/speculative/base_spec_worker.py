@@ -167,6 +167,12 @@ class BaseSpecWorker(ABC):
         target's swa sub-pool; 0 when the target's own window covers them."""
         return 0
 
+    @property
+    def mixed_verify_tail_len(self) -> int:
+        """Tokens a running request verifies inside a mixed chunked-prefill batch;
+        1 when it only commits its pending token there."""
+        return 1
+
     def weight_update_runners(self) -> list[tuple[str, ModelRunner]]:
         """(role, runner) pairs weight ops apply to; [] when the draft owns no weights."""
         # NGRAM and UNO have no draft model

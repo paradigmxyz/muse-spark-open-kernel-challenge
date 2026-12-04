@@ -20,7 +20,7 @@ from sglang.srt.sampling.watermarking.core import build_watermark_batch_config
 from sglang.srt.utils.common import is_pin_memory_available
 
 if TYPE_CHECKING:
-    from sglang.srt.managers.schedule_batch import ScheduleBatch
+    from sglang.srt.managers.schedule_batch import Req, ScheduleBatch
     from sglang.srt.sampling.sampling_observer import SamplingObserver
 
 
@@ -290,19 +290,7 @@ class SamplingBatchInfo:
             top_ks=top_ks,
             min_ps=min_ps,
             sampling_seed=sampling_seed,
-            is_all_greedy=all(r.sampling_params.top_k <= 1 for r in reqs),
-            is_any_greedy=any(r.sampling_params.top_k <= 1 for r in reqs),
-            need_top_p_sampling=any(r.sampling_params.top_p != 1.0 for r in reqs),
-            need_top_k_sampling=any(r.sampling_params.top_k != TOP_K_ALL for r in reqs),
-            need_min_p_sampling=any(r.sampling_params.min_p > 0 for r in reqs),
-            npu_top_k_top_p_eligible=all(
-                1 <= r.sampling_params.top_k <= 1024 for r in reqs
-            ),
-            max_top_k=(
-                max(r.sampling_params.top_k for r in reqs)
-                if reqs and all(1 <= r.sampling_params.top_k < TOP_K_ALL for r in reqs)
-                else None
-            ),
+            **cls._host_sampling_flags(reqs),
             vocab_size=vocab_size,
             penalizer_orchestrator=penalizer_orchestrator,
             has_custom_logit_processor=has_custom_logit_processor,
@@ -325,6 +313,64 @@ class SamplingBatchInfo:
         )
         ret.adjusted_from_schedule_batch(batch, vocab_size)
         return ret
+
+    @staticmethod
+    def _host_sampling_flags(reqs: List[Req]) -> Dict[str, Any]:
+        return dict(
+            is_all_greedy=all(r.sampling_params.top_k <= 1 for r in reqs),
+            is_any_greedy=any(r.sampling_params.top_k <= 1 for r in reqs),
+            need_top_p_sampling=any(r.sampling_params.top_p != 1.0 for r in reqs),
+            need_top_k_sampling=any(r.sampling_params.top_k != TOP_K_ALL for r in reqs),
+            need_min_p_sampling=any(r.sampling_params.min_p > 0 for r in reqs),
+            npu_top_k_top_p_eligible=all(
+                1 <= r.sampling_params.top_k <= 1024 for r in reqs
+            ),
+            max_top_k=(
+                max(r.sampling_params.top_k for r in reqs)
+                if reqs and all(1 <= r.sampling_params.top_k < TOP_K_ALL for r in reqs)
+                else None
+            ),
+        )
+
+    def select_rows(
+        self, *, start: int, stop: int, reqs: List[Req]
+    ) -> SamplingBatchInfo:
+        """Forward-only copy of rows [start, stop) (requests ``reqs``) for plain
+        sampling: no penalty, grammar, logit bias, custom logit processor, sampling
+        mask or watermark."""
+        assert self.acc_additive_penalties is None and not (
+            self.penalizer_orchestrator and self.penalizer_orchestrator.is_required
+        )
+        assert self.grammars is None and self.logit_bias is None
+        assert self.custom_logit_processor is None
+        assert self.sampling_mask_batch_indices is None
+        assert not self.has_watermark_candidates
+        rows = slice(start, stop)
+
+        def take(value):
+            return None if value is None else value[rows]
+
+        return dataclasses.replace(
+            self,
+            temperatures=self.temperatures[rows],
+            top_ps=self.top_ps[rows],
+            top_ks=self.top_ks[rows],
+            min_ps=self.min_ps[rows],
+            sampling_seed=take(self.sampling_seed),
+            rids_int=take(self.rids_int),
+            bootstrap_room_ids_int=take(self.bootstrap_room_ids_int),
+            return_sampling_masks=take(self.return_sampling_masks),
+            return_sampling_support_logprobs=take(
+                self.return_sampling_support_logprobs
+            ),
+            sampling_mask_top_ks=take(self.sampling_mask_top_ks),
+            watermark_keys=take(self.watermark_keys),
+            watermark_context_windows=take(self.watermark_context_windows),
+            watermark_enabled=take(self.watermark_enabled),
+            watermark_candidates_host=take(self.watermark_candidates_host),
+            penalizer_orchestrator=None,
+            **self._host_sampling_flags(reqs),
+        )
 
     # placeholder for override
     def adjusted_from_schedule_batch(self, batch: ScheduleBatch, vocab_size: int):

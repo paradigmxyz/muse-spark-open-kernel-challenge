@@ -289,8 +289,18 @@ class SchedulerBatchResultProcessor:
                 result.extend_logprob_start_len_per_req,
             )
 
-            # Move next_token_ids and logprobs to cpu
-            next_token_ids = next_token_ids.tolist()
+            # Move next_token_ids and logprobs to cpu. Tails that verified a draft
+            # block pad every row to the block width; a prefill row has one token.
+            accept_runs = (
+                self._split_accept_runs(result)
+                if batch.forward_mode.is_mixed() and batch.mix_running_tail_len > 1
+                else None
+            )
+            if accept_runs is None:
+                next_token_ids = next_token_ids.tolist()
+            else:
+                next_token_ids = [run[0] for run in accept_runs]
+            tail_start = len(batch.reqs) - len(batch.decoding_reqs or ())
             self.move_logprobs_to_cpu(batch=batch, logits_output=logits_output)
             self.materialize_sampling_mask_output(batch.reqs, logits_output)
 
@@ -360,6 +370,8 @@ class SchedulerBatchResultProcessor:
                         self.beam_coordinator.commit_prefill(
                             req, up_to_tick=batch.forward_iter
                         )
+                    elif accept_runs is not None and i >= tail_start:
+                        self._commit_mixed_verify_tail(req, accept_runs[i])
                     else:
                         # req output_ids are set here
                         req.output_ids.append(next_token_id)
@@ -371,6 +383,7 @@ class SchedulerBatchResultProcessor:
                     # so the next spec prepare_for_decode reserves from the right base.
                     if (
                         not req.finished()
+                        and accept_runs is None
                         and batch.decoding_reqs
                         and req in batch.decoding_reqs
                         and not batch.spec_algorithm.is_none()
@@ -443,6 +456,16 @@ class SchedulerBatchResultProcessor:
                         )
 
                     req.time_stats.set_last_chunked_prefill_finish_time()
+
+            if accept_runs is not None:
+                num_tails = len(accept_runs) - tail_start
+                num_accept_tokens = sum(len(run) for run in accept_runs[tail_start:])
+                self.metrics_reporter.num_generated_tokens += num_accept_tokens
+                self.metrics_reporter.update_spec_metrics(
+                    num_tails,
+                    num_accept_tokens - num_tails,
+                    num_accept_tokens=num_accept_tokens,
+                )
 
             if auxiliary_output is not None:
                 self.consume_auxiliary_output(
@@ -766,6 +789,27 @@ class SchedulerBatchResultProcessor:
                 )
             logprob_pt += num_input_logprobs
         return logprob_pt
+
+    @staticmethod
+    def _split_accept_runs(result: GenerationBatchResult) -> List[List[int]]:
+        """Each row's committed tokens, from a result padded to its row stride."""
+        stride = _get_speculative_output_stride(result)
+        flat_ids = result.next_token_ids.tolist()
+        return [
+            flat_ids[i * stride : i * stride + n]
+            for i, n in enumerate(result.accept_lens.tolist())
+        ]
+
+    def _commit_mixed_verify_tail(self, req: Req, accept_tokens: List[int]) -> None:
+        """Commit the run a running request verified in a mixed batch, like decode."""
+        num_accept_tokens = len(accept_tokens)
+        req.kv.kv_committed_len += num_accept_tokens
+        req.spec_verify_ct += 1
+        req.spec_num_correct_drafts += num_accept_tokens - 1
+        req.update_spec_correct_drafts_histogram(num_accept_tokens - 1)
+        req.output_ids.extend(accept_tokens)
+        self._maybe_update_reasoning_tokens(req, accept_tokens)
+        req.update_finish_state(num_accept_tokens)
 
     def _resolve_spec_v2_tokens(
         self,
