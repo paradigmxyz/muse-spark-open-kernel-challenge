@@ -95,11 +95,11 @@ def _map_topk_ids_to_local_experts(
     topk_ids: torch.Tensor, local_expert_mapping: torch.Tensor
 ) -> torch.Tensor:
     """Map global expert ids while preserving the ``-1`` drop sentinel."""
-    return torch.where(
-        topk_ids < 0,
-        -1,
-        local_expert_mapping[topk_ids.clamp_min(0)],
-    )
+    # index_select takes int32 ids as they are; advanced indexing would first
+    # copy them to int64 (one extra kernel per MoE call).
+    safe_ids = topk_ids.clamp_min(0)
+    local_ids = local_expert_mapping.index_select(0, safe_ids.reshape(-1))
+    return torch.where(topk_ids < 0, -1, local_ids.view(safe_ids.shape))
 
 
 def _keeps_global_expert_ids(backend: Optional[MoeRunnerBackendLike]) -> bool:

@@ -58,6 +58,66 @@ def set_kv_buffer_prefix_valid_tiled(
 
 
 @triton.jit
+def set_kv_buffer_prefix_valid_tiled_layers(
+    src_k_ptr,
+    src_v_ptr,
+    dst_k_ptrs,
+    dst_v_ptrs,
+    loc_2d_ptr,
+    commit_len_ptr,
+    src_k_layer_stride,
+    src_v_layer_stride,
+    src_k_row_stride,
+    src_v_row_stride,
+    dst_k_row_stride,
+    dst_v_row_stride,
+    num_reqs,
+    block_size,
+    ROW_BYTES: tl.constexpr,
+    BYTES_PER_TILE: tl.constexpr,
+):
+    """set_kv_buffer_prefix_valid_tiled for several layers in one launch.
+
+    Axis 0 is layer * num_reqs + req; dst_*_ptrs hold one buffer base per layer.
+    """
+    pid = tl.program_id(0)
+    layer = (pid // num_reqs).to(tl.int64)
+    bid = pid % num_reqs
+    row = tl.program_id(1)
+    tid = tl.program_id(2)
+
+    commit_len = tl.load(commit_len_ptr + bid)
+    if row >= commit_len:
+        return
+
+    byte_off = tid * BYTES_PER_TILE + tl.arange(0, BYTES_PER_TILE)
+    mask_byte = byte_off < ROW_BYTES
+    tl.multiple_of(byte_off, 16)
+
+    loc = tl.load(loc_2d_ptr + bid * block_size + row)
+    src_row = bid * block_size + row
+
+    src_k_ptr = tl.cast(src_k_ptr, tl.pointer_type(tl.uint8))
+    src_v_ptr = tl.cast(src_v_ptr, tl.pointer_type(tl.uint8))
+    dst_k_ptr = tl.cast(tl.load(dst_k_ptrs + layer), tl.pointer_type(tl.uint8))
+    dst_v_ptr = tl.cast(tl.load(dst_v_ptrs + layer), tl.pointer_type(tl.uint8))
+
+    src_k_row_ptr = (
+        src_k_ptr + layer * src_k_layer_stride + src_row * src_k_row_stride + byte_off
+    )
+    src_v_row_ptr = (
+        src_v_ptr + layer * src_v_layer_stride + src_row * src_v_row_stride + byte_off
+    )
+    dst_k_row_ptr = dst_k_ptr + loc * dst_k_row_stride + byte_off
+    dst_v_row_ptr = dst_v_ptr + loc * dst_v_row_stride + byte_off
+
+    k_val = tl.load(src_k_row_ptr, mask=mask_byte, other=0)
+    v_val = tl.load(src_v_row_ptr, mask=mask_byte, other=0)
+    tl.store(dst_k_row_ptr, k_val, mask=mask_byte)
+    tl.store(dst_v_row_ptr, v_val, mask=mask_byte)
+
+
+@triton.jit
 def _saturate_to_fp8_range(val, FP8_MAX: tl.constexpr, DTYPE: tl.constexpr):
     """Clamp into the FP8 range, leaving NaN untouched.
 

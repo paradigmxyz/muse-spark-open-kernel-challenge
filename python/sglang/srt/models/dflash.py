@@ -681,6 +681,9 @@ class DFlashDraftModel(nn.Module):
 
     decoder_layer_cls = DFlashDecoderLayer
     supports_fused_context_kv = True
+    # Every TP rank projects the same rows, so the replicated `fc` can be split
+    # by output column and all-gathered; drafts that project per-rank rows opt out.
+    shards_fc_over_tp = True
     # Layer prefixes and a quant_config-aware `fc`, for quantized checkpoints.
     supports_quantization = False
 
@@ -839,10 +842,36 @@ class DFlashDraftModel(nn.Module):
                 "This usually means the target model is capturing a different number of layer features than "
                 "the draft checkpoint/config expects."
             )
-        projected = self.fc(target_hidden)
-        if self.quantizable:
-            projected = projected[0]
+        if self._can_shard_fc(target_hidden):
+            projected = self._fc_column_sharded(target_hidden)
+        else:
+            projected = self.fc(target_hidden)
+            if self.quantizable:
+                projected = projected[0]
         return self.hidden_norm(projected)
+
+    def _can_shard_fc(self, target_hidden: torch.Tensor) -> bool:
+        if not self.shards_fc_over_tp or self.quantizable:
+            return False
+        tp_group = get_parallel().tp_group
+        return (
+            tp_group.world_size > 1
+            and self.fc.out_features % tp_group.world_size == 0
+            and target_hidden.is_cuda
+            and not torch.cuda.is_current_stream_capturing()
+        )
+
+    def _fc_column_sharded(self, target_hidden: torch.Tensor) -> torch.Tensor:
+        # The replicated fc weight is [out, in]; each rank reads only its rows
+        # (out / tp of the bytes), and the gather restores the full output in rank order.
+        tp_group = get_parallel().tp_group
+        shard_size = self.fc.out_features // tp_group.world_size
+        weight_shard = self.fc.weight.narrow(
+            0, tp_group.rank_in_group * shard_size, shard_size
+        )
+        return tensor_model_parallel_all_gather(
+            F.linear(target_hidden, weight_shard), dim=-1
+        )
 
     @torch.no_grad()
     def forward(
