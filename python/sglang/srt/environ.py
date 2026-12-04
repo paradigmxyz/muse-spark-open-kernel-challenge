@@ -1183,6 +1183,12 @@ class Envs:
     # Disable to save the additional weight memory or allow online updates.
     SGLANG_OPT_HOPPER_BLOCK_FP8_BF16 = EnvBool(True)
     SGLANG_MOE_NVFP4_DISPATCH = EnvBool(False)
+    # Run Muse Spark's NVFP4 experts with the grouped NVFP4 W4A16 MoE kernel
+    # instead of Marlin. Takes effect only on sm_90 (capability 9.0) under the
+    # Marlin MoE backend, for expert shapes the kernel takes, and only after
+    # the kernel has built and passed its self-check at model load; otherwise
+    # the experts run on Marlin. 0 skips the kernel and its self-check.
+    SGLANG_ENABLE_NVFP4_W4A16_SM90_MOE = EnvBool(True)
     SGLANG_NVFP4_CKPT_FP8_GEMM_IN_ATTN = EnvBool(False)
     SGLANG_NVFP4_CKPT_FP8_NEXTN_MOE = EnvBool(False)
     # GLM NextN (MTP): cast the draft layer's bf16 fused MoE to per-channel FP8

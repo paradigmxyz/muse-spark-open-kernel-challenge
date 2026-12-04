@@ -12,7 +12,7 @@ one fixed TP8 shape, this gathers slices an external GEMM already computed.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, Optional, Sequence
 
 import torch
 
@@ -32,6 +32,15 @@ if TYPE_CHECKING:
 
 SMALL_PROJECTION_MAX_TOKENS = 8
 MAX_TOKENS = 512
+# (device capability, TP world size) -> row bound per output width, for the
+# setups where slice GEMM + all-gather was measured against the replicated GEMM.
+_SPLIT_MAX_TOKENS = {
+    ((10, 3), 4): {4096: MAX_TOKENS, 8192: MAX_TOKENS},
+    ((10, 3), 8): {4096: MAX_TOKENS, 8192: MAX_TOKENS},
+    # SM90 pays the [M, N] gather inline (the deferred gather needs SM10x);
+    # on H200 the 8192-wide gather outgrows the GEMM saving past 64 rows.
+    ((9, 0), 8): {4096: MAX_TOKENS, 8192: 64},
+}
 _VEC = 8
 
 
@@ -45,6 +54,31 @@ def _jit_module(n: int, world_size: int) -> Module:
         cuda_wrappers=[("run", f"MuseSparkAllGather<{args}>::run")],
         extra_cuda_cflags=["-O3"],
     )
+
+
+def _split_bounds(world_size: int, device: Optional[torch.device]) -> dict[int, int]:
+    key = (torch.cuda.get_device_capability(device), world_size)
+    return _SPLIT_MAX_TOKENS.get(key, {})
+
+
+def splits_projections(world_size: int, device: Optional[torch.device] = None) -> bool:
+    """Whether this arch and TP size split projections past the small-M range."""
+    return bool(_split_bounds(world_size, device))
+
+
+def projection_max_tokens(
+    world_size: int, n: int, device: Optional[torch.device] = None
+) -> int:
+    """Largest M that runs as slice GEMM + all-gather instead of a replicated GEMM."""
+    return _split_bounds(world_size, device).get(n, SMALL_PROJECTION_MAX_TOKENS)
+
+
+def projection_push_bytes(
+    world_size: int, widths: Sequence[int], device: Optional[torch.device] = None
+) -> int:
+    """Push slot bytes the split projections of these output widths gather; 0 if none."""
+    bounds = _split_bounds(world_size, device)
+    return max((bounds[n] * n * 2 for n in widths if n in bounds), default=0)
 
 
 def gemm_ag_supported(
@@ -66,15 +100,7 @@ def gemm_ag_supported(
     m, k = x.shape
     n = weight.shape[0]
     return (
-        1 <= m <= MAX_TOKENS
-        and (
-            m <= SMALL_PROJECTION_MAX_TOKENS
-            or (
-                comm.world_size in (4, 8)
-                and n in (4096, 8192)
-                and torch.cuda.get_device_capability(x.device) == (10, 3)
-            )
-        )
+        1 <= m <= projection_max_tokens(comm.world_size, n, x.device)
         and weight.shape[1] == k
         and n % (comm.world_size * _VEC) == 0
         and m * n * 2 <= comm.max_push_size
