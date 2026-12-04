@@ -125,6 +125,20 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
     )
 
     def _process_weights_for_marlin(self, layer):
+        from sglang.srt.layers.muse_spark import muse_spark_okc_moe as okc
+
+        if okc.supports(
+            hidden_size=layer.hidden_size,
+            intermediate_size=layer.intermediate_size_per_partition,
+            num_local_experts=layer.num_local_experts,
+        ):
+            # Re-lays the experts in place for the OKC kernels; no Marlin copy is made.
+            layer.okc_experts = okc.OkcExperts.from_layer(
+                layer,
+                local_start=layer.local_expert_offset,
+                num_experts=layer.global_num_experts,
+            )
+            return None
         for alias, native in self._MARLIN_PARAM_ALIASES:
             setattr(layer, alias, getattr(layer, native))
         result = super().process_weights_after_loading(layer)
