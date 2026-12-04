@@ -109,6 +109,34 @@ def get_scalar_type(
         return scalar_types.uint4b8 if num_bits == 4 else scalar_types.uint8b128
 
 
+MARLIN_MOE_BLOCK_SIZE_M_CANDIDATES = (16, 32, 48, 64)
+
+
+def select_marlin_moe_block_size_m(
+    num_tokens: int, topk: int, global_num_experts: int
+) -> int:
+    """Pick the Marlin MoE M tile from the expected rows per expert.
+
+    Routes spread over all ``global_num_experts``, so each expert -- local or
+    not -- expects ``num_tokens * topk / global_num_experts`` rows. Dividing by
+    the local expert count instead overestimates that load by the EP size and
+    picks tiles up to 8x taller than the rows they hold, which Marlin then
+    computes as padding.
+
+    The 8-row tile only pays off when experts average under one row; past that
+    it measures no faster than 16 rows while doubling the M blocks, whose
+    split-K reduction order then varies run to run. Taller tiles start once the
+    expected rows fill 70% of the shorter one.
+    """
+    rows_per_expert = num_tokens * topk / global_num_experts
+    if rows_per_expert < 1:
+        return 8
+    for block_size_m in MARLIN_MOE_BLOCK_SIZE_M_CANDIDATES:
+        if rows_per_expert / block_size_m < 0.7:
+            return block_size_m
+    return MARLIN_MOE_BLOCK_SIZE_M_CANDIDATES[-1]
+
+
 def swiglu_limit_func(
     output: torch.Tensor,
     input: torch.Tensor,  # first half is gate, second half is up
@@ -243,14 +271,10 @@ def fused_marlin_moe(
     topk = topk_ids.shape[1]
     gemm1_n = 2 * N if is_gated else N
 
-    # M block size selection logic
-    # TODO: tune this further for specific models
-    for block_size_m in [8, 16, 32, 48, 64]:
-        if M * topk / E / block_size_m < 0.9:
-            break
-
     if global_num_experts == -1:
         global_num_experts = E
+    block_size_m = select_marlin_moe_block_size_m(M, topk, global_num_experts)
+
     if (
         M == 1
         and topk <= 32

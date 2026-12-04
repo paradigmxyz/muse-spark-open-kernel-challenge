@@ -50,7 +50,6 @@ if TYPE_CHECKING:
 _NVFP4_PER_TOKEN_SCALE_INV = 1.0 / (448.0 * 6.0)
 
 _MARLIN_SHAPE_ALIGNMENT = 64
-_MARLIN_BLOCK_SIZE_M_CANDIDATES = (8, 16, 32, 48, 64)
 
 
 def _resolve_moe_runner_backend():
@@ -167,10 +166,13 @@ class MuseSpark1xFp4Experts(nn.Module):
         )
         self.register_buffer("_post_expert_norm_weight", None, persistent=False)
 
+        # Global -> local expert id, -1 for experts on other ranks. The trailing
+        # -1 slot is what the -1 drop sentinel indexes (negative indices wrap),
+        # so mapping the routes is a single gather.
         expert_map = None
         if num_local_experts != num_experts:
             start = local_expert_offset
-            expert_map = torch.full((num_experts,), -1, dtype=torch.int32)
+            expert_map = torch.full((num_experts + 1,), -1, dtype=torch.int32)
             expert_map[start : start + num_local_experts] = torch.arange(
                 num_local_experts, dtype=torch.int32
             )
@@ -389,10 +391,9 @@ class MuseSpark1xFp4Experts(nn.Module):
         from sglang.kernels.ops.activation.activation import silu_and_mul
         from sglang.kernels.ops.moe.moe_wna16_marlin import moe_wna16_marlin_gemm
         from sglang.srt.layers.moe.fused_moe_triton import moe_align_block_size
-        from sglang.srt.layers.moe.token_dispatcher.standard import (
-            _map_topk_ids_to_local_experts,
+        from sglang.srt.layers.moe.fused_moe_triton.fused_marlin_moe import (
+            select_marlin_moe_block_size_m,
         )
-        from sglang.srt.layers.quantization.marlin_utils import marlin_make_workspace
 
         hidden_states = hidden_states.contiguous()
         num_tokens, size_k = hidden_states.shape
@@ -401,16 +402,21 @@ class MuseSpark1xFp4Experts(nn.Module):
         gemm1_n = 2 * size_n
         expert_map = self._expert_map
 
-        local_topk_ids = topk_ids.to(torch.int32)
+        # After mapping, remote routes are -1 like dropped ones, so both the
+        # aligner and Marlin see a purely local problem: the inactive blocks
+        # sort first and Marlin skips them by count instead of scanning.
         if expert_map is not None:
-            local_topk_ids = _map_topk_ids_to_local_experts(local_topk_ids, expert_map)
+            local_topk_ids = expert_map[topk_ids]
+        else:
+            local_topk_ids = topk_ids.to(torch.int32)
         local_topk_ids = local_topk_ids.contiguous()
         topk_weights = topk_scores.to(torch.float32).contiguous()
 
-        for block_size_m in _MARLIN_BLOCK_SIZE_M_CANDIDATES:
-            if num_tokens * topk / self.num_local_experts / block_size_m < 0.9:
-                break
+        block_size_m = select_marlin_moe_block_size_m(
+            num_tokens, topk, self.global_num_experts
+        )
 
+        # The single-token aligner needs distinct ids; EP leaves repeated -1s.
         if num_tokens == 1 and topk <= 32 and expert_map is None:
             from sglang.kernels.ops.moe.moe_align_single_token import (
                 moe_align_single_token,
@@ -422,21 +428,18 @@ class MuseSpark1xFp4Experts(nn.Module):
                 )
             )
         else:
-            align_num_experts = (
-                self.global_num_experts
-                if expert_map is not None
-                else self.num_local_experts
-            )
             sorted_token_ids, expert_ids, num_tokens_post_padded = moe_align_block_size(
                 local_topk_ids,
                 block_size_m,
-                align_num_experts,
-                return_inactive_prefix_count=expert_map is None,
+                self.num_local_experts,
+                return_inactive_prefix_count=True,
             )
 
         # Both aligners emit ascending block IDs with inactive blocks first;
         # no expert remapping occurs after this ordering is established.
-        workspace = marlin_make_workspace(hidden_states.device, max_blocks_per_sm=4)
+        # Marlin leaves its locks zeroed on exit, so the layer's workspace from
+        # weight preparation is reused instead of re-zeroing one per call.
+        workspace = self.workspace
         cache2 = torch.empty(
             (num_tokens * topk, size_n),
             device=hidden_states.device,
@@ -468,7 +471,7 @@ class MuseSpark1xFp4Experts(nn.Module):
             moe_block_size=block_size_m,
             top_k=topk,
             mul_topk_weights=False,
-            is_ep=expert_map is not None,
+            is_ep=False,
             b_q_type=scalar_types.float4_e2m1f,
             size_m=num_tokens,
             size_n=gemm1_n,
@@ -478,7 +481,7 @@ class MuseSpark1xFp4Experts(nn.Module):
             use_fp32_reduce=True,
             is_zp_float=False,
             expert_ids_are_sorted=True,
-            has_inactive_prefix_count=expert_map is None,
+            has_inactive_prefix_count=True,
         )
         silu_and_mul(
             cache1.view(-1, gemm1_n),
@@ -504,7 +507,7 @@ class MuseSpark1xFp4Experts(nn.Module):
             moe_block_size=block_size_m,
             top_k=1,
             mul_topk_weights=False,
-            is_ep=expert_map is not None,
+            is_ep=False,
             b_q_type=scalar_types.float4_e2m1f,
             size_m=num_tokens * topk,
             size_n=size_k,
@@ -514,7 +517,7 @@ class MuseSpark1xFp4Experts(nn.Module):
             use_fp32_reduce=True,
             is_zp_float=False,
             expert_ids_are_sorted=True,
-            has_inactive_prefix_count=expert_map is None,
+            has_inactive_prefix_count=True,
         ).view(num_tokens, topk, size_k), local_topk_ids
 
     def _forward_marlin(

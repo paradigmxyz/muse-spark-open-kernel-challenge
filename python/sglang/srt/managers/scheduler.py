@@ -221,6 +221,7 @@ from sglang.srt.managers.schedule_batch import (
 )
 from sglang.srt.managers.schedule_policy import (
     AddReqResult,
+    InflightPrefixTracker,
     PrefillAdder,
     SchedulePolicy,
     mamba_prefill_chunk_grid,
@@ -497,6 +498,12 @@ class Scheduler(
         self.enable_lora = get_lora().enable_lora
         self.enable_lora_overlap_loading = get_lora().enable_lora_overlap_loading
         self.max_loras_per_batch = get_lora().max_loras_per_batch
+        defer_threshold = get_schedule().prefill_defer_inflight_prefix_threshold
+        self.inflight_prefix_tracker = (
+            InflightPrefixTracker(defer_threshold)
+            if defer_threshold is not None and not get_memory().disable_radix_cache
+            else None
+        )
         self.enable_overlap = (
             not get_schedule().disable_overlap_schedule and not use_mlx()
         )
@@ -4076,6 +4083,17 @@ class Scheduler(
 
         return NextBatchPlan(batch_to_run=ret, running_batch=running_batch)
 
+    def _release_unadmitted_mamba_state(self, req: Req) -> None:
+        # init_next_round_input() may stage deferred Mamba COW/clear metadata
+        # and allocate a Mamba slot before the request is turned away.
+        req.kv.mamba_cow_src_index = None
+        req.kv.mamba_needs_clear = False
+        if req.kv.holds_mamba and not getattr(req, "session", None):
+            self.tree_cache.req_to_token_pool.mamba_allocator.free(
+                req.kv.mamba_pool_idx.unsqueeze(-1)
+            )
+            req.kv.mamba_pool_idx = None
+
     def _get_new_batch_prefill_raw(
         self,
         prefill_delayer_single_pass: Optional[PrefillDelayerSinglePassExecutor],
@@ -4200,6 +4218,19 @@ class Scheduler(
         if mamba_allocator is not None:
             mamba_allocator.alloc_group_begin(len(self.waiting_queue))
         buffer_pipeline = self.tree_cache.buffer_pipeline
+        if self.inflight_prefix_tracker is not None:
+            # Under overlap scheduling the previous batch's prefills are not in
+            # the prefix cache yet when this batch is built.
+            last_prefill_reqs = (
+                self.last_batch.reqs
+                if self.enable_overlap
+                and self.last_batch is not None
+                and self.last_batch.forward_mode.is_extend()
+                else []
+            )
+            self.inflight_prefix_tracker.reset(
+                [self.chunked_req, *adder.can_run_list, *last_prefill_reqs]
+            )
         # Get requests from the waiting queue to a new prefill batch
         for req in self.waiting_queue:
             # A spent pass budget admits no one, even before the first
@@ -4267,11 +4298,20 @@ class Scheduler(
                 req.time_stats.observe_storage_staging_ready(staging_ready)
                 if not staging_ready:
                     continue
+            if (
+                self.inflight_prefix_tracker is not None
+                and self.inflight_prefix_tracker.should_defer(req)
+            ):
+                self._release_unadmitted_mamba_state(req)
+                continue
             res = adder.add_one_req(
                 req,
                 has_chunked_req=(self.chunked_req is not None),
                 truncation_align_size=self.truncation_align_size,
             )
+            added = len(adder.can_run_list) > 0 and req is adder.can_run_list[-1]
+            if added and self.inflight_prefix_tracker is not None:
+                self.inflight_prefix_tracker.add(req)
 
             if self.enable_lora:
                 running_loras.add(req.lora_id)
@@ -4286,17 +4326,8 @@ class Scheduler(
                 # Only free if the slot was freshly allocated in this batch (not
                 # pre-existing from a session). Session-held slots have their own
                 # lifecycle and freeing them here causes double-free.
-                added = len(adder.can_run_list) > 0 and req is adder.can_run_list[-1]
                 if not added:
-                    # init_next_round_input() may stage deferred Mamba COW/clear
-                    # metadata before add_one_req() rejects the request.
-                    req.kv.mamba_cow_src_index = None
-                    req.kv.mamba_needs_clear = False
-                    if req.kv.holds_mamba and not getattr(req, "session", None):
-                        self.tree_cache.req_to_token_pool.mamba_allocator.free(
-                            req.kv.mamba_pool_idx.unsqueeze(-1)
-                        )
-                        req.kv.mamba_pool_idx = None
+                    self._release_unadmitted_mamba_state(req)
                 break
 
         if mamba_allocator is not None:

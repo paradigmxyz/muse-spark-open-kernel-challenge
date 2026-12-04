@@ -40,7 +40,7 @@ from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from enum import Enum, auto
 from functools import lru_cache
-from typing import TYPE_CHECKING, Dict, List, Optional, Set, Union
+from typing import TYPE_CHECKING, Dict, Iterable, List, Optional, Set, Union
 
 import torch
 
@@ -566,6 +566,57 @@ class SchedulePolicy:
         if _ROUTING_KEY_POLICY_DEBUG_LOG:
             waiting_keys_after = [r.routing_key for r in waiting_queue]
             logger.info(f"waiting_keys_after={waiting_keys_after}")
+
+
+class InflightPrefixTracker:
+    """Finds waiting requests whose prefill would duplicate in-flight work.
+
+    Requests arriving together with a common prefix that is not cached yet
+    (e.g. a shared system prompt) would each prefill it in full. A request is
+    deferred when a sequence that is already being prefilled -- admitted
+    earlier in the batch being built, an in-flight chunked prefill, or the
+    previous batch whose results are not processed yet -- covers at least
+    ``threshold`` tokens past the request's own cache match. Those tokens
+    reach the prefix cache once that prefill is published, so the deferred
+    request reuses them on a later step instead of recomputing them.
+    """
+
+    def __init__(self, threshold: int):
+        self.threshold = threshold
+        self._inflight: List[Req] = []
+
+    def reset(self, inflight: Iterable[Optional[Req]]) -> None:
+        self._inflight = [r for r in inflight if r is not None]
+
+    def add(self, req: Req) -> None:
+        self._inflight.append(req)
+
+    def should_defer(self, req: Req) -> bool:
+        tokens = req.full_untruncated_fill_ids
+        cached = req.prefix_len + req.host_hit_length
+        # The matchable prefix stops one token short of the input (the last
+        # token is always computed to produce logits).
+        need = cached + self.threshold
+        if need > len(tokens) - 1:
+            return False
+        for other in self._inflight:
+            if other is req or (other.extra_key, other.cache_salt) != (
+                req.extra_key,
+                req.cache_salt,
+            ):
+                continue
+            seq = other.full_untruncated_fill_ids
+            if len(seq) < need or seq[need - 1] != tokens[need - 1]:
+                continue
+            if _same_prefix(seq, tokens, need):
+                return True
+        return False
+
+
+def _same_prefix(a, b, n: int) -> bool:
+    if type(a) is type(b):
+        return a[:n] == b[:n]
+    return list(a[:n]) == list(b[:n])
 
 
 class AddReqResult(Enum):
