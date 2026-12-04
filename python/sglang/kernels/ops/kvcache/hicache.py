@@ -432,27 +432,25 @@ def transfer_hicache_all_layer_staged_lf_pf(
         unroll=unroll,
         block_quota=block_quota,
     )
-    staging_page_capacity = staging_k.shape[0] // page_size
-    staging_k = staging_k.view(staging_k.shape[0], staging_k.shape[1], -1)
-    staging_v = staging_v.view(staging_v.shape[0], staging_v.shape[1], -1)
+    if src_page_indices.numel() == 0:
+        return
+    staging_tokens = staging_k.shape[0] // page_size * page_size
+    staging_k = staging_k[:staging_tokens].view(staging_tokens, staging_k.shape[1], -1)
+    staging_v = staging_v[:staging_tokens].view(staging_tokens, staging_v.shape[1], -1)
     dst_k = dst_k.view(dst_k.shape[0], dst_k.shape[1], -1)
     dst_v = dst_v.view(dst_v.shape[0], dst_v.shape[1], -1)
-    for page_begin in range(0, src_page_indices.numel(), staging_page_capacity):
-        chunk_pages = min(staging_page_capacity, src_page_indices.numel() - page_begin)
-        chunk_tokens = chunk_pages * page_size
-        module.launch_all_lf_pf_staged(
-            dst_k,
-            dst_v,
-            dst_indices[
-                page_begin * page_size : (page_begin + chunk_pages) * page_size
-            ],
-            staging_k[:chunk_tokens],
-            staging_v[:chunk_tokens],
-            src_page_indices[page_begin : page_begin + chunk_pages],
-            k_ptr_src,
-            v_ptr_src,
-            page_size,
-        )
+    # one call: the kernel walks the staging buffer chunk by chunk (a per-chunk Python loop cost ~20 us x 64 pages)
+    module.launch_all_lf_pf_staged(
+        dst_k,
+        dst_v,
+        dst_indices[: src_page_indices.numel() * page_size],
+        staging_k,
+        staging_v,
+        src_page_indices,
+        k_ptr_src,
+        v_ptr_src,
+        page_size,
+    )
 
 
 @debug_kernel_api
@@ -478,22 +476,19 @@ def transfer_hicache_all_layer_mla_staged_lf_pf(
         unroll=unroll,
         block_quota=block_quota,
     )
-    staging_page_capacity = staging.shape[0] // page_size
-    staging = staging.view(staging.shape[0], staging.shape[1], -1)
+    if src_page_indices.numel() == 0:
+        return
+    staging_tokens = staging.shape[0] // page_size * page_size
+    staging = staging[:staging_tokens].view(staging_tokens, staging.shape[1], -1)
     dst = dst.view(dst.shape[0], dst.shape[1], -1)
-    for page_begin in range(0, src_page_indices.numel(), staging_page_capacity):
-        chunk_pages = min(staging_page_capacity, src_page_indices.numel() - page_begin)
-        chunk_tokens = chunk_pages * page_size
-        module.launch_all_mla_lf_pf_staged(
-            dst,
-            dst_indices[
-                page_begin * page_size : (page_begin + chunk_pages) * page_size
-            ],
-            staging[:chunk_tokens],
-            src_page_indices[page_begin : page_begin + chunk_pages],
-            ptr_src,
-            page_size,
-        )
+    module.launch_all_mla_lf_pf_staged(
+        dst,
+        dst_indices[: src_page_indices.numel() * page_size],
+        staging,
+        src_page_indices,
+        ptr_src,
+        page_size,
+    )
 
 
 # A separate module from `_jit_hicache_module`: this one instantiates

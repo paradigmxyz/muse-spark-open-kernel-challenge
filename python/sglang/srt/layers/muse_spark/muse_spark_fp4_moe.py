@@ -229,7 +229,12 @@ class MuseSpark1xFp4Experts(nn.Module):
             weight = torch.ones(
                 self.hidden_size,
                 dtype=torch.bfloat16,
-                device=self.gate_up_proj.device,
+                # the sm90 bank path drops the checkpoint-layout parameters
+                device=(
+                    self.sm90_bank["device"]
+                    if getattr(self, "sm90_bank", None) is not None
+                    else self.gate_up_proj.device
+                ),
             )
         object.__setattr__(self, "_post_expert_norm", post_expert_norm)
         self._post_expert_norm_weight = weight.detach().to(torch.bfloat16)
@@ -535,6 +540,25 @@ class MuseSpark1xFp4Experts(nn.Module):
                 "RMSNorm cancels that gain exactly; without it the expert "
                 "outputs are mis-scaled per expert. Run this checkpoint on "
                 "SM100+ with --moe-runner-backend flashinfer_trtllm instead."
+            )
+        if getattr(self, "sm90_bank", None) is not None:
+            from sglang.srt.layers import muse_spark_fp4_moe_sm90
+
+            if pre_expert_norm is not None:
+                hidden_states = muse_spark_fp4_moe_sm90.pre_expert_norm(
+                    hidden_states,
+                    pre_expert_norm,
+                    self._pre_norm_weight(pre_expert_norm),
+                )
+            if self._post_expert_norm is not post_expert_norm:
+                self.set_post_expert_norm(post_expert_norm)
+            return muse_spark_fp4_moe_sm90.forward(
+                self.sm90_bank,
+                hidden_states,
+                topk_ids,
+                topk_scores,
+                self.local_expert_offset,
+                self._post_expert_norm_weight,
             )
         if pre_expert_norm is not None:
             hidden_states = pre_expert_norm(hidden_states)

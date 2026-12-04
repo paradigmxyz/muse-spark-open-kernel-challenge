@@ -1567,6 +1567,9 @@ class Envs:
     SGLANG_OPT_FUSED_KDA_VERIFY = EnvBool(False)
     # A/B: keep the DFLASH draft greedy head eager (not folded in-graph).
     SGLANG_DFLASH_EAGER_DRAFT_SAMPLER = EnvBool(False)
+    # DFLASH fc (target context projection) as a column shard + all-gather under TP, bitwise == the replicated fc
+    # (speculative/dflash_sharded_fc.py); 0 keeps it replicated on every rank.
+    SGLANG_DFLASH_SHARD_FC = EnvBool(True)
     SGLANG_ENABLE_LILICORR_SAMPLING = EnvBool(False)
     SGLANG_LILICORR_REQUIRE_SAMPLING = EnvBool(False)
     SGLANG_RAGGED_VERIFY_MODE = EnvStr("static")
@@ -2026,6 +2029,30 @@ class Envs:
     SGLANG_ENABLE_MUSE_SPARK_FINALIZE_AR = EnvBool(True)
     # Fuse the unpooler all-gather into the FFN-boundary norm-residual kernel.
     SGLANG_ENABLE_MUSE_SPARK_AG_NORM_FUSION = EnvBool(True)
+    # Gated-attention kernels on sm90 for DFlash verify steps
+    # (layers/attention/muse_spark_attention_sm90.py); 0 keeps the stock FA3 path.
+    SGLANG_MUSE_SPARK_SM90_ATTENTION = EnvBool(True)
+    # sliding_verify (batch <= 4): past keys in whole steps, new keys one warp's half-step; 0: steps over both.
+    SGLANG_MUSE_SPARK_SM90_SV_SPLIT = EnvBool(True)
+    # attn_verify's prep in CUDA (verify_prep), bit-identical to the Triton _prep_kernel; 0: the Triton prep.
+    SGLANG_MUSE_SPARK_SM90_CUDA_PREP = EnvBool(True)
+    # Fused NVFP4 routed-expert kernels on sm90 (layers/muse_spark_fp4_moe_sm90.py)
+    # in place of the Marlin MoE runner; 0 keeps the stock Marlin path.
+    SGLANG_MUSE_SPARK_FUSED_MOE = EnvBool(True)
+    # Deferred epilogue in the fused MoE's prefill build (DEFER_EPI): bit-identical, 1.05-1.07x single-call at
+    # 1024..16384 tokens, ~1.01x sustained under the 700 W cap; 0 keeps the in-line epilogue.
+    SGLANG_MUSE_SPARK_MOE_DEFER_EPI = EnvBool(True)
+    # Upper token bound of the fused MoE's mid band (MID_BUILD: 64-route units, sliced routing, L2 keep) between
+    # BIG_MAX_TOKENS and the 128-route prefill build; 0 (or <= 512) keeps no mid band. Capped at MID_CAP (2048).
+    SGLANG_MUSE_SPARK_MOE_MID_MAX_TOKENS = EnvInt(896)
+    # Hopper GEMMs for Muse Spark's qkv / o / pre-expert / post-expert-slice projections and the router on sm90
+    # (layers/muse_spark_dense_sm90.py); 0 keeps the stock GEMMs.
+    SGLANG_MUSE_SPARK_DENSE_GEMM = EnvBool(True)
+    # o_proj at 2048..16384 tokens on cuBLASLt's own algo re-tiled to 144x128 (bit-identical); 0 keeps F.linear's.
+    SGLANG_MUSE_SPARK_DENSE_O_LT = EnvBool(True)
+    # pre_expert_proj at 161..184 tokens (unpaired) on cuBLASLt's own custom-option-0 algo re-tiled to 128x64
+    # (bit-identical); 0 keeps F.linear's.
+    SGLANG_MUSE_SPARK_DENSE_POOLER_LT = EnvBool(True)
     SGLANG_USE_CUSTOM_ROUTER_SUM = EnvBoolWithAlias(
         False, deprecated_name="SGLANG_USE_TRITON_ROUTER_SUM"
     )
