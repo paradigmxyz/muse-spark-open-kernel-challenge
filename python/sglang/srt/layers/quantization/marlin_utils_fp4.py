@@ -321,6 +321,76 @@ def _repack_moe_fp4_weight_for_marlin(
     return torch.stack(tensor_list)
 
 
+# (shift, destination mask) moves taking each word of a Marlin-packed FP4 (E2M1)
+# weight to the layout the Marlin MoE kernel reads when built with
+# SGL_MARLIN_FP4_ROT_LAYOUT: there, each of the word's four bf16x2 values is a
+# 32-bit rotation of the word under one mask (marlin_moe/marlin_template.h),
+# bit for bit the values dequant<nv_bfloat162, kFE2M1f, true> builds.
+_FP4_ROT_LAYOUT_MOVES = (
+    (-24, 0x00000008),
+    (-20, 0x00000007),
+    (-14, 0x00000200),
+    (-6, 0x01C001C0),
+    (0, 0x80008000),
+    (2, 0x1C001C00),
+    (4, 0x00300030),
+    (8, 0x00080000),
+    (10, 0x20002000),
+    (12, 0x40074000),
+    (18, 0x02000000),
+)
+
+
+@torch.no_grad()
+def marlin_fp4_to_rot_layout(qweight: torch.Tensor) -> None:
+    """Rearrange the bits of every int32 word of a Marlin FP4 weight, in place.
+
+    Pass the result to ``moe_wna16_marlin_gemm(..., fp4_rot_layout=True)``.
+    Works one leading-dim slice (expert) at a time to keep temporaries small.
+    """
+    if qweight.dtype != torch.int32:
+        raise TypeError(f"expected a Marlin int32 weight, got {qweight.dtype}")
+    rows = qweight.view(qweight.shape[0], -1) if qweight.dim() > 1 else qweight.view(1, -1)
+    for row in rows:
+        word = row.to(torch.int64) & 0xFFFFFFFF
+        out = torch.zeros_like(word)
+        for shift, mask in _FP4_ROT_LAYOUT_MOVES:
+            moved = word << shift if shift >= 0 else word >> -shift
+            out |= moved & mask
+        row.copy_(torch.where(out >= 2**31, out - 2**32, out).to(torch.int32))
+
+
+@torch.no_grad()
+def marlin_nvfp4_scales_can_use_fast_layout(scales: torch.Tensor) -> bool:
+    """Whether every Marlin NVFP4 scale byte has its top (exponent) bit set.
+
+    ``nvfp4_marlin_process_scales`` keeps bits 14..7 of ``half(s * 2^7)``, so
+    the top bit is set exactly for the FP8 scales of normal size (>= 2^-6).
+    """
+    flat = scales.view(torch.uint8).reshape(-1)
+    return flat.numel() % 4 == 0 and bool(((flat & 0x80) != 0).all())
+
+
+@torch.no_grad()
+def marlin_nvfp4_scales_to_fast_layout(scales: torch.Tensor) -> None:
+    """Rearrange each 4-byte word of Marlin NVFP4 scales, in place.
+
+    For words ``[b0, b1, b2, b3]`` whose bytes all have the top bit set, the
+    low 7 bits of b1 and b3 move to bits 4-10 and 20-26 and those of b0 and b2
+    to bits 11-17 and 27-1 (wrapping), so the Marlin MoE kernel built with
+    SGL_MARLIN_NVFP4_FAST_SCALES gets each bf16x2 of scales from the word or
+    its rotation by 7 under one mask. Pass the result to
+    ``moe_wna16_marlin_gemm(..., nvfp4_fast_scales=True)``.
+    """
+    if not marlin_nvfp4_scales_can_use_fast_layout(scales):
+        raise ValueError("NVFP4 scales below 2^-6 need the standard Marlin layout")
+    words = scales.view(torch.uint8).reshape(-1, 4).to(torch.int64) & 0x7F
+    b0, b1, b2, b3 = words.unbind(1)
+    out = (b1 << 4) | (b3 << 20) | (b0 << 11) | ((b2 & 0x1F) << 27) | (b2 >> 5)
+    out = torch.where(out >= 2**31, out - 2**32, out).to(torch.int32)
+    scales.view(torch.uint8).reshape(-1, 4).copy_(out.view(torch.uint8).reshape(-1, 4))
+
+
 def _permute_moe_fp4_scales_for_marlin(
     scales: torch.Tensor,
     *,

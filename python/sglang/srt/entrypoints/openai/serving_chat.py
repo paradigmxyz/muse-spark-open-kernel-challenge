@@ -53,8 +53,8 @@ from sglang.srt.entrypoints.openai import (
     encoding_dsv32,
 )
 from sglang.srt.entrypoints.openai.parallel_prompt_encode import (
+    cached_prompt_encode,
     encode_prompt_segments,
-    parallel_prompt_encode,
 )
 from sglang.srt.entrypoints.openai.protocol import (
     ChatCompletionMessageContentTextPart,
@@ -1249,9 +1249,11 @@ class OpenAIServingChat(OpenAIServingBase):
             return "text", processed_messages.prompt_ids
         return "input_ids", processed_messages.prompt_ids
 
-    def _can_reuse_text_only_prompt_ids(
-        self, processed_messages: MessageProcessingResult, is_multimodal: bool
+    def _text_only_request_reuses_prompt_ids(
+        self, is_multimodal: bool, has_media: bool
     ) -> bool:
+        """Whether a request without media to a multimodal model goes to the engine
+        as the chat template's prompt ids (given any), not as rendered text."""
         # Moss-VL invokes its processor for text-only requests, and that processor
         # requires the rendered text rather than pre-tokenized ids.
         is_moss_vl = (
@@ -1265,12 +1267,22 @@ class OpenAIServingChat(OpenAIServingBase):
             and self.template_manager.chat_template_name is None
             and not self._prompt_text_round_trip_is_lossy
             and not self._tokenizer_auto_adds_specials
+            and not has_media
+        )
+
+    def _can_reuse_text_only_prompt_ids(
+        self, processed_messages: MessageProcessingResult, is_multimodal: bool
+    ) -> bool:
+        has_media = bool(
+            processed_messages.image_data
+            or processed_messages.video_data
+            or processed_messages.audio_data
+            or processed_messages.modalities
+        )
+        return (
+            self._text_only_request_reuses_prompt_ids(is_multimodal, has_media)
             and isinstance(processed_messages.prompt_ids, list)
             and bool(processed_messages.prompt_ids)
-            and not processed_messages.image_data
-            and not processed_messages.video_data
-            and not processed_messages.audio_data
-            and not processed_messages.modalities
         )
 
     def _convert_to_internal_request(
@@ -2194,13 +2206,20 @@ class OpenAIServingChat(OpenAIServingBase):
                 if self._tokenizer_auto_adds_specials or add_special_tokens
                 else {}
             )
+            # The multimodal processor reads the prompt as text, decoded back from the
+            # ids. A request without media goes on as the ids themselves, so a long
+            # conversation need not be decoded (and kept) with every turn.
+            needs_text = is_multimodal and not self._text_only_request_reuses_prompt_ids(
+                is_multimodal,
+                bool(image_data or video_data or audio_data or modalities),
+            )
             try:
                 prompt_ids, decoded_prompt = self._render_and_encode_chat_template(
                     openai_compatible_messages,
                     tools=tools,
                     template_kwargs=extra_template_kwargs,
                     encode_kwargs=encode_kwargs,
-                    use_cache=is_multimodal,
+                    use_cache=needs_text,
                     add_generation_prompt=add_generation_prompt is not False,
                 )
             except Exception:
@@ -2217,7 +2236,7 @@ class OpenAIServingChat(OpenAIServingBase):
                         tools=tools,
                         template_kwargs=extra_template_kwargs,
                         encode_kwargs=encode_kwargs,
-                        use_cache=is_multimodal,
+                        use_cache=needs_text,
                         add_generation_prompt=add_generation_prompt is not False,
                     )
                 except _CHAT_TEMPLATE_CLIENT_ERRORS as template_error:
@@ -2234,7 +2253,7 @@ class OpenAIServingChat(OpenAIServingBase):
                 # The cached decode corresponds to prompt_ids before the prefix.
                 decoded_prompt = None
 
-            if is_multimodal:
+            if needs_text:
                 prompt = (
                     decoded_prompt
                     if decoded_prompt is not None
@@ -2328,7 +2347,7 @@ class OpenAIServingChat(OpenAIServingBase):
                     return_dict=False,
                     **template_kwargs,
                 )
-                prompt_ids = parallel_prompt_encode(
+                prompt_ids = cached_prompt_encode(
                     self.tokenizer_manager.tokenizer, rendered_prompt, encode_kwargs
                 )
         decoded_prompt = (

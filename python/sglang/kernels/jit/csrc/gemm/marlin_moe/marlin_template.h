@@ -26,6 +26,13 @@
 #include "../marlin/marlin_dtypes.cuh"
 #include <type_traits>
 
+#ifndef SGL_MARLIN_FP4_ROT_LAYOUT
+#define SGL_MARLIN_FP4_ROT_LAYOUT 0
+#endif
+#ifndef SGL_MARLIN_NVFP4_FAST_SCALES
+#define SGL_MARLIN_NVFP4_FAST_SCALES 0
+#endif
+
 #define STATIC_ASSERT_SCALAR_TYPE_VALID(scalar_t)                                        \
   static_assert(                                                                         \
       std::is_same<scalar_t, half>::value || std::is_same<scalar_t, nv_bfloat16>::value, \
@@ -1329,8 +1336,25 @@ __global__ void Marlin(
       int s_quant_0 = reinterpret_cast<int*>(frag_s[k2])[0];
       int s_quant_1 = reinterpret_cast<int*>(frag_s[k2])[1];
 
-      dequant_fp8_scales<scalar_t2, s_type_id>(s_quant_0, reinterpret_cast<scalar_t2*>(&frag_s[k2]));
-      dequant_fp8_scales<scalar_t2, s_type_id>(s_quant_1, reinterpret_cast<scalar_t2*>(&frag_s[k2]) + 2);
+#if SGL_MARLIN_NVFP4_FAST_SCALES
+      // Scale words rearranged at load (marlin_nvfp4_scales_to_fast_layout),
+      // which also checked that every scale byte has its top bit set: each
+      // bf16x2 is then the word (or its rotation by 7) under one mask, with the
+      // top-bit exponent bit OR'd in, the values dequant_fp8_scales builds.
+      if constexpr (s_type == host::kFE4M3fn && std::is_same<scalar_t2, nv_bfloat162>::value) {
+        constexpr unsigned kMask = 0x07F007F0u, kTop = 0x40004000u;
+        const unsigned u0 = static_cast<unsigned>(s_quant_0), u1 = static_cast<unsigned>(s_quant_1);
+        unsigned* fs = reinterpret_cast<unsigned*>(&frag_s[k2]);
+        fs[0] = (__funnelshift_r(u0, u0, 7) & kMask) | kTop;
+        fs[1] = (u0 & kMask) | kTop;
+        fs[2] = (__funnelshift_r(u1, u1, 7) & kMask) | kTop;
+        fs[3] = (u1 & kMask) | kTop;
+      } else
+#endif
+      {
+        dequant_fp8_scales<scalar_t2, s_type_id>(s_quant_0, reinterpret_cast<scalar_t2*>(&frag_s[k2]));
+        dequant_fp8_scales<scalar_t2, s_type_id>(s_quant_1, reinterpret_cast<scalar_t2*>(&frag_s[k2]) + 2);
+      }
     }
 
 // We have the m dimension as the inner loop in order to encourage overlapping
@@ -1341,7 +1365,25 @@ __global__ void Marlin(
       FragB frag_b1;
       int b_quant_0, b_quant_1;
 
-      if constexpr (w_type_id == host::kFE2M1f.id()) {
+#if SGL_MARLIN_FP4_ROT_LAYOUT
+      // FP4 words rearranged at load (marlin_fp4_to_rot_layout): every bf16x2
+      // is a rotation and a mask of the word, 9 ALU ops for 8 weights instead
+      // of 15, with the same bits as dequant<nv_bfloat162, kFE2M1f, true>.
+      constexpr bool kRotLayout =
+          w_type_id == host::kFE2M1f.id() && std::is_same<scalar_t2, nv_bfloat162>::value;
+#else
+      constexpr bool kRotLayout = false;
+#endif
+      if constexpr (kRotLayout) {
+        constexpr unsigned kMask = 0x81C081C0u;
+        const unsigned w = static_cast<unsigned>(frag_b_quant[k2][0][j]);
+        unsigned* b0 = reinterpret_cast<unsigned*>(&frag_b0);
+        unsigned* b1 = reinterpret_cast<unsigned*>(&frag_b1);
+        b0[0] = (__funnelshift_l(w, w, 2) & 0x80C080C0u) | (__funnelshift_r(w, w, 6) & 0x01000100u);
+        b0[1] = __funnelshift_r(w, w, 10) & kMask;
+        b1[0] = __funnelshift_r(w, w, 4) & kMask;
+        b1[1] = w & kMask;
+      } else if constexpr (w_type_id == host::kFE2M1f.id()) {
         b_quant_1 = frag_b_quant[k2][0][j];
         b_quant_0 = b_quant_1 << 8;
       } else if constexpr (w_type.size_bits() == 4) {
@@ -1354,8 +1396,10 @@ __global__ void Marlin(
         b_quant_1 = frag_b_quant_ptr[j * 2 + 1];
       }
 
-      dequant_data(b_quant_0, reinterpret_cast<scalar_t2*>(&frag_b0));
-      dequant_data(b_quant_1, reinterpret_cast<scalar_t2*>(&frag_b1));
+      if constexpr (!kRotLayout) {
+        dequant_data(b_quant_0, reinterpret_cast<scalar_t2*>(&frag_b0));
+        dequant_data(b_quant_1, reinterpret_cast<scalar_t2*>(&frag_b1));
+      }
 
       if constexpr (dequant_skip_flop && has_zp && !is_zp_float) {
         sub_zp<scalar_t>(frag_b0, frag_zp[j], 0);

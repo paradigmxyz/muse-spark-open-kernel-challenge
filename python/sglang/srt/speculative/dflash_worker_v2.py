@@ -59,6 +59,10 @@ from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
 from sglang.srt.speculative.dflash_dp import gather_draft_embedding
 from sglang.srt.speculative.dflash_info import DFlashVerifyInput
 from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
+from sglang.srt.speculative.dflash_prompt_lookup import (
+    DFlashPromptLookup,
+    prompt_lookup_enabled,
+)
 from sglang.srt.speculative.dflash_utils import (
     _get_or_create_chain_verify_buffers,
     apply_dflash_simulated_acceptance,
@@ -584,6 +588,11 @@ class DFlashWorkerV2(BaseSpecWorker):
         self._draft_block_spec_info = make_draft_block_spec_info(
             draft_token_num=int(self.block_size), device=self.device
         )
+        # Prompt-lookup drafts (see dflash_prompt_lookup.py): per-request token
+        # history on the device, one row per req_to_token slot.
+        # Built on first use: the target's req_to_token pool does not exist yet.
+        self._prompt_lookup: Optional[DFlashPromptLookup] = None
+        self._prompt_lookup_wanted = prompt_lookup_enabled() and is_cuda()
         self._draft_greedy_gathered_max_buf: Optional[torch.Tensor] = None
         self._draft_greedy_gathered_ids_buf: Optional[torch.Tensor] = None
         self._draft_greedy_gather_cap: int = 0
@@ -2333,6 +2342,43 @@ class DFlashWorkerV2(BaseSpecWorker):
     ) -> DFlashDraftInputV2:
         return make_draft_input_v2(bonus_tokens=bonus_tokens, new_seq_lens=new_seq_lens)
 
+    def _lookup(self) -> Optional[DFlashPromptLookup]:
+        if self._prompt_lookup is None and self._prompt_lookup_wanted:
+            pool = self.target_worker.model_runner.req_to_token_pool
+            if pool is not None:
+                self._prompt_lookup = DFlashPromptLookup(
+                    num_slots=pool.req_to_token.shape[0],
+                    max_len=pool.req_to_token.shape[1] + int(self.block_size),
+                    device=self.device,
+                )
+        return self._prompt_lookup
+
+    def _record_prompt_lookup_prefill(
+        self, batch: ScheduleBatch, next_token_ids: torch.Tensor
+    ) -> None:
+        """Seed each prefilled request's lookup history with its tokens so far.
+
+        A request's tokens are copied once per req_to_token slot; later prefill
+        chunks of the same request only move the produced token along.
+        """
+        rows, token_lists = [], []
+        for req in batch.reqs:
+            slot = req.kv.req_pool_idx
+            if getattr(req, "_dflash_lookup_slot", None) == slot:
+                token_lists.append(None)
+            else:
+                req._dflash_lookup_slot = slot
+                token_lists.append(req.origin_input_ids)
+            rows.append(slot)
+        lengths = [len(req.origin_input_ids) + len(req.output_ids) for req in batch.reqs]
+        self._lookup().record_prefill(
+            rows,
+            token_lists,
+            [req.output_ids for req in batch.reqs],
+            lengths,
+            next_token_ids,
+        )
+
     def forward_batch_generation(
         self,
         batch: ScheduleBatch,
@@ -2358,6 +2404,8 @@ class DFlashWorkerV2(BaseSpecWorker):
                 batch_output.next_token_ids,
             )
             self._tp_sync.sync(SpecTpSyncSite.DFLASH_TARGET, next_token_ids)
+            if self._lookup() is not None and batch.forward_mode.is_extend():
+                self._record_prompt_lookup_prefill(batch, next_token_ids)
             new_seq_lens = batch.seq_lens
             batch_output.new_seq_lens = new_seq_lens
             if on_publish is not None:
@@ -2810,6 +2858,15 @@ class DFlashWorkerV2(BaseSpecWorker):
         draft_tokens = self._draft_block_tokens_buf[:bs]
         draft_tokens[:, 0].copy_(block_ids[:, 0])
         draft_tokens[:, 1:].copy_(draft_next)
+        if (
+            self._lookup() is not None
+            and self._selector_sample is None
+            and _is_all_greedy(batch.sampling_info)
+            and not batch.has_grammar
+        ):
+            self._prompt_lookup.propose(
+                batch.req_pool_indices, prefix_lens, draft_tokens[:, 1:]
+            )
 
         # Must stay ahead of the target verify launch below.
         grammar_tree = (
@@ -2934,6 +2991,10 @@ class DFlashWorkerV2(BaseSpecWorker):
             bs=bs,
             target_predict=target_predict,
         )
+        if self._lookup() is not None:
+            self._prompt_lookup.record_commit(
+                batch.req_pool_indices, prefix_lens, out_tokens, commit_lens
+            )
 
         sampling_mask_capture = SpeculativeSamplingMaskCapture.from_logits(
             sampling_info,

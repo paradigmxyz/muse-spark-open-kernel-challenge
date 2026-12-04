@@ -1676,6 +1676,9 @@ class Envs:
     # Shorter prompts use the single-call encode; below this the gain is eaten
     # by rayon dispatch and the id merge.
     SGLANG_PARALLEL_PROMPT_ENCODE_MIN_CHARS = EnvInt(32768)
+    # Keep the ids of the text between a rendered chat prompt's special tokens, so a
+    # conversation's earlier turns are not encoded again with every new turn.
+    SGLANG_PROMPT_ENCODE_CACHE = EnvBool(True)
     SGLANG_REQUEST_STATE_WAIT_TIMEOUT = EnvInt(4)
     SGLANG_DEFAULT_THINKING = EnvBool(False)
 
@@ -2026,6 +2029,36 @@ class Envs:
     SGLANG_ENABLE_MUSE_SPARK_FINALIZE_AR = EnvBool(True)
     # Fuse the unpooler all-gather into the FFN-boundary norm-residual kernel.
     SGLANG_ENABLE_MUSE_SPARK_AG_NORM_FUSION = EnvBool(True)
+    # Muse NVFP4 experts on Marlin: rearrange FP4 words at load for a cheaper dequant.
+    SGLANG_MARLIN_FP4_ROT_LAYOUT = EnvBool(True)
+    # Muse replicated expert projections above the multicast gather's size (prefill):
+    # each TP rank runs its slice, then an all-gather.
+    SGLANG_MUSE_SHARD_PREFILL_PROJECTIONS = EnvBool(True)
+    # Muse --enable-layernorm-sp on the Marlin runner (each rank runs its own experts
+    # over the gathered batch): smallest prefill batch that runs sequence-parallel.
+    SGLANG_MUSE_SP_LOCAL_EXPERTS_MIN_TOKENS = EnvInt(4096)
+    # There, the attention linears take torch's fused symmetric-memory collectives
+    # instead of an NCCL all-gather / reduce-scatter next to the GEMM.
+    SGLANG_MUSE_SP_TORCH_FUSED_COLLECTIVES = EnvBool(True)
+    # Muse NVFP4 experts on Marlin, large prefill batches: expand the weights to
+    # BF16 once per batch and run dense GEMMs.
+    SGLANG_MUSE_DENSE_PREFILL_MOE = EnvBool(True)
+    # Muse replicated expert projections on H100/H200 (SM90) with NVSwitch: shard
+    # them over the multicast gather like GB300 (pre-proj at any size, both up to
+    # 512 tokens).
+    SGLANG_MUSE_SM90_SHARDED_PROJECTIONS = EnvBool(True)
+    # Muse NVFP4 experts on H100/H200 with the Marlin backend: keep the weights in
+    # the wgs layout and run decode / verify batches as one persistent wgmma kernel
+    # per layer (experts, post-expert norm and weighted sum); prefill expands to BF16.
+    # Layers whose FP8 scales are not all positive normal values stay on Marlin.
+    SGLANG_MUSE_WGS_MOE = EnvBool(True)
+    # Batches above 384 tokens (prefill) use a build of that kernel that takes 768 tokens
+    # per launch, so they read the expert weights half as often.
+    SGLANG_MUSE_WGS_LARGE_LAUNCH = EnvBool(True)
+    # Muse verify steps on H100/H200 with the FA3 backend and an unscaled FP8 KV cache:
+    # one fused kernel per layer for the q / k norms, RoPE, the K/V cache write, attention
+    # and the output norm and gate (ops/attention/muse_attention_decode.py).
+    SGLANG_MUSE_FUSED_VERIFY_ATTENTION = EnvBool(True)
     SGLANG_USE_CUSTOM_ROUTER_SUM = EnvBoolWithAlias(
         False, deprecated_name="SGLANG_USE_TRITON_ROUTER_SUM"
     )

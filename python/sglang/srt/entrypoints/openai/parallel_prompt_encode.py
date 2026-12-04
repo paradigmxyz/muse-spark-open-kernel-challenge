@@ -31,7 +31,13 @@ the prompt is not scanned and no length threshold applies, and the ids of the
 text between them are cached per tokenizer: text that recurs across requests,
 like the system prompt, the tool list and earlier turns, is encoded once.
 
-Gated by SGLANG_PARALLEL_PROMPT_ENCODE and SGLANG_PARALLEL_PROMPT_ENCODE_MIN_CHARS.
+``cached_prompt_encode`` gives a rendered prompt (a Jinja chat template's
+output) the same cache: it cuts the prompt at its added tokens and encodes
+only the text between them that it has not seen, so each turn of a long
+conversation pays for its new messages instead of the whole history.
+
+Gated by SGLANG_PARALLEL_PROMPT_ENCODE and SGLANG_PARALLEL_PROMPT_ENCODE_MIN_CHARS;
+SGLANG_PROMPT_ENCODE_CACHE=0 keeps rendered prompts off the cache.
 """
 
 import json
@@ -41,6 +47,7 @@ import re
 import threading
 import time
 import weakref
+from array import array
 from collections import OrderedDict
 from itertools import chain
 
@@ -54,7 +61,9 @@ _MIN_CHUNK_CHARS = 2048
 _MAX_CHUNKS = 64
 
 # Per tokenizer; a text longer than the entry limit is encoded but not kept.
-_SEGMENT_CACHE_MAX_TOKENS = 1 << 20
+# Sized for the histories of a full set of running long-context conversations
+# (ids are kept as int32 arrays: 32 MB at the limit).
+_SEGMENT_CACHE_MAX_TOKENS = 1 << 23
 _SEGMENT_CACHE_MAX_ENTRY_TOKENS = _SEGMENT_CACHE_MAX_TOKENS // 8
 
 # Pre-tokenizers that act on each piece independently of its position in the
@@ -396,8 +405,8 @@ class _SegmentEncoder:
         encodings = self.backend.encode_batch(chunks, add_special_tokens=False)
         encoded, start = {}, 0
         for text, count in zip(texts, counts):
-            encoded[text] = tuple(
-                chain.from_iterable(e.ids for e in encodings[start : start + count])
+            encoded[text] = array(
+                "i", chain.from_iterable(e.ids for e in encodings[start : start + count])
             )
             start += count
 
@@ -444,4 +453,36 @@ def encode_prompt_segments(tokenizer, segments, encode_kwargs=None):
         or encoder.backend.encode_special_tokens
     ):
         return parallel_prompt_encode(tokenizer, "".join(segments), encode_kwargs)
+    return encoder.encode(segments)
+
+
+def cached_prompt_encode(tokenizer, text, encode_kwargs=None):
+    """Drop-in for ``parallel_prompt_encode(tokenizer, text, encode_kwargs)``
+    whose ids of the text between added tokens come from the segment cache."""
+    encode_kwargs = encode_kwargs or {}
+    encoder = None
+    if (
+        envs.SGLANG_PROMPT_ENCODE_CACHE.get()
+        and envs.SGLANG_PARALLEL_PROMPT_ENCODE.get()
+        and isinstance(text, str)
+        and len(text) >= envs.SGLANG_PARALLEL_PROMPT_ENCODE_MIN_CHARS.get()
+        and not (set(encode_kwargs) - {"add_special_tokens"})
+    ):
+        encoder = _segment_encoder_for(tokenizer)
+    if (
+        encoder is None
+        or encoder.pattern is None
+        or (encode_kwargs.get("add_special_tokens", True) and encoder.specials_added)
+        or encoder.backend.truncation is not None
+        or encoder.backend.padding is not None
+        or encoder.backend.encode_special_tokens
+    ):
+        return parallel_prompt_encode(tokenizer, text, encode_kwargs)
+    # The backend's first-pass added-token matches, each as a segment of its own.
+    segments, pos = [], 0
+    for match in encoder.pattern.finditer(text):
+        segments.append(text[pos : match.start()])
+        segments.append(match.group())
+        pos = match.end()
+    segments.append(text[pos:])
     return encoder.encode(segments)

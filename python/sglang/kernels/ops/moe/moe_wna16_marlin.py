@@ -23,6 +23,8 @@ def _jit_moe_wna16_marlin_module(
     expert_ids_are_sorted: bool = False,
     zero_inactive_output: bool = False,
     has_inactive_prefix_count: bool = False,
+    fp4_rot_layout: bool = False,
+    nvfp4_fast_scales: bool = False,
 ) -> Module:
     args = make_cpp_args(
         dtype,
@@ -32,10 +34,16 @@ def _jit_moe_wna16_marlin_module(
         zero_inactive_output,
         has_inactive_prefix_count,
     )
+    name, flags = "moe_wna16_marlin", []
+    if fp4_rot_layout:
+        name, flags = name + "_fp4rot", flags + ["-DSGL_MARLIN_FP4_ROT_LAYOUT=1"]
+    if nvfp4_fast_scales:
+        name, flags = name + "_fs", flags + ["-DSGL_MARLIN_NVFP4_FAST_SCALES=1"]
     return load_jit(
-        "moe_wna16_marlin",
+        name,
         *args,
         cuda_files=["gemm/marlin_moe/moe_wna16_marlin.cuh"],
+        extra_cuda_cflags=flags or None,
         cuda_wrappers=[
             (
                 "moe_wna16_marlin_gemm",
@@ -82,6 +90,8 @@ def moe_wna16_marlin_gemm(
     expert_ids_are_sorted: bool = False,
     zero_inactive_output: bool = False,
     has_inactive_prefix_count: bool = False,
+    fp4_rot_layout: bool = False,
+    nvfp4_fast_scales: bool = False,
 ) -> torch.Tensor:
     """Project routes, preserving inactive rows in a caller-provided output.
 
@@ -95,6 +105,10 @@ def moe_wna16_marlin_gemm(
     ``has_inactive_prefix_count`` additionally certifies that a supporting
     producer wrote an aligned int32 pair ``[padded_tokens, inactive_blocks]``
     for these tables and this block size. It is ignored outside sorted non-EP.
+    ``fp4_rot_layout`` says ``b_q_weight`` holds FP4 (E2M1) words that
+    ``marlin_fp4_to_rot_layout`` rearranged after the Marlin repack; it needs
+    bfloat16 activations. ``nvfp4_fast_scales`` says the FP8 group scales were
+    rearranged by ``marlin_nvfp4_scales_to_fast_layout`` (bfloat16 only).
     """
     device = a.device
 
@@ -117,6 +131,9 @@ def moe_wna16_marlin_gemm(
         and g_idx_or_none.size(-1) > 0
         and perm_or_none.size(-1) > 0
     )
+
+    if (fp4_rot_layout or nvfp4_fast_scales) and a.dtype != torch.bfloat16:
+        raise ValueError("fp4_rot_layout and nvfp4_fast_scales need bfloat16 activations")
 
     # Determine has_zp
     has_zp = b_zeros_or_none is not None and b_zeros_or_none.numel() > 0
@@ -171,6 +188,8 @@ def moe_wna16_marlin_gemm(
         expert_ids_are_sorted and not is_ep,
         zero_inactive_output,
         has_inactive_prefix_count and expert_ids_are_sorted and not is_ep,
+        fp4_rot_layout,
+        nvfp4_fast_scales,
     )
     module.moe_wna16_marlin_gemm(
         a,
