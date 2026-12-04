@@ -61,9 +61,13 @@ def gemm_ag_supported(
         or comm.world_size < 2
     ):
         return False
-    if x.dtype != torch.bfloat16 or weight.dtype != torch.bfloat16 or x.dim() != 2:
+    if x.dtype != torch.bfloat16 or weight.dtype != torch.bfloat16 or x.dim() != 2 or weight.dim() != 2 or not x.is_cuda or weight.device != x.device:
         return False
     m, k = x.shape
+    if torch.cuda.get_device_capability(x.device) == (9, 0):
+        blocks = min(-(-(m * weight.shape[0] * 2) // 2048), comm.config.num_push_blocks - 1) + 1
+        if blocks > torch.cuda.get_device_properties(x.device).multi_processor_count:
+            return False
     n = weight.shape[0]
     return (
         1 <= m <= MAX_TOKENS

@@ -103,12 +103,15 @@ class GenerationBatchResult:
     block_accept_lens: Optional[torch.Tensor] = None
 
     cap_lens: Optional[torch.Tensor] = None
+    acc_alt_hits: Optional[torch.Tensor] = None
 
     # Next-iter seq_lens; published via on_publish.
     new_seq_lens: Optional[torch.Tensor] = None
 
     # relay path: forward stream -> next step forward
     next_draft_input: Optional[SpecInput] = None
+    prefill_result: Optional["GenerationBatchResult"] = None
+    decode_result: Optional[tuple] = None
 
     # PP+spec: tail-drafted chain tokens (flat bs*num_draft_tokens, root =
     # bonus) for the NEXT verify round, relayed last stage -> all stages,
@@ -199,6 +202,8 @@ class GenerationBatchResult:
                 self.logits_output.hidden_states
             )
         self.next_token_ids = _async_d2h(self.next_token_ids)
+        if self.acc_alt_hits is not None:
+            self.acc_alt_hits = _async_d2h(self.acc_alt_hits)
 
         if self.accept_lens is not None:
             self.accept_lens = _async_d2h(self.accept_lens)

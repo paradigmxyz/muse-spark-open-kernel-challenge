@@ -174,6 +174,17 @@ def _server_args_for_logging(server_args: ServerArgs) -> Dict[str, Any]:
     return redact_watermark_secrets(server_args.resolved_dict())
 
 
+def _log_resolved_server_args(server_args: ServerArgs) -> None:
+
+
+    text = str(_server_args_for_logging(server_args))
+    logger.info("server_args=%s", text)
+    if len(text) > 1400:
+        chunks = [text[i : i + 1400] for i in range(0, len(text), 1400)]
+        for index, chunk in enumerate(chunks, 1):
+            logger.info("resolved_server_args[%d/%d]=%s", index, len(chunks), chunk)
+
+
 @dataclasses.dataclass
 class SchedulerInitResult:
     """Result from launching schedulers."""
@@ -308,7 +319,7 @@ class Engine(EngineScoreMixin, EngineBase):
                 + ")",
             )
         self.server_args = server_args
-        logger.info(f"server_args={_server_args_for_logging(server_args)}")
+        _log_resolved_server_args(server_args)
 
         # Rust Server is not supported with the offline Engine API
         if envs.SGLANG_RUST_SERVER.get():
@@ -1182,7 +1193,7 @@ class Engine(EngineScoreMixin, EngineBase):
             # Allocate ports for inter-process communications
             if port_args is None:
                 port_args = PortArgs.init_new(server_args)
-            logger.info(f"server_args={_server_args_for_logging(server_args)}")
+            _log_resolved_server_args(server_args)
 
             # Start the engine info bootstrap server if per-rank info is needed.
             engine_info_bootstrap_server = None

@@ -352,6 +352,9 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             else speculative_num_draft_tokens
         )
 
+        if model_runner.is_draft_worker and getattr(model_runner.model, "acc_tree", False):
+            self.speculative_num_draft_tokens = 8
+
         # --- capture mode + tokens-per-bs ------------------------------
         self.capture_forward_mode = ForwardMode.DECODE
         self.capture_hidden_mode = self.return_hidden_states_mode
@@ -861,6 +864,11 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         # must match this runner's capture width; anything else falls back to
         # eager. (Unset widths pass: not every path fills the field yet.)
         spec_info = forward_batch.spec_info
+        if not self.model_runner.is_draft_worker and self.model_runner.spec_algorithm.is_dflash():
+            from sglang.srt.speculative.dflash_acc import supported
+
+            if (getattr(spec_info, "topk", 1) > 1) != supported(self.model_runner):
+                return False
         if (
             spec_info is not None
             and spec_info.num_tokens_per_req > 0
@@ -1468,6 +1476,11 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                         )
                     for capture_hook in self.model_runner.capture_tail_hooks:
                         capture_hook(self, out, forward_batch, num_tokens)
+                    if (forward_batch.forward_mode.is_target_verify()
+                            and "MuseSpark" in type(self.model_runner.model).__name__):
+                        from sglang.srt.layers.communication.muse_spark_gemm_ag import record_capture_nodes
+
+                        record_capture_nodes(num_tokens)
                     return out
 
             self.deepep_adapter.capture(is_extend_in_batch=False)
@@ -1502,6 +1515,10 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                     capture_inputs=None,
                     post_warmup_hook=post_warmup_hook,
                 )
+                if self.model_runner.spec_algorithm.is_dflash():
+                    if not hasattr(self, "step_forwards"):
+                        self.step_forwards = {}
+                    self.step_forwards[shape_key] = run_once
 
     def _set_dp_real_num_tokens(self, raw_num_token: int) -> None:
         # An idle DP rank replays a fabricated batch whose count may not reach
@@ -1742,6 +1759,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         # branch inside the backends constant for that key.
         glue_route = (
             self._metadata_glue is not None
+            and not getattr(self, "step_capture", False)
             and not self._metadata_glue.disabled
             and raw_bs == bs
             and not self.enable_two_batch_overlap
@@ -2008,7 +2026,9 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             if shared_read_ends is SharedReadEnds.PRE_REPLAY:
                 self._publish_read_done(in_graph=False)
 
-            output = self.backend.replay(self._replay_graph_key, forward_batch)
+            output = (self.step_forwards[self._replay_graph_key]()
+                      if getattr(self, "step_capture", False)
+                      else self.backend.replay(self._replay_graph_key, forward_batch))
 
             if shared_read_ends is SharedReadEnds.IN_REPLAY:
                 self._publish_read_done(in_graph=True)
@@ -2104,6 +2124,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                     device=self.model_runner.device,
                 )
         elif self.model_runner.spec_algorithm.is_dflash_family():
+            from sglang.srt.speculative.dflash_acc import supported
             from sglang.srt.speculative.dflash_info import DFlashVerifyInput
             from sglang.srt.speculative.dflash_utils import (
                 resolve_dflash_verify_mask_policy,
@@ -2118,6 +2139,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                 draft_token=None,
                 positions=None,
                 draft_token_num=self.captured_req_width,
+                topk=2 if (not self.model_runner.is_draft_worker and supported(self.model_runner)) else 1,
                 custom_mask=(
                     None
                     if (self.model_runner.is_draft_worker or not build_custom_mask)

@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from functools import partial
 from typing import Iterable, Optional, Tuple
 
@@ -687,6 +688,10 @@ class DFlashDraftModel(nn.Module):
     def __init__(self, config, quant_config=None, prefix: str = "") -> None:
         super().__init__()
         self.config = config
+        self._dfc_tp = get_parallel().tp_group
+        self._dfc_group = None
+        self._dfc_logged = False
+        self._dsh_fc_comm = getattr(self._dfc_tp, "ca_comm", None)
 
         hidden_size = int(config.hidden_size)
         num_layers = int(config.num_hidden_layers)
@@ -777,6 +782,10 @@ class DFlashDraftModel(nn.Module):
         # The model loader calls load_weights() before set_block_size(). Build
         # Domino projector modules here so their parameters are present while
         # checkpoint weights are loaded.
+        if type(self.fc) is nn.Linear and self.fc.bias is None:
+            from sglang.srt.layers.communication.muse_spark_gemm_ag import reserve_projection_workspace
+
+            reserve_projection_workspace(self._dsh_fc_comm, self.fc.out_features)
         self.projector_type = draft_config.projector_type
         self.shift_label = draft_config.shift_label
         self.prefix_gru: Optional[nn.GRU] = None
@@ -815,6 +824,7 @@ class DFlashDraftModel(nn.Module):
             for conv in (layer.attention_conv, layer.mlp_conv):
                 if conv is not None:
                     conv.block_size = self.block_size
+        self._init_fc_shard()
 
     def get_attention_sliding_window_size(self) -> Optional[int]:
         return get_dflash_attention_sliding_window_size(self.config)
@@ -827,7 +837,69 @@ class DFlashDraftModel(nn.Module):
     ) -> torch.Tensor:
         return ctx_hidden
 
+    def _init_fc_shard(self):
+        tp = self._dfc_tp
+        self._dfc_group = None
+        enabled = (
+            os.getenv("SGLANG_MUSE_DFLASH_FC_SHARD", "0").lower() not in ("0", "false", "off")
+            and type(self.fc) is nn.Linear and self.fc.bias is None
+            and self.fc.weight.is_cuda and self.fc.weight.dtype == torch.bfloat16
+        )
+        if tp.world_size <= 1:
+            return
+
+        def agree(value):
+            votes = [None] * tp.world_size
+            torch.distributed.all_gather_object(votes, value, group=tp.cpu_group)
+            return all(votes)
+
+        if not agree(enabled):
+            return
+        ok = False
+        try:
+            with torch.inference_mode():
+                x = self.fc.weight.new_zeros((2 * tp.world_size, self.fc.in_features))
+                x[:, 0] = 1
+                ref = self._project_target_hidden(x)
+                start = 2 * tp.rank_in_group
+                local = self._project_target_hidden(x[start:start + 2], _dfc=True)
+                ok = torch.equal(ref[start:start + 2], local)
+        except (RuntimeError, TypeError, AttributeError):
+            pass
+        if agree(ok):
+            self._dfc_group = tp
+
+    def _project_fc(self, x, fp32):
+        comm = getattr(self, "_dsh_fc_comm", None)
+        
+        if comm is not None and not fp32 and type(self.fc) is nn.Linear and self.fc.bias is None:
+            from sglang.kernels.ops.communication.muse_spark_all_gather import gemm_ag_supported
+            from sglang.srt.layers.communication.muse_spark_gemm_ag import gemm_ag
+
+            if gemm_ag_supported(comm, x, self.fc.weight):
+                return gemm_ag(comm, x, self.fc.weight, name="draftfc")
+        if fp32:
+            return torch.mm(x, self.fc.weight.T, out_dtype=torch.float32).to(self.fc.weight.dtype)
+        return self.fc(x)
+
     def project_target_hidden(self, target_hidden: torch.Tensor) -> torch.Tensor:
+        tp = self._dfc_group
+        n = target_hidden.shape[0] if target_hidden.ndim == 2 else 0
+        if (tp is None or n < 4096 or not target_hidden.is_cuda
+                or target_hidden.dtype != self.fc.weight.dtype or torch.is_grad_enabled()):
+            return self._project_target_hidden(target_hidden)
+        rows = -(-n // tp.world_size)
+        start = tp.rank_in_group * rows
+        local = target_hidden[start:start + rows]
+        if local.shape[0] != rows:
+            local = F.pad(local, (0, 0, 0, rows - local.shape[0]))
+        local = local.contiguous()
+        local = self._project_target_hidden(local, _dfc=True)
+        out = local.new_empty((rows * tp.world_size, local.shape[1]))
+        tp.all_gather_into_tensor(out, local.contiguous())
+        return out[:n]
+
+    def _project_target_hidden(self, target_hidden: torch.Tensor, _dfc=False) -> torch.Tensor:
         """Project concatenated target-layer hidden states into draft hidden_size."""
         expected = int(self.fc.input_size if self.quantizable else self.fc.in_features)
         if target_hidden.ndim != 2 or int(target_hidden.shape[-1]) != expected:
@@ -839,7 +911,7 @@ class DFlashDraftModel(nn.Module):
                 "This usually means the target model is capturing a different number of layer features than "
                 "the draft checkpoint/config expects."
             )
-        projected = self.fc(target_hidden)
+        projected = self._project_fc(target_hidden, _dfc)
         if self.quantizable:
             projected = projected[0]
         return self.hidden_norm(projected)
@@ -854,6 +926,11 @@ class DFlashDraftModel(nn.Module):
         get_embedding: bool = False,
         pp_proxy_tensors=None,
     ) -> LogitsProcessorOutput:
+        if not self._dfc_logged and input_ids.numel() <= self.block_size:
+            self._dfc_logged = True
+            tp = self._dfc_group
+            state = f"on(rows/rank=ceil(N/{tp.world_size}))" if tp else "off(guard-or-probe)"
+            logger.warning("MUSE_KERNELS[verify-warm-config]: dfc=%s accum=fp32 probe=one-feature", state)
         if input_embeds is None:
             if self.embed_tokens is not None:
                 input_embeds = self.embed_tokens(input_ids)
@@ -1076,7 +1153,7 @@ class DFlashLagunaForCausalLM(DFlashDraftModel):
     ) -> torch.Tensor:
         return layer.input_layernorm(ctx_hidden)
 
-    def project_target_hidden(self, target_hidden: torch.Tensor) -> torch.Tensor:
+    def _project_target_hidden(self, target_hidden: torch.Tensor, _dfc=False) -> torch.Tensor:
         expected = int(
             self.fc.input_size if self.is_nemotron_35_draft else self.fc.in_features
         )
@@ -1098,7 +1175,7 @@ class DFlashLagunaForCausalLM(DFlashDraftModel):
         for i, norm in enumerate(self.aux_hidden_norms):
             normed[:, i, :] = norm(slices[:, i, :])
         fused = normed.reshape(target_hidden.shape[0], -1)
-        projected = self.fc(fused)
+        projected = self._project_fc(fused, _dfc)
         if self.is_nemotron_35_draft:
             projected = projected[0]
         return self.hidden_norm(projected)
@@ -1163,6 +1240,7 @@ class CandidateSelector(nn.Module):
             )
         state_rank = int(state_rank)
         self.top_k = int(top_k)
+        self.topk_backend = "flashinfer" if _flashinfer_top_k is not None else "torch"
         self.predecessor_codebook = nn.Parameter(
             torch.zeros(int(vocab_size), state_rank), requires_grad=False
         )
@@ -1261,6 +1339,17 @@ class CandidateSelector(nn.Module):
         return tokens, q_rows
 
 
+    def sample_alternates(self, **kwargs):
+        tokens, q = self.sample_path(**kwargs)
+        ids, scores = kwargs["candidate_ids"], kwargs["scores"]
+        path = (ids == tokens[:, :, None]).int().argmax(-1)
+        previous = torch.cat((torch.zeros_like(path[:, :1]), path[:, :-1]), dim=1)
+        rows = scores.gather(2, previous[:, :, None, None].expand(-1, -1, 1, self.top_k))[:, :, 0]
+        second = rows.scatter(-1, path[:, :, None], -float("inf")).argmax(-1)
+        alt = ids.gather(-1, second[:, :, None])[:, :, 0]
+        return tokens[:, :7], q[:, :7], alt
+
+
 class DFlash2DraftModel(DFlashDraftModel):
     """DFlash backbone + candidate selector. Reuses the DFLASH speculative worker."""
 
@@ -1271,11 +1360,22 @@ class DFlash2DraftModel(DFlashDraftModel):
             raise ValueError(
                 "DFlash selector draft requires dflash_config.selector_rank."
             )
+        selector_topk = get_spec().speculative_dflash_selector_topk
+        if selector_topk is None:
+            selector_topk = draft_config.selector_top_k
+        elif (
+            selector_topk not in (1, 2, 4, 8, 16, 32, 64)
+            or selector_topk > int(config.vocab_size)
+        ):
+            raise ValueError(
+                "--speculative-dflash-selector-topk must be a power of two "
+                "in [1, 64] and no greater than the draft vocabulary size."
+            )
         self.candidate_selector = CandidateSelector(
             hidden_size=int(config.hidden_size),
             vocab_size=int(config.vocab_size),
             state_rank=draft_config.selector_rank,
-            top_k=draft_config.selector_top_k,
+            top_k=selector_topk,
         )
         # The draft has no head of its own; the worker points this at the target's
         # before capture.

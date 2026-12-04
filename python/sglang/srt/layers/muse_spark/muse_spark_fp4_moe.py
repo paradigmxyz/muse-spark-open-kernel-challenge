@@ -196,6 +196,8 @@ class MuseSpark1xFp4Experts(nn.Module):
             self.w13_blockscale_swizzled = None
             self.w2_blockscale_swizzled = None
 
+        self._m11_moe_state = None
+
     @torch.no_grad()
     def set_post_expert_norm(self, post_expert_norm: Optional[nn.Module]) -> None:
         """Cache the effective weight and norm form for the fused finalize.
@@ -407,8 +409,11 @@ class MuseSpark1xFp4Experts(nn.Module):
         local_topk_ids = local_topk_ids.contiguous()
         topk_weights = topk_scores.to(torch.float32).contiguous()
 
+
+
+        routes_per_expert = num_tokens * topk / self.global_num_experts
         for block_size_m in _MARLIN_BLOCK_SIZE_M_CANDIDATES:
-            if num_tokens * topk / self.num_local_experts / block_size_m < 0.9:
+            if routes_per_expert / block_size_m < 0.9:
                 break
 
         if num_tokens == 1 and topk <= 32 and expert_map is None:
@@ -646,6 +651,17 @@ class MuseSpark1xFp4Experts(nn.Module):
         ar_workspace: FinalizePushWorkspace | None = None,
     ) -> torch.Tensor:
         if self.use_marlin:
+            if self._m11_moe_state is not None:
+                from sglang.srt.layers.muse_spark import muse_spark_m11_moe
+
+                return muse_spark_m11_moe.forward(
+                    self,
+                    hidden_states,
+                    topk_scores,
+                    topk_ids,
+                    post_expert_norm,
+                    pre_expert_norm=pre_expert_norm,
+                )
             return self._forward_marlin(
                 hidden_states,
                 topk_scores,

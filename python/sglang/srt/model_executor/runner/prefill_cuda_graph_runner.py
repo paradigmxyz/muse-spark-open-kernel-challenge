@@ -47,6 +47,8 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Dict, Optional, Union
 
 import torch
+
+from sglang.srt.utils.muse_stack import allowed as muse_stack_allowed
 import tqdm
 
 from sglang.kernels.ops.attention.kv_indices import (
@@ -133,6 +135,7 @@ from sglang.srt.runtime_context import (
     get_memory,
     get_parallel,
     get_schedule,
+    get_spec,
 )
 from sglang.srt.speculative.eagle_utils import get_draft_input_from_target_hidden_dim
 from sglang.srt.utils import (
@@ -364,6 +367,18 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         # tc_piecewise) — one shape knob per phase.
         capture_tokens = prefill_config.bs
         assert capture_tokens is not None, "cuda_graph_config[prefill].bs is not set"
+        
+        if (
+            self.prefill_backend_name == Backend.BREAKABLE
+            and model_runner.spec_algorithm.is_dflash()
+            and not model_runner.is_draft_worker
+            and max(capture_tokens) == get_schedule().chunked_prefill_size
+            and muse_stack_allowed("ride")
+            and get_spec().speculative_num_draft_tokens <= 8
+        ):
+            requests = get_schedule().max_running_requests or model_runner.req_to_token_pool.size
+            ride = min(512, requests * get_spec().speculative_num_draft_tokens)
+            capture_tokens = [*capture_tokens, max(capture_tokens) + ride]
         self.capture_num_tokens = get_prefill_num_tokens_to_capture(capture_tokens)
         assert self.capture_num_tokens, "cuda_graph_config[prefill].bs is empty"
 
@@ -744,6 +759,8 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         return self.prefill_backend_name in (Backend.BREAKABLE, Backend.FULL)
 
     def _prefill_logits_buffer_rows(self, forward_batch: ForwardBatch) -> int:
+        if forward_batch.logits_indices is not None:
+            return int(forward_batch.logits_indices.numel())
         if not forward_batch.return_logprob:
             return forward_batch.batch_size
         assert self._uses_eager_prefill_tail(), (
@@ -1239,6 +1256,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         and stash the returned per-bucket metadata object; otherwise fall
         back to the generic eager init that BCG/TC_PIECEWISE use today."""
         attn_backend = self.model_runner.attn_backend
+        attn_backend._comm_capacity = shape_key.size
         with forward_context(
             ForwardContext(attn_backend=attn_backend), forward_batch=forward_batch
         ):
@@ -1267,6 +1285,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         real seq_lens / prefix_lens; the captured kernels read the
         updated state at replay."""
         attn_backend = self.model_runner.attn_backend
+        attn_backend._comm_capacity = len(static_forward_batch.input_ids)
         build_snapshot = False
         if self._is_full_backend:
             # Slot-padded shallow view: plan() must see exactly req_slots
@@ -1421,6 +1440,8 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         return True
 
     def can_run_graph(self, forward_batch: ForwardBatch) -> bool:
+        if forward_batch.logits_indices is not None and not self._uses_eager_prefill_tail():
+            return False
         # DP check: group verdict from the schedule-time all-gather
         # (min-reduced votes; also requires every rank to hold tokens).
         if (
@@ -1832,8 +1853,8 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         self.backend.capture_one(
             shape_key,
             run_once,
-            # DP padding can install capture-only tensors on this dummy batch;
-            # BCG retains it so their recorded addresses remain valid.
+
+
             capture_inputs=(
                 forward_batch
                 if forward_batch.global_num_tokens_gpu is not None
@@ -1984,6 +2005,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             next_token_logits_buffer=self._next_token_logits_buffer(
                 self._prefill_logits_buffer_rows(forward_batch)
             ),
+            logits_indices=forward_batch.logits_indices,
             orig_seq_lens=forward_batch.orig_seq_lens,
             seq_lens_cpu=forward_batch.seq_lens_cpu,
             out_cache_loc=out_cache_loc,

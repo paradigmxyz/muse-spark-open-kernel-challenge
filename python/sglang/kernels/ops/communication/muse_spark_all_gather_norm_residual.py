@@ -14,6 +14,7 @@ from sglang.kernels.jit.utils import (
 )
 from sglang.kernels.ops.layernorm.muse_spark_norm_residual_jit import (
     norm_residual_launch_config,
+    _launch_config,
 )
 
 if TYPE_CHECKING:
@@ -24,11 +25,20 @@ if TYPE_CHECKING:
     )
 
 _VEC = 8
+FUSED_CALLS = 0
 
 
 @cache_once
 def _supports_clusters() -> bool:
-    return torch.cuda.get_device_capability()[0] >= 10
+    return torch.cuda.get_device_capability()[0] >= 9
+
+
+def _gather_launch_config(hidden_size: int, num_tokens: int):
+    
+    if torch.cuda.get_device_capability()[0] == 9:
+        threads, prefetch = _launch_config(hidden_size, num_tokens)
+        return 1, threads, prefetch
+    return norm_residual_launch_config(hidden_size, num_tokens)
 
 
 @cache_once
@@ -78,10 +88,13 @@ def all_gather_norm_residual_supported(
         or num_tokens * hidden_size * 2 > comm.max_push_size
     ):
         return False
+    if (torch.cuda.get_device_capability()[0] == 9
+            and min(num_tokens, comm.config.num_push_blocks) > torch.cuda.get_device_properties().multi_processor_count):
+        return False
     if not _supports_clusters():
         return False
     try:
-        cluster_size, _, _ = norm_residual_launch_config(
+        cluster_size, _, _ = _gather_launch_config(
             hidden_size=hidden_size, num_tokens=num_tokens
         )
     except RuntimeError:
@@ -105,8 +118,10 @@ def all_gather_norm_residual(
     beta: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Return BF16 normalized output and FP32 residual for the gathered branch."""
+    global FUSED_CALLS
+    FUSED_CALLS += 1
     num_tokens, hidden_size = stream.shape
-    config = norm_residual_launch_config(hidden_size=hidden_size, num_tokens=num_tokens)
+    config = _gather_launch_config(hidden_size=hidden_size, num_tokens=num_tokens)
     output = torch.empty(
         num_tokens, hidden_size, dtype=torch.bfloat16, device=stream.device
     )

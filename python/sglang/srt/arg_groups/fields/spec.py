@@ -71,6 +71,15 @@ class Spec(msgspec.Struct):
         Optional[int],
         "DFLASH only. Block size (verify window length). Alias of --speculative-num-draft-tokens for DFLASH.",
     ] = None
+    speculative_dflash_selector_topk: A[
+        Optional[int],
+        Arg(
+            help="DFlash2 candidate-selector width. Unset uses the checkpoint's "
+            "selector_top_k. Changes draft proposals only; target verification "
+            "is unchanged. Powers of two match the selector walk kernel.",
+            choices=[1, 2, 4, 8, 16, 32, 64],
+        ),
+    ] = None
     speculative_domino_candidate_pool_size: A[
         int,
         "Domino only. Size of the approximate block-shared base-logit candidate pool. Set to 0 to score the full vocabulary.",

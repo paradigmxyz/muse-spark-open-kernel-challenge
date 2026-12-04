@@ -284,6 +284,18 @@ def handle_speculative_decoding(server_args: ServerArgs) -> None:
             algo.handle_server_args(server_args)
 
 
+def _muse_acc_block(configured, checkpoint):
+    from sglang.srt.utils.muse_stack import allowed
+    if not allowed("acc"):
+        return checkpoint if configured is None else configured
+    if checkpoint == 8 and configured in (None, 8):
+        width = int(os.environ.get("SGLANG_MUSE_ACC_BLOCK", "8"))
+        if width not in (8, 16):
+            raise ValueError("SGLANG_MUSE_ACC_BLOCK must be 8 or 16")
+        return width
+    return checkpoint if configured is None else configured
+
+
 def _handle_dflash(server_args: ServerArgs) -> None:
     cfg = resolving_view(server_args)
 
@@ -386,7 +398,7 @@ def _handle_dflash(server_args: ServerArgs) -> None:
             speculative_num_draft_tokens=int(cfg.speculative_dflash_block_size),
         )
 
-    if cfg.speculative_num_draft_tokens is None:
+    if cfg.speculative_num_draft_tokens in (None, 8) and not (cfg.speculative_num_draft_tokens == 8 and os.environ.get("SGLANG_MUSE_ACC_BLOCK", "8") == "8"):
         from sglang.srt.speculative.dflash_utils import (
             parse_dflash_draft_config,
         )
@@ -421,7 +433,7 @@ def _handle_dflash(server_args: ServerArgs) -> None:
         declare_resolution(
             server_args,
             "_handle_dflash",
-            speculative_num_draft_tokens=inferred_block_size,
+            speculative_num_draft_tokens=_muse_acc_block(cfg.speculative_num_draft_tokens, inferred_block_size),
         )
 
     if cfg.speculative_draft_window_size is not None:
