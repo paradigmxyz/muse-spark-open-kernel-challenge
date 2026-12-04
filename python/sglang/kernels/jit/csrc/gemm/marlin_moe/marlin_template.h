@@ -111,6 +111,40 @@ __device__ __forceinline__ void zero_inactive_output_rows(
   }
 }
 
+#if (defined(SGL_CUDA_ARCH) && SGL_CUDA_ARCH == 900) || (defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900)
+template <uint32_t Pick>
+__device__ __forceinline__ uint32_t select_nvfp4_bits(uint32_t signs, uint32_t magnitudes) {
+  uint32_t result;
+  asm("lop3.b32 %0, %1, %2, %3, 0xe2;" : "=r"(result) : "r"(signs), "n"(Pick), "r"(magnitudes));
+  return result;
+}
+// Decode the release's packed weight and scale bits without changing their
+// order. No table, allocation or alternate weight format is required.
+__device__ __forceinline__ void decode_nvfp4_word(uint32_t q, uint32_t* low, uint32_t* high) {
+  const uint32_t magnitudes = __funnelshift_l(q, q, 26);
+  const uint32_t outer = select_nvfp4_bits<0x80088008u>(q, magnitudes);
+  const uint32_t inner = select_nvfp4_bits<0x08800880u>(q, magnitudes);
+  constexpr uint32_t bf16_bits = 0x81c081c0u;
+  low[0] = __funnelshift_l(outer, outer, 12) & bf16_bits;
+  low[1] = __funnelshift_l(inner, inner, 8) & bf16_bits;
+  high[0] = (inner << 4) & bf16_bits;
+  high[1] = outer & bf16_bits;
+}
+
+template <int Selector>
+__device__ __forceinline__ uint32_t decode_scale_pair(uint32_t q) {
+  // Duplicate each source byte beside its sign-extension byte. The stored
+  // high bit is part of Marlin's FP8-scale encoding and selects BF16 bit 14.
+  uint32_t span;
+  asm("prmt.b32 %0, %1, %1, %2;" : "=r"(span) : "r"(q), "n"(Selector));
+  return (span << 4) & 0x47f047f0u;
+}
+__device__ __forceinline__ void decode_nvfp4_scales(uint32_t q, uint32_t* pairs) {
+  pairs[0] = decode_scale_pair<0xa280>(q);
+  pairs[1] = decode_scale_pair<0xb391>(q);
+}
+#endif
+
 // m16n8k16 tensor core mma instruction with fp16 inputs and fp32
 // output/accumulation.
 template <typename scalar_t>
@@ -1329,8 +1363,18 @@ __global__ void Marlin(
       int s_quant_0 = reinterpret_cast<int*>(frag_s[k2])[0];
       int s_quant_1 = reinterpret_cast<int*>(frag_s[k2])[1];
 
-      dequant_fp8_scales<scalar_t2, s_type_id>(s_quant_0, reinterpret_cast<scalar_t2*>(&frag_s[k2]));
-      dequant_fp8_scales<scalar_t2, s_type_id>(s_quant_1, reinterpret_cast<scalar_t2*>(&frag_s[k2]) + 2);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
+      if constexpr (kIsEP && thread_m_blocks > 1 && w_type == host::kFE2M1f && s_type == host::kFE4M3fn &&
+                    std::is_same_v<scalar_t, nv_bfloat16>) {
+        auto* dst = reinterpret_cast<uint32_t*>(&frag_s[k2]);
+        decode_nvfp4_scales(s_quant_0, dst);
+        decode_nvfp4_scales(s_quant_1, dst + 2);
+      } else
+#endif
+      {
+        dequant_fp8_scales<scalar_t2, s_type_id>(s_quant_0, reinterpret_cast<scalar_t2*>(&frag_s[k2]));
+        dequant_fp8_scales<scalar_t2, s_type_id>(s_quant_1, reinterpret_cast<scalar_t2*>(&frag_s[k2]) + 2);
+      }
     }
 
 // We have the m dimension as the inner loop in order to encourage overlapping
@@ -1354,8 +1398,16 @@ __global__ void Marlin(
         b_quant_1 = frag_b_quant_ptr[j * 2 + 1];
       }
 
-      dequant_data(b_quant_0, reinterpret_cast<scalar_t2*>(&frag_b0));
-      dequant_data(b_quant_1, reinterpret_cast<scalar_t2*>(&frag_b1));
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
+      if constexpr (kIsEP && thread_m_blocks > 1 && w_type == host::kFE2M1f && s_type == host::kFE4M3fn &&
+                    std::is_same_v<scalar_t, nv_bfloat16>) {
+        decode_nvfp4_word(b_quant_1, reinterpret_cast<uint32_t*>(&frag_b0), reinterpret_cast<uint32_t*>(&frag_b1));
+      } else
+#endif
+      {
+        dequant_data(b_quant_0, reinterpret_cast<scalar_t2*>(&frag_b0));
+        dequant_data(b_quant_1, reinterpret_cast<scalar_t2*>(&frag_b1));
+      }
 
       if constexpr (dequant_skip_flop && has_zp && !is_zp_float) {
         sub_zp<scalar_t>(frag_b0, frag_zp[j], 0);

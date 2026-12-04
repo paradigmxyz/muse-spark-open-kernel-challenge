@@ -32,16 +32,37 @@ def _jit_moe_wna16_marlin_module(
         zero_inactive_output,
         has_inactive_prefix_count,
     )
+    wrappers = [("moe_wna16_marlin_gemm", f"moe_wna16_marlin_gemm<{args}>")]
+    if dtype == torch.bfloat16 and is_ep and not any(
+        (has_bias, expert_ids_are_sorted, zero_inactive_output, has_inactive_prefix_count)
+    ):
+        wrappers.append(("try_muse_nvfp4_projection", "try_muse_nvfp4_projection<bf16_t>"))
     return load_jit(
         "moe_wna16_marlin",
         *args,
         cuda_files=["gemm/marlin_moe/moe_wna16_marlin.cuh"],
-        cuda_wrappers=[
-            (
-                "moe_wna16_marlin_gemm",
-                f"moe_wna16_marlin_gemm<{args}>",
-            )
-        ],
+        cuda_wrappers=wrappers,
+    )
+
+
+def try_muse_nvfp4_projection(
+    input: torch.Tensor,
+    output: torch.Tensor,
+    weights: torch.Tensor,
+    scales: torch.Tensor,
+    global_scale: torch.Tensor,
+    sorted_ids: torch.Tensor,
+    experts: torch.Tensor,
+    padded: torch.Tensor,
+    tile: int,
+    topk: int,
+    fuse_gate: bool,
+) -> bool:
+    if input.dtype != torch.bfloat16 or input.device.type != "cuda":
+        return False
+    module = _jit_moe_wna16_marlin_module(input.dtype, True, False, False, False, False)
+    return module.try_muse_nvfp4_projection(
+        input, output, weights, scales, global_scale, sorted_ids, experts, padded, tile, topk, fuse_gate
     )
 
 

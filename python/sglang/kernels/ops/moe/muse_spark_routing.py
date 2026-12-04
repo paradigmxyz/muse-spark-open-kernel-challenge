@@ -747,6 +747,7 @@ class FusedMuseSparkRouting(BaseFusedOp):
         topk: int,
         renormalize: bool,
         want_packed: bool = False,
+        local_expert_mapping: Optional[torch.Tensor] = None,
     ) -> bool:
         if not super().backend_eligible(
             backend, hidden_states, gating_output, topk, renormalize, want_packed
@@ -769,6 +770,7 @@ class FusedMuseSparkRouting(BaseFusedOp):
         topk: int,
         renormalize: bool,
         want_packed: bool = False,
+        local_expert_mapping: Optional[torch.Tensor] = None,
     ):
         """Fused JIT CUDA kernel implementation."""
         assert renormalize, "MuseSpark routing requires renormalize=True"
@@ -797,7 +799,9 @@ class FusedMuseSparkRouting(BaseFusedOp):
             router_score_normalization=self.router_score_normalization,
             router_score_division_eps=self.router_score_division_eps,
             topk_ids=cap,
-            local_expert_mapping=self.local_expert_mapping,
+            local_expert_mapping=(
+                self.local_expert_mapping if local_expert_mapping is None else local_expert_mapping
+            ),
             num_valid_tokens=self.num_valid_tokens,
             packed_topk_ids=packed,
         )
@@ -812,6 +816,7 @@ class FusedMuseSparkRouting(BaseFusedOp):
         topk: int,
         renormalize: bool,
         want_packed: bool = False,
+        local_expert_mapping: Optional[torch.Tensor] = None,
     ):
         """PyTorch reference implementation."""
         assert renormalize, "MuseSpark routing requires renormalize=True"
@@ -826,7 +831,7 @@ class FusedMuseSparkRouting(BaseFusedOp):
 
         topk_scores = scores.gather(1, topk_indices.long())
 
-        return self._finalize(topk_scores, topk_indices, gating_output, want_packed)
+        return self._finalize(topk_scores, topk_indices, gating_output, want_packed, local_expert_mapping)
 
     def _finalize(
         self,
@@ -834,6 +839,7 @@ class FusedMuseSparkRouting(BaseFusedOp):
         topk_indices: torch.Tensor,
         gating_output: torch.Tensor,
         want_packed: bool,
+        local_expert_mapping: Optional[torch.Tensor] = None,
     ):
         """Renormalize, remap to local experts, mask padding, optionally pack.
 
@@ -855,8 +861,9 @@ class FusedMuseSparkRouting(BaseFusedOp):
         else:
             topk_scores = topk_scores / score_sum * self.route_scale
 
-        if self.local_expert_mapping is not None:
-            topk_indices = self.local_expert_mapping[topk_indices.long()]
+        mapping = self.local_expert_mapping if local_expert_mapping is None else local_expert_mapping
+        if mapping is not None:
+            topk_indices = mapping[topk_indices.long()]
 
         # Padded rows (>= real token count) get topk_id=-1 so the MoE backend
         # skips them.
@@ -883,6 +890,7 @@ class FusedMuseSparkRouting(BaseFusedOp):
         topk: int,
         renormalize: bool,
         want_packed: bool = False,
+        local_expert_mapping: Optional[torch.Tensor] = None,
     ):
         """sgl-kernel sigmoid + biased top-k; the tail stays shared.
 
@@ -902,7 +910,7 @@ class FusedMuseSparkRouting(BaseFusedOp):
             self.expert_bias.float(),
         )
         return self._finalize(
-            topk_scores, topk_indices.to(torch.int32), gating_output, want_packed
+            topk_scores, topk_indices.to(torch.int32), gating_output, want_packed, local_expert_mapping
         )
 
     def forward_triton(
@@ -912,6 +920,7 @@ class FusedMuseSparkRouting(BaseFusedOp):
         topk: int,
         renormalize: bool,
         want_packed: bool = False,
+        local_expert_mapping: Optional[torch.Tensor] = None,
     ):
         """Fused Triton kernel implementation."""
         assert renormalize, "MuseSpark routing requires renormalize=True"
@@ -931,7 +940,9 @@ class FusedMuseSparkRouting(BaseFusedOp):
             router_score_normalization=self.router_score_normalization,
             router_score_division_eps=self.router_score_division_eps,
             topk_ids=cap,
-            local_expert_mapping=self.local_expert_mapping,
+            local_expert_mapping=(
+                self.local_expert_mapping if local_expert_mapping is None else local_expert_mapping
+            ),
             num_valid_tokens=self.num_valid_tokens,
             want_packed=want_packed,
         )

@@ -41,6 +41,7 @@ from sglang.kernels.ops.layernorm.muse_spark_norm_residual import (
 from sglang.kernels.ops.moe.muse_spark_routing import (
     FusedMuseSparkRouting,
 )
+from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.configs.muse_spark import (
     MuseSparkTextConfig,
     should_skip_weight_loading,
@@ -224,6 +225,7 @@ class MuseSpark1xRouter(nn.Module):
         self._split2_hi = None
         self._split2_lo = None
         self._split2_key = None
+        self._split2_stream = None
 
     @torch.no_grad()
     def _build_split2(self) -> None:
@@ -240,6 +242,25 @@ class MuseSpark1xRouter(nn.Module):
     def forward_split2(self, hidden_states: torch.Tensor) -> torch.Tensor:
         self._build_split2()
         x = hidden_states.to(torch.bfloat16)
+        stream = self._split2_stream
+        if (
+            stream is not None
+            and stream.device == x.device
+            and not torch.compiler.is_compiling()
+            and not torch.are_deterministic_algorithms_enabled()
+            and not is_batch_invariant_mode_enabled()
+        ):
+            current = torch.cuda.current_stream(x.device)
+            stream.wait_stream(current)
+            with torch.cuda.stream(stream):
+                low = torch.mm(x, self._split2_lo, out_dtype=torch.float32)
+            high = torch.mm(x, self._split2_hi, out_dtype=torch.float32)
+            current.wait_stream(stream)
+            if not torch.cuda.is_current_stream_capturing():
+                x.record_stream(stream)
+                self._split2_lo.record_stream(stream)
+                low.record_stream(current)
+            return high.add_(low)
         acc = torch.mm(x, self._split2_hi, out_dtype=torch.float32)
         acc += torch.mm(x, self._split2_lo, out_dtype=torch.float32)
         return acc
@@ -795,6 +816,31 @@ class MuseSpark1xMoE(nn.Module):
             and not sp_active
             and not getattr(self.experts, "use_marlin", False)
         )
+        # Marlin consumes the individual weights and IDs on this path.
+        local_marlin = (
+            self.nvfp4_checkpoint
+            and not sp_active
+            and getattr(self.experts, "use_marlin", False)
+        )
+        routing_op = self._routing_op()
+        capturer = get_global_experts_capturer()
+        expert_map = self.experts._expert_map if local_marlin else None
+        # A traced or sequence-parallel caller needs the global IDs. On the
+        # private Marlin path the router can emit the exact IDs its aligner reads.
+        local_ids = (
+            expert_map is not None
+            and self.experts._sm_major == 9
+            and capturer is None
+            and routing_op.sol_topk_out is None
+            and routing_op.num_valid_tokens is None
+            and routing_op.local_expert_mapping is None
+            and expert_map.shape == self.gate.e_score_correction_bias.shape
+            and expert_map.is_contiguous()
+            and expert_map.storage_offset() == 0
+            and expert_map.dtype == torch.int32
+            and expert_map.device == hidden_states.device
+            and hidden_states.shape[0] * self.top_k <= 64 * self.experts.num_local_experts
+        )
         prepared_input = None
         use_side_stream = not _is_cpu and torch.cuda.is_available()
         main_stream = torch.cuda.current_stream() if use_side_stream else None
@@ -819,6 +865,12 @@ class MuseSpark1xMoE(nn.Module):
                 expert_input = bf16_gemm_dispatch(
                     hidden_states, self.pre_expert_proj.weight, None
                 )
+        pre_expert_norm = self.pre_expert_norm
+        if use_side_stream and local_marlin and pre_expert_norm is not None:
+            # Normalization depends only on the pooler. Schedule it on the
+            # main stream before the join with the independently running router.
+            expert_input = pre_expert_norm(expert_input)
+            pre_expert_norm = None
         if prepare_early:
             prepared_input = self.experts.prepare_input(
                 expert_input, self.pre_expert_norm
@@ -833,9 +885,16 @@ class MuseSpark1xMoE(nn.Module):
                 if use_split2
                 else self.gate(router_input)
             )
-            topk_scores, topk_ids, packed_topk_ids = self._routing_op()(
-                None, router_logits, self.top_k, True, want_packed=True
-            )
+            if local_ids:
+                # Only these two results are consumed by local Marlin.
+                topk_scores, topk_ids = routing_op(
+                    None, router_logits, self.top_k, True, local_expert_mapping=expert_map
+                )
+                packed_topk_ids = None
+            else:
+                topk_scores, topk_ids, packed_topk_ids = routing_op(
+                    None, router_logits, self.top_k, True, want_packed=True
+                )
         if use_side_stream:
             main_stream.wait_stream(side_stream)
         if use_side_stream and not torch.cuda.is_current_stream_capturing():
@@ -848,7 +907,7 @@ class MuseSpark1xMoE(nn.Module):
                 if tensor is not None:
                     tensor.record_stream(main_stream)
 
-        if (capturer := get_global_experts_capturer()) is not None:
+        if capturer is not None:
             # Capture on main after the router join, in full unpadded token order.
             # SP experts below still consume the local ids.
             capture_topk_ids = topk_ids
@@ -867,8 +926,9 @@ class MuseSpark1xMoE(nn.Module):
                 topk_scores,
                 topk_ids,
                 self.experts.post_expert_norm,
-                pre_expert_norm=self.pre_expert_norm,
+                pre_expert_norm=pre_expert_norm,
                 prepared_input=prepared_input,
+                topk_ids_are_local=local_ids,
                 packed_topk_ids=packed_topk_ids,
                 ar_workspace=ar_workspace,
             )
@@ -1089,6 +1149,7 @@ class MuseSpark1xModel(nn.Module):
         # torch.cuda.Stream() raises outright in a CPU-only build, so the CPU
         # path never builds one; _forward_experts skips the overlap there.
         side_stream = None if _is_cpu else torch.cuda.Stream()
+        split2_stream = None
         for layer_idx in range(config.num_hidden_layers):
             layer_prefix = add_prefix(f"layers.{layer_idx}", prefix)
             layer = MuseSpark1xDecoderLayer(
@@ -1100,6 +1161,12 @@ class MuseSpark1xModel(nn.Module):
             )
             if layer.is_moe_layer:
                 layer.mlp.side_stream = side_stream
+                if _split_bf16_router_supported():
+                    # Each layer joins both router products before returning.
+                    # Reuse one cuBLAS stream and its workspace for the model.
+                    if split2_stream is None:
+                        split2_stream = torch.cuda.Stream()
+                    layer.mlp.gate._split2_stream = split2_stream
             _install_pre_attn_norm(config, layer)
             self.layers.append(layer)
         for layer, next_layer in zip(self.layers[:-1], self.layers[1:]):
