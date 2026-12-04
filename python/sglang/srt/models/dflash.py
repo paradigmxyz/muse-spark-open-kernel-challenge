@@ -18,6 +18,10 @@ from sglang.srt.configs.draft_parallel import DraftParallelSpec, DraftTPExecutio
 from sglang.srt.configs.laguna import normalize_gating
 from sglang.srt.distributed.communication_op import tensor_model_parallel_all_gather
 from sglang.srt.layers.activation import SiluAndMul
+from sglang.srt.layers.communication.muse_spark_gemm_nccl_ag import (
+    gemm_nccl_ag,
+    gemm_nccl_ag_supported,
+)
 from sglang.srt.layers.layernorm import GemmaRMSNorm, RMSNorm
 from sglang.srt.layers.linear import (
     ColumnParallelLinear,
@@ -772,6 +776,11 @@ class DFlashDraftModel(nn.Module):
             self.fc = nn.Linear(
                 self.num_context_features * hidden_size, hidden_size, bias=False
             )
+        # The column split needs the same fc input on every rank of the group;
+        # unverified under attention DP, which runs the draft on a narrowed group.
+        self._fc_column_split = (
+            not self.quantizable and not get_parallel().attn_dp_enabled
+        )
         self.hidden_norm = norm_cls(hidden_size, eps=rms_norm_eps)
 
         # The model loader calls load_weights() before set_block_size(). Build
@@ -839,9 +848,19 @@ class DFlashDraftModel(nn.Module):
                 "This usually means the target model is capturing a different number of layer features than "
                 "the draft checkpoint/config expects."
             )
-        projected = self.fc(target_hidden)
-        if self.quantizable:
-            projected = projected[0]
+        tp_group = get_parallel().tp_group
+        if self._fc_column_split and gemm_nccl_ag_supported(
+            group=tp_group, x=target_hidden, weight=self.fc.weight
+        ):
+            # Prefill-sized M is compute-bound: 40,960 -> 8,192 measured 16.1 ms
+            # at 16,384 rows on one H200, its one-eighth column slice 1.9 ms.
+            projected = gemm_nccl_ag(
+                group=tp_group, x=target_hidden, weight=self.fc.weight
+            )
+        else:
+            projected = self.fc(target_hidden)
+            if self.quantizable:
+                projected = projected[0]
         return self.hidden_norm(projected)
 
     @torch.no_grad()

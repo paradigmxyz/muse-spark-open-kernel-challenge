@@ -22,6 +22,7 @@ from torch import nn
 from sglang.kernels.ops.attention.muse_spark_qk_norm_rope_store import FusedQKNorm
 from sglang.kernels.ops.communication.muse_spark_all_gather import (
     gemm_ag_supported,
+    splits_projections,
 )
 from sglang.kernels.ops.communication.muse_spark_all_gather_norm_residual import (
     all_gather_norm_residual,
@@ -55,6 +56,10 @@ from sglang.srt.layers.communication.muse_spark_gemm_ag import (
     gemm_local,
     reserve_projection_workspace,
 )
+from sglang.srt.layers.communication.muse_spark_gemm_nccl_ag import (
+    gemm_nccl_ag,
+    gemm_nccl_ag_supported,
+)
 from sglang.srt.layers.cp.utils import is_cp_active
 from sglang.srt.layers.dp_attention import (
     dp_gather_replicate,
@@ -72,6 +77,11 @@ from sglang.srt.layers.linear import (
 from sglang.srt.layers.logits_processor import LogitsProcessor as OSSLogitsProcessor
 from sglang.srt.layers.moe.topk import StandardTopKOutput
 from sglang.srt.layers.muse_spark.muse_spark_bf16_moe import MuseSpark1xBf16Experts
+from sglang.srt.layers.muse_spark.muse_spark_expert_placement import (
+    MIN_COUNTED_TOKENS,
+    ExpertPlacement,
+    count_routes,
+)
 from sglang.srt.layers.muse_spark.muse_spark_fp4_moe import MuseSpark1xFp4Experts
 from sglang.srt.layers.muse_spark.muse_spark_layers import (
     MuseSpark1xNormPreservingResidualConnection,
@@ -547,11 +557,11 @@ class MuseSpark1xMoE(nn.Module):
             self.pre_expert_proj is not None
             and self.tp_size in (4, 8)
             and torch.cuda.is_available()
-            and torch.cuda.get_device_capability() == (10, 3)
+            and splits_projections(torch.cuda.get_device_capability())
         ):
             ca_comm = get_parallel().tp_group.ca_comm
             reserve_projection_workspace(
-                ca_comm, max(self.expert_hidden_size, self.hidden_size)
+                ca_comm, (self.expert_hidden_size, self.hidden_size)
             )
         self.pre_expert_norm = MuseSpark1xRMSNorm(
             self.expert_hidden_size,
@@ -611,6 +621,8 @@ class MuseSpark1xMoE(nn.Module):
         self.experts.use_megamoe = self.use_megamoe
         self.sp_dispatcher = None
         self.finalize_ar_workspace = None
+        # Set by ExpertPlacement: (per-expert route counter, rows to count).
+        self.route_counts = None
         self.unpool_gather_boundary: Optional[FusedPostNormResidualPreNorm] = None
         self.side_stream = None
 
@@ -811,10 +823,23 @@ class MuseSpark1xMoE(nn.Module):
             if (
                 self.tp_size in (4, 8)
                 and not sp_active
-                and torch.cuda.get_device_capability(hidden_states.device) == (10, 3)
+                and splits_projections(
+                    torch.cuda.get_device_capability(hidden_states.device)
+                )
                 and gemm_ag_supported(comm, hidden_states, self.pre_expert_proj.weight)
             ):
                 expert_input = gemm_ag(comm, hidden_states, self.pre_expert_proj.weight)
+            # Prefill-sized M; the unpooler's gather is twice as wide and does not pay.
+            elif not sp_active and gemm_nccl_ag_supported(
+                group=get_parallel().tp_group,
+                x=hidden_states,
+                weight=self.pre_expert_proj.weight,
+            ):
+                expert_input = gemm_nccl_ag(
+                    group=get_parallel().tp_group,
+                    x=hidden_states,
+                    weight=self.pre_expert_proj.weight,
+                )
             else:
                 expert_input = bf16_gemm_dispatch(
                     hidden_states, self.pre_expert_proj.weight, None
@@ -861,6 +886,8 @@ class MuseSpark1xMoE(nn.Module):
             return self._forward_sp_experts(
                 expert_input, topk_scores, topk_ids, router_logits
             )
+        if self.route_counts is not None and topk_ids.shape[0] >= MIN_COUNTED_TOKENS:
+            count_routes(*self.route_counts, topk_ids)
         if self.nvfp4_checkpoint:
             output = self.experts(
                 expert_input,
@@ -1332,6 +1359,16 @@ class MuseSparkTextForCausalLM(nn.Module):
         return self.logits_processor(
             input_ids, hidden_states, self.lm_head, forward_batch, aux_hidden_states
         )
+
+    def prepare_for_forward(self, forward_batch: ForwardBatch) -> None:
+        """Runs before every forward and graph capture, outside any graph."""
+        placement = getattr(self, "_expert_placement", False)
+        if placement is False:
+            placement = self._expert_placement = ExpertPlacement.create(
+                [m for m in self.modules() if isinstance(m, MuseSpark1xMoE)]
+            )
+        if placement is not None:
+            placement.before_forward(forward_batch)
 
     def set_dflash_layers_to_capture(self, layer_ids: List[int]) -> None:
         """Capture the residual stream after each listed decoder layer.

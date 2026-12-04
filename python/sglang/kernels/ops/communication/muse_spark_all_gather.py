@@ -32,7 +32,26 @@ if TYPE_CHECKING:
 
 SMALL_PROJECTION_MAX_TOKENS = 8
 MAX_TOKENS = 512
+# Hopper gathers inline (the fused FFN-boundary gather is SM10x only). Measured on
+# 8xH200 TP8 in sgl-project/sglang#45015: the 4096-wide slice wins up to 512 rows,
+# the 8192-wide one up to 64; past that the gather costs more than the GEMM saves.
+_HOPPER_MAX_TOKENS = {4096: 512, 8192: 64}
 _VEC = 8
+
+
+def splits_projections(capability: tuple[int, int]) -> bool:
+    """Archs whose TP4/TP8 projections are column-split above the small-M bound."""
+    return capability == (10, 3) or capability[0] == 9
+
+
+def projection_max_tokens(capability: tuple[int, int], world_size: int, n: int) -> int:
+    """Largest M at which an N-wide replicated projection is column-split."""
+    if world_size in (4, 8) and n in (4096, 8192):
+        if capability == (10, 3):
+            return MAX_TOKENS
+        if capability[0] == 9:
+            return _HOPPER_MAX_TOKENS[n]
+    return SMALL_PROJECTION_MAX_TOKENS
 
 
 @cache_once
@@ -65,16 +84,11 @@ def gemm_ag_supported(
         return False
     m, k = x.shape
     n = weight.shape[0]
+    max_tokens = projection_max_tokens(
+        torch.cuda.get_device_capability(x.device), comm.world_size, n
+    )
     return (
-        1 <= m <= MAX_TOKENS
-        and (
-            m <= SMALL_PROJECTION_MAX_TOKENS
-            or (
-                comm.world_size in (4, 8)
-                and n in (4096, 8192)
-                and torch.cuda.get_device_capability(x.device) == (10, 3)
-            )
-        )
+        1 <= m <= max_tokens
         and weight.shape[1] == k
         and n % (comm.world_size * _VEC) == 0
         and m * n * 2 <= comm.max_push_size

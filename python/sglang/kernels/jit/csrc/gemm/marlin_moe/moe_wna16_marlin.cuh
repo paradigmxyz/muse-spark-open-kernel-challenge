@@ -735,6 +735,11 @@ void marlin_mm(
     if (is_k_full) has_act_order = false;
   }
 
+  // Kernels for blocks of more than 8 rows address A with 32-bit offsets in 16-byte units.
+  host::RuntimeCheck(
+      moe_block_size == 8 || static_cast<int64_t>(prob_m) * (prob_k / 8) <= (int64_t(1) << 32),
+      "A has more than 2^32 16-byte elements: prob_m = ", prob_m, ", prob_k = ", prob_k);
+
   int max_shared_mem = 0;
   host::RuntimeDeviceCheck(cudaDeviceGetAttribute(&max_shared_mem, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev));
   host::RuntimeCheck(max_shared_mem > 0);
