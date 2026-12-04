@@ -4,7 +4,11 @@ from __future__ import annotations
 
 from typing import cast
 
+import logging
+
 import torch
+
+from sglang.srt.environ import envs
 
 from sglang.srt.layers.quantization.modelopt_quant import (
     ModelOptNvFp4FusedMoEMethod,
@@ -81,6 +85,9 @@ def _align_fp4_moe_weights_for_flashinfer_trtllm(layer) -> None:
     copy_or_rebind_param(layer, "g1_scale_c", g1_scale_c.contiguous())
 
 
+logger = logging.getLogger(__name__)
+
+
 class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
     """Prepare Muse FP4 experts without process-global mutation or duplication."""
 
@@ -124,10 +131,31 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
         ("w2_weight_scale_2", "down_proj_weight_scale_2"),
     )
 
+    def _build_w4a16_jit(self, layer, w13_gs2, w2_gs) -> None:
+        """Our verify-size experts on Marlin's packed tensors (no second copy of the weights)."""
+        from sglang.srt.layers.moe import muse_w4a16_jit
+
+        layer._w4a16_jit = None
+        if not muse_w4a16_jit.available() or layer.num_local_experts != muse_w4a16_jit.LOCAL_EXPERTS:
+            return
+        try:
+            layer._w4a16_jit = muse_w4a16_jit.MuseW4A16Experts(
+                w13_marlin=layer.w13_weight.data, w13_scale_marlin=layer.w13_weight_scale.data, w13_gs2=w13_gs2,
+                w2_marlin=layer.w2_weight.data, w2_scale_marlin=layer.w2_weight_scale.data, w2_gs=w2_gs,
+                autotune=envs.SGLANG_MUSE_SPARK_W4A16_AUTOTUNE.get(),
+            )
+        except Exception as ex:
+            logger.warning("muse_spark_w4a16_jit disabled for this layer: %s", ex)
+            layer._w4a16_jit = None
+
     def _process_weights_for_marlin(self, layer):
+        # Marlin collapses the gate/up global scales to the gate column; keep the originals.
+        w13_gs2 = layer.gate_up_proj_weight_scale_2.data.float().clone()
+        w2_gs = layer.down_proj_weight_scale_2.data.float().clone()
         for alias, native in self._MARLIN_PARAM_ALIASES:
             setattr(layer, alias, getattr(layer, native))
         result = super().process_weights_after_loading(layer)
+        self._build_w4a16_jit(layer, w13_gs2, w2_gs)
         # Marlin repacks into freshly allocated parameters. Drop the native
         # names so the unpacked originals are freed instead of being kept
         # alive at full size alongside the repacked copies.
