@@ -581,7 +581,26 @@ exec_config_t determine_exec_config(
 
     cudaFuncAttributes attr;
     cudaFuncGetAttributes(&attr, kernel);
-    int reg_size = max(attr.numRegs, 1) * th_config.num_threads * 4;
+    int num_regs = attr.numRegs;
+    if constexpr (kIsEP && kExpertIdsAreSorted) {
+      // The launch grid sets the fp32 reduction order; budget for the generic variant's registers too,
+      // so sorted tables get the same grid, and the same output bits, whenever this variant fits it.
+      auto generic_kernel = get_marlin_kernel<scalar_t, kIsEP, kHasBias, false, kZeroInactiveOutput, false>(
+          q_type,
+          thread_m_blocks,
+          th_config.thread_n / 16,
+          th_config.thread_k / 16,
+          m_block_size_8,
+          has_act_order,
+          has_zp,
+          group_blocks,
+          th_config.num_threads,
+          is_zp_float);
+      cudaFuncAttributes generic_attr;
+      cudaFuncGetAttributes(&generic_attr, generic_kernel);
+      num_regs = max(num_regs, generic_attr.numRegs);
+    }
+    int reg_size = max(num_regs, 1) * th_config.num_threads * 4;
     int allow_count =
         min(device_max_reg_size / reg_size,
             max_shared_mem / (cache_size + kSharedMemoryValidityMargin + kSharedMemoryLaunchReserve));
@@ -922,7 +941,6 @@ void moe_wna16_marlin_gemm(
     bool is_zp_float) {
   using namespace host;
 
-  static_assert(!kIsEP || !kExpertIdsAreSorted, "Sorted block IDs are specialized only without EP");
   static_assert(!kHasInactivePrefixCount || (kExpertIdsAreSorted && !kIsEP));
   RuntimeCheck(is_ep == kIsEP, "is_ep does not match the compiled Marlin MoE specialization");
   RuntimeCheck(has_bias == kHasBias, "has_bias does not match the compiled Marlin MoE specialization");
