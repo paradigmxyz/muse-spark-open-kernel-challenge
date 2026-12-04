@@ -239,7 +239,13 @@ class MuseSpark1xRouter(nn.Module):
 
     def forward_split2(self, hidden_states: torch.Tensor) -> torch.Tensor:
         self._build_split2()
-        x = hidden_states.to(torch.bfloat16)
+        # Identity guard: .to(dtype) returns self when the dtype already
+        # matches, so this only skips a call that provably would have
+        # returned its input unchanged (the sole caller passes the MoE
+        # input, BF16 in the model's operator dtype).
+        x = hidden_states
+        if x.dtype != torch.bfloat16:
+            x = x.to(torch.bfloat16)
         acc = torch.mm(x, self._split2_hi, out_dtype=torch.float32)
         acc += torch.mm(x, self._split2_lo, out_dtype=torch.float32)
         return acc

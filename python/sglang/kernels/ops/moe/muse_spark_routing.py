@@ -780,7 +780,16 @@ class FusedMuseSparkRouting(BaseFusedOp):
         cap = self.sol_topk_out
         if cap is not None and gating_output.shape[0] > cap.shape[0]:
             cap = None
-        gating = gating_output.float().contiguous()
+        # Identity guards, applied in stock's order (cast, then
+        # contiguous): .to(dtype) / .float() return self when the dtype
+        # already matches and .contiguous() returns self when the tensor
+        # already is contiguous, so each guard only skips a call that
+        # provably would have returned its input unchanged.
+        gating = gating_output
+        if gating.dtype != torch.float32:
+            gating = gating.float()
+        if not gating.is_contiguous():
+            gating = gating.contiguous()
         packed = (
             torch.empty(
                 (gating.shape[0], topk), dtype=torch.int32, device=gating.device
@@ -922,8 +931,19 @@ class FusedMuseSparkRouting(BaseFusedOp):
         cap = self.sol_topk_out
         if cap is not None and gating_output.shape[0] > cap.shape[0]:
             cap = None
+        # Identity guards, in stock's order (cast, then contiguous):
+        # .float() returns self when the dtype is already FP32 and
+        # .contiguous() returns self when the tensor already is
+        # contiguous, so each guard only skips a call that provably would
+        # have returned its input unchanged. The model's router logits
+        # are FP32 GEMM outputs, so both hold on the Muse path.
+        gating = gating_output
+        if gating.dtype != torch.float32:
+            gating = gating.float()
+        if not gating.is_contiguous():
+            gating = gating.contiguous()
         topk_weights, topk_ids, packed = fused_muse_spark_routing(
-            gating_output.float().contiguous(),
+            gating,
             self.expert_bias,
             topk,
             self.route_scale,

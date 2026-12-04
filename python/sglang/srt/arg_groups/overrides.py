@@ -325,6 +325,14 @@ def _muse_spark_overrides(server_args: Any, hf_config: Any) -> dict:
             "Enable the data-parallel mm encoder for Muse Spark under attention DP"
         )
         overrides["mm_enable_dp_encoder"] = True
+    if cfg.prefill_decode_interval is None:
+        # Bound how long running requests' decode steps stall behind
+        # chunked prefill in multi-turn traffic: after each prefill batch
+        # the scheduler runs this many decode rounds before scheduling the
+        # next prefill (Scheduler._should_defer_prefill). Pure batch
+        # ordering -- every request's forwards are unchanged.
+        logger.info("Default prefill_decode_interval=2 for Muse Spark")
+        overrides["prefill_decode_interval"] = 2
     return overrides
 
 
