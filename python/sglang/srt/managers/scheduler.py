@@ -340,6 +340,14 @@ from sglang.srt.speculative.spec_sampling_mask import (
     validate_spec_sampling_mask_request,
 )
 from sglang.srt.speculative.uno_validation import validate_uno_request
+try:  # Open Kernel Challenge patch: the drafting statistics' report when the scheduler goes idle
+    from sglang.srt.speculative.prompt_lookup_okc import idle_flush as okc_idle_flush
+except Exception:  # noqa: BLE001 - an import problem must never take the scheduler down
+    okc_idle_flush = None
+try:  # Open Kernel Challenge patch: the step statistics' report when the scheduler goes idle
+    from sglang.srt.layers.muse_spark_okc.stepstats import idle_flush as okc_step_flush
+except Exception:  # noqa: BLE001 - an import problem must never take the scheduler down
+    okc_step_flush = None
 from sglang.srt.state_capturer.indexer_topk import destroy_global_indexer_capturer
 from sglang.srt.state_capturer.routed_experts import destroy_global_experts_capturer
 from sglang.srt.utils import (
@@ -5271,6 +5279,10 @@ class Scheduler(
                 time.sleep(0)
             return
         self.metrics_reporter.record_scheduler_idle()
+        if okc_idle_flush is not None:  # the burst of requests is over: print the drafting statistics once
+            okc_idle_flush(self.draft_worker)
+        if okc_step_flush is not None:  # and the step statistics, once
+            okc_step_flush(self.draft_worker)
 
         if self.enable_unified_memory:
             try:

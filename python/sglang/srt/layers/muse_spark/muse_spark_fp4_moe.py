@@ -538,6 +538,12 @@ class MuseSpark1xFp4Experts(nn.Module):
             )
         if pre_expert_norm is not None:
             hidden_states = pre_expert_norm(hidden_states)
+        okc = getattr(self, "_okc_experts", None)
+        if okc is not None:
+            # The same pre-expert norm as the Marlin path; the routed experts and the post-expert
+            # weighted sum come from our mq/mqg kernels (layers/muse_spark_okc/experts_mq.py),
+            # which also own the global->local expert map and the EP partial sum.
+            return okc.run(hidden_states, topk_ids, topk_scores)
         expert_outputs, local_topk_ids = self._marlin_expert_outputs(
             hidden_states, topk_scores, topk_ids
         )
