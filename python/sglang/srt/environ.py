@@ -1567,6 +1567,10 @@ class Envs:
     SGLANG_OPT_FUSED_KDA_VERIFY = EnvBool(False)
     # A/B: keep the DFLASH draft greedy head eager (not folded in-graph).
     SGLANG_DFLASH_EAGER_DRAFT_SAMPLER = EnvBool(False)
+    # Split the DFLASH draft's dense context projection (fc) over the TP group:
+    # each rank computes a slice of its output features, then an all-gather.
+    # Off replicates the full weight and GEMM on every rank.
+    SGLANG_DFLASH_SHARD_CONTEXT_PROJECTION = EnvBool(True)
     SGLANG_ENABLE_LILICORR_SAMPLING = EnvBool(False)
     SGLANG_LILICORR_REQUIRE_SAMPLING = EnvBool(False)
     SGLANG_RAGGED_VERIFY_MODE = EnvStr("static")
@@ -1646,6 +1650,9 @@ class Envs:
     # Graph-input fill fast paths: skip the padding reset of an unpadded replay and copy
     # one dense integer dtype pair with a single foreach launch.
     SGLANG_OPT_CUDA_GRAPH_FILL_FAST_PATH = EnvBool(False)
+    # Decode / verify page-table metadata: cap the kernel's grid and loop over each
+    # row's live pages, instead of one program per 128-256 pages of the context bound.
+    SGLANG_OPT_CAPPED_DECODE_METADATA_GRID = EnvBool(True)
     # Reuse wholly-free graph-pool segments for step-local eager allocations.
     SGLANG_ENABLE_GRAPH_POOL_BORROW = EnvBool(False)
     # Mint capture's measured footprint as one span so the graph pool is carved
@@ -1676,6 +1683,11 @@ class Envs:
     # Shorter prompts use the single-call encode; below this the gain is eaten
     # by rayon dispatch and the id merge.
     SGLANG_PARALLEL_PROMPT_ENCODE_MIN_CHARS = EnvInt(32768)
+    # Exact prefix reuse when a prompt extends an earlier one (multi-turn chat
+    # resends the whole history): per-process byte budget in MiB, 0 disables.
+    SGLANG_TOKENIZE_PREFIX_CACHE_MB = EnvInt(512)
+    # Shorter prompts are encoded directly and not cached.
+    SGLANG_TOKENIZE_PREFIX_CACHE_MIN_CHARS = EnvInt(8192)
     SGLANG_REQUEST_STATE_WAIT_TIMEOUT = EnvInt(4)
     SGLANG_DEFAULT_THINKING = EnvBool(False)
 
@@ -2026,9 +2038,70 @@ class Envs:
     SGLANG_ENABLE_MUSE_SPARK_FINALIZE_AR = EnvBool(True)
     # Fuse the unpooler all-gather into the FFN-boundary norm-residual kernel.
     SGLANG_ENABLE_MUSE_SPARK_AG_NORM_FUSION = EnvBool(True)
+    # Hopper: run the replicated pre/post-expert projections as a TP-sharded
+    # GEMM plus multicast all-gather up to MAX_TOKENS rows, as GB300 does,
+    # reserving that push workspace at model construction. 0 keeps Hopper on
+    # the decode-sized (M <= 8) gather.
+    SGLANG_ENABLE_MUSE_SPARK_SM90_PROJECTION_GATHER = EnvBool(True)
+    # Hopper's gather for those projections, beyond decode M: largest output
+    # (rows * N * 2 bytes) it handles. NVLink 4 makes the gather the larger cost
+    # above this, where the replicated GEMM wins again (H200, N=8192: 1.4x faster
+    # at 32 rows, 0.6x at 256 rows on TP2).
+    SGLANG_MUSE_SPARK_SM90_PROJECTION_GATHER_MAX_BYTES = EnvInt(512 * 1024)
+    # Skinny projection kernels for Muse Spark decode / verify up to 32 tokens:
+    # qkv_gate and o (BF16, FP32 accumulation) and the FP32 router up to 8
+    # tokens. Unset: on for SM90 only; 1: on for any SM80+ GPU (testing); 0: the
+    # stock cuBLAS paths. Token buckets that fail the load-time checks or are
+    # not faster than stock keep the stock path.
+    SGLANG_ENABLE_MUSE_SPARK_SKINNY_PROJ = EnvBool(True)
+    # Dense prefill MoE (Hopper MoE layout): local experts dequantized per step;
+    # two such BF16 groups are live at once.
+    SGLANG_MUSE_SPARK_DENSE_PREFILL_EXPERT_GROUP = EnvInt(4)
+    # Split the replicated pooler/unpooler GEMMs over TP ranks by token for
+    # eager forwards with at least this many tokens. 0 disables.
+    SGLANG_MUSE_SPARK_SHARDED_PROJ_MIN_TOKENS = EnvInt(1024)
+    # Eager prefill/mixed forwards from that many tokens (0 above disables it
+    # too) keep the residual stream sharded by token over TP (sequence
+    # parallelism). 0: replicated stream.
+    SGLANG_ENABLE_MUSE_SPARK_PREFILL_SP = EnvBool(True)
+    # Prefill SP: split each attention-side collective into this many chunks
+    # of every shard and overlap them with the qkv / o_proj GEMMs. 0 or 1: off.
+    SGLANG_MUSE_SPARK_PREFILL_SP_OVERLAP_CHUNKS = EnvInt(4)
+    # Default prefill CUDA-graph token ceiling for Muse Spark; larger forwards
+    # run eagerly. Applies only when --cuda-graph-max-bs-prefill is unset;
+    # 0 keeps the generic default (chunked_prefill_size).
+    SGLANG_MUSE_SPARK_PREFILL_CUDA_GRAPH_MAX_TOKENS = EnvInt(8192)
     SGLANG_USE_CUSTOM_ROUTER_SUM = EnvBoolWithAlias(
         False, deprecated_name="SGLANG_USE_TRITON_ROUTER_SUM"
     )
+    # Size NVFP4 Marlin M blocks by the routes each local expert expects under
+    # expert parallelism. 0 restores the local-expert-count estimate, which
+    # over-counts the load ep_size-fold.
+    SGLANG_ENABLE_MUSE_SPARK_MARLIN_EP_BLOCK_SIZE = EnvBool(True)
+    # Hopper (sm_90): run Muse Spark's decode and speculative-verify attention
+    # (QK-norm, RoPE, FP8 cache write, attention, output norm-gate) as one fused
+    # kernel on the FA3 backend with page size 1. Off restores the FA3 path.
+    SGLANG_MUSE_SPARK_FUSED_DECODE_ATTN = EnvBool(True)
+    # Hopper (sm_90): run the NVFP4 routed experts with the Hopper W4A16 MoE kernels on their own weight
+    # layout (repacked at load; it replaces the Marlin copy). On by default for compute capability 9.0
+    # only; 0 keeps the Marlin path exactly.
+    SGLANG_ENABLE_MUSE_SPARK_HOPPER_MOE = EnvBool(True)
+    # Eager batches with at least this many tokens use the dense BF16 path (exact dequant of the same
+    # layout, the dense prefill pipeline); smaller ones and every CUDA graph use the kernels (H200, 1536
+    # tokens: 1.14 vs 1.34 ms dense; 2048: about equal). 0: kernels only.
+    SGLANG_MUSE_SPARK_HOPPER_MOE_DENSE_MIN_TOKENS = EnvInt(2048)
+    # Eager batches of at least this many tokens (and at most ..._WGMMA_MAX_TOKENS, 0: no cap) run the routed experts as
+    # one wgmma grouped GEMM per phase with the NVFP4 weights decoded into registers (no BF16 weight copy in memory),
+    # ahead of the dense path; checked on the first layer at load (else the dense path). 0: off.
+    SGLANG_MUSE_SPARK_HOPPER_MOE_WGMMA_MIN_TOKENS = EnvInt(1025)
+    SGLANG_MUSE_SPARK_HOPPER_MOE_WGMMA_MAX_TOKENS = EnvInt(0)
+    # With the Hopper MoE kernels on (SM90), prefill CUDA graphs stop at this many tokens (min with
+    # SGLANG_MUSE_SPARK_PREFILL_CUDA_GRAPH_MAX_TOKENS), so larger prefills run eagerly and reach the dense
+    # path, which beats the kernels from about 1K tokens (H200, 4K tokens: 2.5 vs 4.0 ms). 0: no cap.
+    SGLANG_MUSE_SPARK_HOPPER_MOE_PREFILL_GRAPH_MAX_TOKENS = EnvInt(1024)
+    # Muse pre-expert RMSNorm: 1 runs it before the router side-stream join, 2 also as one PDL
+    # kernel bitwise equal to torch's (checked at load); 0: after the join.
+    SGLANG_MUSE_SPARK_EARLY_PRE_EXPERT_NORM = EnvInt(2)
 
     # ===================================================================
     # MiniMax M3

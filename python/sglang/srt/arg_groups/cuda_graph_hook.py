@@ -6,6 +6,8 @@ from __future__ import annotations
 import logging
 from typing import Any, Optional
 
+import torch
+
 from sglang.srt.arg_groups.overrides import (
     attention_backends_of,
     declare_resolution,
@@ -387,6 +389,32 @@ def apply_muse_glimmer_prefill_cuda_graph_max_bs_default(server_args: Any):
             "_apply_muse_glimmer_prefill_cuda_graph_max_bs_default",
             cuda_graph_max_bs_prefill=512,
         )
+    elif arch in ("MuseSparkForConditionalGeneration", "MuseSparkTextForCausalLM"):
+        from sglang.srt.environ import envs
+
+        # Above a few thousand tokens a prefill forward is GPU-bound, so graph
+        # replay saves nothing, while each large bucket pins its activations in
+        # the capture pool (~16 GB at chunked_prefill_size=16384) and forces
+        # graph-safe kernels (e.g. Marlin rather than the dense prefill MoE).
+        max_tokens = envs.SGLANG_MUSE_SPARK_PREFILL_CUDA_GRAPH_MAX_TOKENS.get()
+        # Hopper MoE kernels (muse_spark_hopper_moe): above this many tokens the eager dense
+        # path on their layout beats them, and only eager forwards can take it.
+        hopper_cap = envs.SGLANG_MUSE_SPARK_HOPPER_MOE_PREFILL_GRAPH_MAX_TOKENS.get()
+        if (
+            hopper_cap > 0
+            and envs.SGLANG_ENABLE_MUSE_SPARK_HOPPER_MOE.get()
+            and torch.cuda.is_available()
+            and torch.cuda.get_device_capability() == (9, 0)
+        ):
+            max_tokens = hopper_cap if max_tokens <= 0 else min(max_tokens, hopper_cap)
+        if max_tokens > 0 and (
+            cfg.chunked_prefill_size is None or cfg.chunked_prefill_size > max_tokens
+        ):
+            declare_resolution(
+                server_args,
+                "_apply_muse_glimmer_prefill_cuda_graph_max_bs_default",
+                cuda_graph_max_bs_prefill=max_tokens,
+            )
 
 
 def handle_cuda_graph_config(server_args: Any):

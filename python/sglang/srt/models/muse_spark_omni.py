@@ -169,6 +169,17 @@ class MuseSparkForConditionalGeneration(MuseSparkTextForCausalLM):
                 has_weight=False,
             )
         else:
+            # MuseSpark1xAttention sizes its RoPE cache from text_config.context_len,
+            # but ModelConfig stamps context_len on the top-level config only, so
+            # the cache would cover max_position_embeddings (1M rows) instead.
+            # Speculative verify reads a few positions past the committed length,
+            # so keep headroom for a request at the limit.
+            context_len = getattr(config, "context_len", None)
+            if context_len is not None:
+                config.text_config.context_len = min(
+                    context_len + 1024,
+                    getattr(config.text_config, "max_position_embeddings", 1 << 30),
+                )
             super().__init__(config.text_config, quant_config, prefix)
         self._normalized_embedding = None
         if not self.encoder_only and self.model.language_model.embed_norm is not None:

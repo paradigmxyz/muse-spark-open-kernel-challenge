@@ -22,6 +22,7 @@ from sglang.kernels.jit.utils import (
     load_jit,
     make_cpp_args,
 )
+from sglang.srt.environ import envs
 
 if TYPE_CHECKING:
     from tvm_ffi.module import Module
@@ -45,6 +46,31 @@ def _jit_module(n: int, world_size: int) -> Module:
         cuda_wrappers=[("run", f"MuseSparkAllGather<{args}>::run")],
         extra_cuda_cflags=["-O3"],
     )
+
+
+def gathers_large_projections(device: Optional[torch.device] = None) -> bool:
+    """Whether this GPU gathers projections beyond decode M, up to MAX_TOKENS.
+
+    Such GPUs reserve MAX_TOKENS rows of push workspace while the model is
+    built (``reserve_projection_workspace``). GB300 is the tuned target. On
+    Hopper the full replicated weight read dominates these projections, and the
+    multicast push plane and gather kernels need only SM90 PTX, so it shards
+    them too; ``SGLANG_ENABLE_MUSE_SPARK_SM90_PROJECTION_GATHER=0`` restores the
+    decode-M-only gather there.
+    """
+    capability = torch.cuda.get_device_capability(device)
+    if capability == (9, 0):
+        return envs.SGLANG_ENABLE_MUSE_SPARK_SM90_PROJECTION_GATHER.get()
+    return capability == (10, 3)
+
+
+def _large_projection_max_bytes(device: Optional[torch.device] = None) -> int:
+    """Largest gathered output beyond decode M: all MAX_TOKENS rows on GB300;
+    on Hopper only small outputs, where sharding the weight read still wins
+    over the slower NVLink 4 gather."""
+    if torch.cuda.get_device_capability(device) == (9, 0):
+        return envs.SGLANG_MUSE_SPARK_SM90_PROJECTION_GATHER_MAX_BYTES.get()
+    return MAX_TOKENS * 8192 * 2
 
 
 def gemm_ag_supported(
@@ -72,7 +98,8 @@ def gemm_ag_supported(
             or (
                 comm.world_size in (4, 8)
                 and n in (4096, 8192)
-                and torch.cuda.get_device_capability(x.device) == (10, 3)
+                and gathers_large_projections(x.device)
+                and m * n * 2 <= _large_projection_max_bytes(x.device)
             )
         )
         and weight.shape[1] == k

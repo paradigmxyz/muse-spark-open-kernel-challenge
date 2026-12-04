@@ -199,6 +199,10 @@ from sglang.srt.utils.hf_transformers_utils import (
 )
 from sglang.srt.utils.network import get_zmq_socket
 from sglang.srt.utils.request_logger import RequestLogger
+from sglang.srt.utils.tokenize_prefix_cache import (
+    get_tokenize_prefix_cache,
+    prefix_cached_encode,
+)
 from sglang.srt.utils.watchdog import Watchdog
 from sglang.srt.utils.weight_versions import add_weight_versions_to_meta_info
 from sglang.utils import TypeBasedDispatcher, get_exception_traceback
@@ -647,6 +651,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     tokenizer_backend=get_serving().tokenizer_backend,
                 )
 
+        # Build the tokenize prefix cache's plan now, not on the first request.
+        get_tokenize_prefix_cache(self.tokenizer)
+
         # Initialize async dynamic batch tokenizer if enabled (common for both multimodal and non-multimodal)
         if (
             get_serving().enable_dynamic_batch_tokenizer
@@ -1061,7 +1068,19 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         else:
             logger.debug(f"Using regular tokenizer for {len(tokenizer_input)} inputs")
 
-            if not is_cross_encoder and (not getattr(self.tokenizer, "is_fast", False)):
+            # A long prompt that extends an earlier one (e.g. the next turn of a
+            # conversation) reuses that prompt's ids; same ids as the call below.
+            cached_ids = (
+                prefix_cached_encode(self.tokenizer, texts)
+                if input_format == InputFormat.SINGLE_STRING and not is_cross_encoder
+                else None
+            )
+            if cached_ids is not None:
+                input_ids = [cached_ids]
+                token_type_ids = None
+            elif not is_cross_encoder and (
+                not getattr(self.tokenizer, "is_fast", False)
+            ):
                 input_ids = [self.tokenizer.encode(t) for t in tokenizer_input]
                 token_type_ids = None
             else:

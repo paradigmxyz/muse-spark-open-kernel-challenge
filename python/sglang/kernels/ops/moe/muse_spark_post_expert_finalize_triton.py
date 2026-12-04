@@ -23,11 +23,14 @@ def _post_expert_norm_weighted_sum_kernel(
     HAS_IDS: tl.constexpr,
     ROUND_PRODUCT: tl.constexpr,
     BLOCK_H: tl.constexpr,
+    USE_PDL: tl.constexpr = False,
 ):
     tok = tl.program_id(0)
     offs = tl.arange(0, BLOCK_H)
     mask = offs < H
 
+    if USE_PDL:  # the expert outputs come from the previous kernel (on a first call, the norm weight may too)
+        tl.extra.cuda.gdc_wait()
     if HAS_WEIGHT:
         w = tl.load(w_ptr + offs, mask=mask, other=0.0).to(tl.float32)
 
@@ -73,11 +76,13 @@ def fused_post_expert_norm_weighted_sum(
     apply_norm: bool = True,
     slot_expert_ids: Optional[torch.Tensor] = None,
     round_product: bool = False,
+    pdl: bool = False,
 ) -> torch.Tensor:
     """Normalize and combine experts without reading inactive slots.
 
     round_product preserves input-dtype multiplication before FP32 accumulation
-    when combining an already normalized low-precision tensor.
+    when combining an already normalized low-precision tensor. pdl: launch the
+    fused kernel as a programmatic dependent of the previous kernel (NVIDIA SM90+).
     """
     x = expert_output.contiguous()
     tokens, topk, hidden = x.shape
@@ -103,6 +108,7 @@ def fused_post_expert_norm_weighted_sum(
         return y.sum(dim=1).to(x.dtype)
 
     block_h = triton.next_power_of_2(hidden)
+    pdl_kwargs = {"USE_PDL": True, "launch_pdl": True} if pdl else {}
     _post_expert_norm_weighted_sum_kernel[(tokens,)](
         x,
         norm_weight.contiguous() if norm_weight is not None else x,
@@ -120,6 +126,7 @@ def fused_post_expert_norm_weighted_sum(
         BLOCK_H=block_h,
         num_warps=8 if block_h >= 4096 else 4,
         num_stages=2,
+        **pdl_kwargs,
     )
     return out
 

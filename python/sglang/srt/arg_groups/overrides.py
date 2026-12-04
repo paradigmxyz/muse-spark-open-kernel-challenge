@@ -318,6 +318,13 @@ def _muse_spark_overrides(server_args: Any, hf_config: Any) -> dict:
     if cfg.kv_cache_dtype == "auto":
         logger.info("Use fp8_e4m3 KV cache by default for Muse Spark")
         overrides["kv_cache_dtype"] = "fp8_e4m3"
+    if cfg.swa_full_tokens_ratio is None:
+        # Muse's sliding-window layers attend over a 2,048-token window, so the
+        # SWA pool only has to hold each running request's window plus the
+        # in-flight prefill chunks. The generic 0.8 ratio hands it most of the
+        # KV budget and starves the full-attention pool at long context.
+        logger.info("Use swa_full_tokens_ratio=0.25 by default for Muse Spark")
+        overrides["swa_full_tokens_ratio"] = 0.25
     if cfg.mm_enable_dp_encoder is None and cfg.attn_dp_size > 1:
         # NaViT shards over the full TP group only, so attention TP narrower
         # than TP needs the replicated (data-parallel) encoder.
