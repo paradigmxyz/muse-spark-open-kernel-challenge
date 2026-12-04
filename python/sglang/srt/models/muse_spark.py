@@ -95,7 +95,7 @@ from sglang.srt.model_executor.forward_context import (
     get_token_to_kv_pool,
 )
 from sglang.srt.model_loader.weight_utils import default_weight_loader
-from sglang.srt.runtime_context import get_forward, get_memory, get_parallel
+from sglang.srt.runtime_context import get_forward, get_memory, get_parallel, get_spec
 from sglang.srt.state_capturer.routed_experts import get_global_experts_capturer
 from sglang.srt.utils import add_prefix, is_cpu, use_intel_amx_backend
 from sglang.srt.utils.common import get_device_capability, is_cuda
@@ -366,6 +366,45 @@ class MuseSpark1xAttention(nn.Module):
             if self.use_qk_norm
             else None
         )
+        # The fused decode path folds QK-norm, RoPE, the FP8 cache write,
+        # paged attention and the gated output norm into one CUDA launch.
+        # It is only valid for the exact Muse Spark head geometry and for
+        # decode / linear DFLASH verification; every other shape keeps the
+        # stock path below.  prepare() compiles before CUDA-graph capture.
+        self._keell_attn = None
+        self._keell_scale = None
+        self._keell_rope_theta = (
+            float(config.layer_rope_theta[layer_idx]) if self.use_rope else 0.0
+        )
+        self._keell_window = (
+            self.attn.sliding_window_size + 1
+            if self.attn.sliding_window_size > 0
+            else 0
+        )
+        if (
+            not _is_cpu
+            and self.use_qk_norm
+            and self.use_o_gate
+            and self.use_o_norm
+            and self.head_dim == 64
+            and self.num_heads == 16
+            and self.num_kv_heads == 2
+        ):
+            try:
+                from sglang.srt.layers.attention import muse_spark_keell
+
+                if muse_spark_keell.prepare():
+                    self._keell_attn = muse_spark_keell
+                    logger.info(
+                        "Muse Spark fused decode attention enabled (layer %d)",
+                        layer_idx,
+                    )
+            except Exception:
+                logger.warning(
+                    "Muse Spark fused decode attention unavailable; "
+                    "using the stock attention path",
+                    exc_info=True,
+                )
 
     def _fused_kv_store(
         self, forward_batch: ForwardBatch
@@ -401,6 +440,183 @@ class MuseSpark1xAttention(nn.Module):
             cache_loc,
         )
 
+    def _keell_attention(
+        self,
+        qkv: torch.Tensor,
+        forward_batch: ForwardBatch,
+    ) -> Optional[torch.Tensor]:
+        """Fused decode/verify attention, or None when the stock path must run."""
+        if self._keell_attn is None:
+            return None
+        mode = forward_batch.forward_mode
+        if not (mode.is_decode() or mode.is_target_verify()):
+            return None
+        if get_memory().enable_unified_memory:
+            return None
+        if is_cp_active(forward_batch):
+            return None
+        if getattr(forward_batch, "dcp_kv_mask", None) is not None:
+            return None
+        if self.attn.k_scale is not None or self.attn.v_scale is not None:
+            return None
+        if mode.is_target_verify():
+            spec = get_spec()
+            algorithm = str(
+                getattr(spec, "speculative_algorithm", "") or ""
+            ).upper()
+            if algorithm != "DFLASH":
+                return None
+            spec_info = getattr(forward_batch, "spec_info", None)
+            if spec_info is None or getattr(
+                spec_info, "ragged_verify_layout", None
+            ) is not None:
+                return None
+
+        backend = get_attn_backend()
+        from sglang.srt.layers.attention.flashattention_backend import (
+            FlashAttentionBackend,
+        )
+
+        if not isinstance(backend, FlashAttentionBackend):
+            return None
+        metadata = getattr(backend, "forward_metadata", None)
+        if metadata is None or getattr(metadata, "page_table", None) is None:
+            return None
+
+        batch_size = int(forward_batch.batch_size)
+        if batch_size <= 0 or forward_batch.seq_lens.numel() != batch_size:
+            return None
+        num_tokens = qkv.shape[0]
+        if num_tokens % batch_size:
+            return None
+        q_len = num_tokens // batch_size
+        if q_len not in (1, 8):
+            return None
+        if mode.is_decode() and q_len != 1:
+            return None
+        if mode.is_target_verify() and q_len != 8:
+            return None
+        if qkv.dtype != torch.bfloat16:
+            return None
+        if qkv.shape[1] != 2 * self.q_size + 2 * self.kv_size:
+            return None
+        if not qkv.is_contiguous():
+            qkv = qkv.contiguous()
+
+        try:
+            pool = get_token_to_kv_pool()
+            if getattr(pool, "page_size", 1) != 1:
+                return None
+            if pool.dtype != torch.float8_e4m3fn:
+                return None
+            get_key_buffer = getattr(pool, "get_key_buffer", None)
+            get_value_buffer = getattr(pool, "get_value_buffer", None)
+            if get_key_buffer is None or get_value_buffer is None:
+                return None
+            sliding = self.attn.sliding_window_size > 0
+            page_table = (
+                getattr(metadata, "swa_page_table", None)
+                if sliding
+                else metadata.page_table
+            )
+            cache_loc = (
+                getattr(metadata, "swa_out_cache_loc", None)
+                if sliding
+                else forward_batch.out_cache_loc
+            )
+            if page_table is None or cache_loc is None:
+                return None
+            if page_table.dim() != 2 or page_table.shape[0] != batch_size:
+                return None
+            if cache_loc.numel() != batch_size * q_len:
+                return None
+
+            k_cache = get_key_buffer(self.layer_idx)
+            v_cache = get_value_buffer(self.layer_idx)
+            if (
+                k_cache.dtype != torch.float8_e4m3fn
+                or v_cache.dtype != torch.float8_e4m3fn
+            ):
+                return None
+            head_width = self.num_kv_heads * self.head_dim
+            k_cache = k_cache.reshape(k_cache.shape[0], -1)
+            v_cache = v_cache.reshape(v_cache.shape[0], -1)
+            if k_cache.shape[1] != head_width or v_cache.shape[1] != head_width:
+                return None
+
+            seq_lens = forward_batch.seq_lens
+            if seq_lens.dtype != torch.int32:
+                seq_lens = seq_lens.to(torch.int32)
+            if not seq_lens.is_contiguous():
+                seq_lens = seq_lens.contiguous()
+            if cache_loc.dtype != torch.int64:
+                cache_loc = cache_loc.to(torch.int64)
+            cache_loc = cache_loc.reshape(-1)
+            if not cache_loc.is_contiguous():
+                cache_loc = cache_loc.contiguous()
+            if page_table.dtype != torch.int32:
+                page_table = page_table.to(torch.int32)
+            if not page_table.is_contiguous():
+                page_table = page_table.contiguous()
+        except Exception:
+            logger.warning(
+                "Muse Spark fused decode attention pool/metadata access "
+                "failed; falling back",
+                exc_info=True,
+            )
+            return None
+
+        positions = getattr(forward_batch, "positions", None)
+        if positions is None:
+            positions = (
+                seq_lens[:, None]
+                + torch.arange(q_len, dtype=seq_lens.dtype, device=seq_lens.device)
+            ).reshape(-1)
+        if self._keell_scale is None or self._keell_scale.device != qkv.device:
+            self._keell_scale = torch.ones(
+                (), dtype=torch.float32, device=qkv.device
+            )
+
+        config = {
+            "batch": batch_size,
+            "q_len": q_len,
+            "num_q_heads": self.num_heads,
+            "num_kv_heads": self.num_kv_heads,
+            "head_dim": self.head_dim,
+            "page_size": 1,
+            "window": self._keell_window,
+            "rope_theta": self._keell_rope_theta,
+            "qk_scale_factor": self.scale_query_by,
+            "sm_scale": self.head_dim**-0.5,
+            "kv_scale": 1.0,
+        }
+        data = {
+            "qkv": qkv,
+            "positions": positions,
+            "cache_loc": cache_loc,
+            "cache_seqlens": seq_lens,
+            "cu_seqlens_q": None,
+            "scheduler_metadata": None,
+            "k_cache": k_cache,
+            "v_cache": v_cache,
+            "k_scale": self._keell_scale,
+            "v_scale": self._keell_scale,
+            "page_table": page_table,
+            "seq_lens": seq_lens,
+            "config": config,
+        }
+        if not self._keell_attn.can_run(data):
+            return None
+        try:
+            out = self._keell_attn.kernel_fn(data)
+        except Exception:
+            logger.warning(
+                "Muse Spark fused decode attention failed; falling back",
+                exc_info=True,
+            )
+            return None
+        return out.view(num_tokens, self.q_size)
+
     def forward(
         self,
         positions: torch.Tensor,
@@ -410,6 +626,11 @@ class MuseSpark1xAttention(nn.Module):
         if hidden_states.shape[0] == 0:
             return hidden_states
         qkv, _ = self.qkv_proj(hidden_states)
+        if self._keell_attn is not None:
+            keell_out = self._keell_attention(qkv, forward_batch)
+            if keell_out is not None:
+                output, _ = self.o_proj(keell_out)
+                return output
         split_sizes = [self.q_size, self.kv_size, self.kv_size]
         if self.use_o_gate:
             q, k, v, o_gate = qkv.split(split_sizes + [self.q_size], dim=-1)

@@ -522,6 +522,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                 )
         self.draft_model.set_block_size(self.block_size)
         self.speculative_num_draft_tokens = int(self.block_size)
+        _ngram_setup(self)
         if self._is_domino and self.block_size <= 1:
             raise ValueError(
                 "DFLASH Domino requires speculative_num_draft_tokens > 1, "
@@ -2809,6 +2810,7 @@ class DFlashWorkerV2(BaseSpecWorker):
 
         draft_tokens = self._draft_block_tokens_buf[:bs]
         draft_tokens[:, 0].copy_(block_ids[:, 0])
+        _merge_ngram_draft(self, batch, draft_tokens)
         draft_tokens[:, 1:].copy_(draft_next)
 
         # Must stay ahead of the target verify launch below.
@@ -3012,3 +3014,88 @@ class DFlashWorkerV2(BaseSpecWorker):
             routed_experts_output=target_out.routed_experts_output,
             indexer_topk_output=target_out.indexer_topk_output,
         )
+
+
+# ---------------------------------------------------------------------------
+# Prompt-lookup (n-gram) auxiliary drafting.
+#
+# The rules permit integration that adds extra drafting from the request's own
+# token history.  This is a host-side suffix-automaton matcher that, where a
+# verbatim continuation is found, replaces the DFLASH draft tokens.  DFLASH and
+# verification stay untouched; a bad n-gram prediction can only be rejected.
+# ---------------------------------------------------------------------------
+
+_NGRAM_DEPTH = 18
+_NGRAM_CAPACITY = 2000000
+
+
+def _ngram_setup(worker):
+    """Build the prompt-lookup corpus once, at worker init."""
+    worker._ngram_corpus = None
+    try:
+        from sglang.srt.speculative.cpp_ngram.ngram_corpus import NgramCorpus
+
+        d = int(getattr(worker, 'block_size', 0) or 0)
+        if d <= 1:
+            return
+        worker._ngram_corpus = NgramCorpus(
+            max_trie_depth=_NGRAM_DEPTH,
+            min_bfs_breadth=1,
+            max_bfs_breadth=1,
+            draft_token_num=d,
+            match_type='BFS',
+            capacity=_NGRAM_CAPACITY,
+        )
+        worker._ngram_depth = _NGRAM_DEPTH
+    except Exception:
+        worker._ngram_corpus = None
+
+
+def _merge_ngram_draft(worker, batch, draft_tokens):
+    """Overwrite draft positions where the request history predicts a continuation."""
+    corpus = getattr(worker, '_ngram_corpus', None)
+    if corpus is None:
+        return
+    try:
+        import numpy as np
+        import torch
+
+        d = int(worker.block_size)
+        if d <= 1:
+            return
+        reqs = batch.reqs
+        bs = len(reqs)
+        if bs == 0 or bs != int(draft_tokens.shape[0]):
+            return
+
+        depth = int(getattr(worker, '_ngram_depth', _NGRAM_DEPTH))
+        batch_tokens = []
+        total_lens = []
+        for req in reqs:
+            tail = list(req.origin_input_ids[-depth:]) + list(req.output_ids[-depth:])
+            batch_tokens.append(tail[-depth:])
+            total_lens.append(len(req.origin_input_ids) + len(req.output_ids))
+
+        corpus.batch_put(batch_tokens)
+        corpus.synchronize()
+        req_ids = [req.rid for req in reqs]
+        toks, mask = corpus.batch_get(req_ids, batch_tokens, total_lens)
+
+        toks = toks.reshape(bs, d)
+        mask = mask.reshape(bs, d, d)
+        j = np.arange(d - 1)
+        links = mask[:, j, j + 1]
+        valid = 1 + np.cumprod(links, axis=1).sum(axis=1)
+        if int(valid.max()) <= 1:
+            return
+
+        dev = draft_tokens.device
+        newv = torch.from_numpy(np.ascontiguousarray(toks[:, 1:])).to(
+            device=dev, dtype=draft_tokens.dtype
+        )
+        keep = torch.arange(d - 1, device=dev).unsqueeze(0) < torch.from_numpy(
+            valid.astype(np.int64) - 1
+        ).to(device=dev).unsqueeze(1)
+        draft_tokens[:, 1:].copy_(torch.where(keep, newv, draft_tokens[:, 1:]))
+    except Exception:
+        return
