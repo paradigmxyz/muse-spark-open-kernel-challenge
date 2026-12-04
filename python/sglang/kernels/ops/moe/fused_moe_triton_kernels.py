@@ -385,6 +385,7 @@ def fused_moe_kernel(
     A_OUTPUT_SLICES: tl.constexpr = 1,
     A_OUTPUT_SLICE_WIDTH: tl.constexpr = 0,
     A_OUTPUT_SLICE_K: tl.constexpr = 0,
+    ROUND_BEFORE_ROUTED_WEIGHT: tl.constexpr = False,
 ):
     """
     Implements the fused computation for a Mixture of Experts (MOE) using
@@ -629,6 +630,9 @@ def fused_moe_kernel(
 
     if MUL_ROUTED_WEIGHT:
         moe_weight = tl.load(topk_weights_ptr + offs_token, mask=token_mask, other=0)
+        if ROUND_BEFORE_ROUTED_WEIGHT:
+            # Scale the output-dtype product, as Marlin's epilogue does with its global scale.
+            accumulator = accumulator.to(compute_type).to(tl.float32)
         accumulator *= moe_weight[:, None]
 
     accumulator = accumulator.to(compute_type)
@@ -840,6 +844,7 @@ def invoke_fused_moe_kernel(
     lora_preserve_base: bool = False,
     fuse_swiglu: bool = False,
     a_output_slices: int = 1,
+    round_before_routed_weight: bool = False,
 ) -> None:
     """Skip inactive experts, including with filter_expert=False.
 
@@ -1105,6 +1110,7 @@ def invoke_fused_moe_kernel(
             FUSE_SUM_ALL_REDUCE=fuse_sum_all_reduce,
             ROUTER_TOPK=router_topk,
             FUSE_SWIGLU=fuse_swiglu,
+            ROUND_BEFORE_ROUTED_WEIGHT=round_before_routed_weight,
             **pdl_kwargs,
             **config,
         )

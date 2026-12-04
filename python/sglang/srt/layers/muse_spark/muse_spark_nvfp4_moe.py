@@ -124,7 +124,40 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
         ("w2_weight_scale_2", "down_proj_weight_scale_2"),
     )
 
+    @staticmethod
+    def _checkpoint_experts(layer) -> dict:
+        return {
+            "w13": {
+                "weight": layer.gate_up_proj,
+                "weight_scale": layer.gate_up_proj_weight_scale,
+                "weight_scale_2": layer.gate_up_proj_weight_scale_2,
+            },
+            "w2": {
+                "weight": layer.down_proj,
+                "weight_scale": layer.down_proj_weight_scale,
+                "weight_scale_2": layer.down_proj_weight_scale_2,
+            },
+        }
+
     def _process_weights_for_marlin(self, layer):
+        # Humming may serve the experts instead (MuseSpark1xFp4Experts.choose_humming):
+        # once the first layer has chosen it, the rest skip Marlin's repack.
+        allow_humming = getattr(layer, "allow_humming", False)
+        humming_chosen = getattr(type(layer), "_humming_chosen", None)
+        if allow_humming and humming_chosen:
+            layer.load_humming(self._checkpoint_experts(layer))
+            for _, native in self._MARLIN_PARAM_ALIASES:
+                if native in layer._parameters:
+                    del layer._parameters[native]
+            return None
+        humming_candidate = None
+        if allow_humming and humming_chosen is None:
+            humming_candidate = {
+                sublayer: {
+                    name: tensor.detach().clone() for name, tensor in tensors.items()
+                }
+                for sublayer, tensors in self._checkpoint_experts(layer).items()
+            }
         for alias, native in self._MARLIN_PARAM_ALIASES:
             setattr(layer, alias, getattr(layer, native))
         result = super().process_weights_after_loading(layer)
@@ -136,6 +169,12 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
                 del layer._parameters[native]
             elif hasattr(layer, native):
                 delattr(layer, native)
+        if humming_candidate is not None:
+            layer.choose_humming(humming_candidate)
+            del humming_candidate
+        tune_bf16_prefill = getattr(layer, "tune_bf16_prefill", None)
+        if tune_bf16_prefill is not None:
+            tune_bf16_prefill()
         return result
 
     def process_weights_after_loading(self, layer):
