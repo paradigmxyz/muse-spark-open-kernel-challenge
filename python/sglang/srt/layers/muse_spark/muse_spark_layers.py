@@ -10,6 +10,9 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from sglang.kernels.ops.layernorm.muse_spark_rmsnorm_small import (
+    small_rms_norm_or_none,
+)
 from sglang.srt.distributed import divide
 from sglang.srt.distributed.utils import get_group_rank_size
 from sglang.srt.layers.linear import (
@@ -114,6 +117,11 @@ class MuseSpark1xRMSNorm(nn.Module):
                 else torch.ops.sgl_kernel.rmsnorm_cpu(x_2d, weight, self.eps)
             )
             return output.reshape(x.shape)
+        if weight is not None:
+            # SM90, decode-sized bf16 batches: a one-row-per-CTA kernel (None elsewhere).
+            output = small_rms_norm_or_none(x, weight, self.eps)
+            if output is not None:
+                return output
         return F.rms_norm(x, (self.hidden_size,), weight, self.eps).to(dtype)
 
 

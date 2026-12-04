@@ -245,8 +245,11 @@ def fused_marlin_moe(
 
     # M block size selection logic
     # TODO: tune this further for specific models
+    # Under expert parallelism topk_ids holds every global route and this rank computes only
+    # the routes of its E local experts, so the rows per expert follow the global count.
+    routed_experts = E if global_num_experts == -1 else global_num_experts
     for block_size_m in [8, 16, 32, 48, 64]:
-        if M * topk / E / block_size_m < 0.9:
+        if M * topk / routed_experts / block_size_m < 0.9:
             break
 
     if global_num_experts == -1:

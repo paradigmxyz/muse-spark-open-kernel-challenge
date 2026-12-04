@@ -1857,12 +1857,15 @@ class ModelRunner:
                 forward_batch,
             ) as recorder_outputs,
         ):
+            placement = self._pending_expert_calibration(forward_batch)
             output = self._forward_raw(
                 forward_batch,
                 pp_proxy_tensors,
                 reinit_attn_backend,
                 split_forward_count,
             )
+            if placement is not None:
+                placement.finish(len(forward_batch.input_ids))
             if self.enable_elastic_ep:
                 output = self._maybe_rebalance_after_rank_fault(
                     output,
@@ -1911,6 +1914,27 @@ class ModelRunner:
             self.maybe_join_ep_ranks()
 
         return output
+
+    def _pending_expert_calibration(self, forward_batch: ForwardBatch):
+        """The model's expert placement calibration if this forward feeds it.
+
+        Models that place experts from measured routes expose
+        ``expert_placement_calibration``; it counts the routes of large prefill
+        forwards and re-derives the placement after a fixed schedule of them.
+        Every rank sees the same forwards, so every rank acts after the same ones.
+        """
+        factory = getattr(self.model, "expert_placement_calibration", None)
+        if (
+            factory is None
+            or self.is_draft_worker
+            or not forward_batch.forward_mode.is_extend()
+            or forward_batch.input_ids is None
+        ):
+            return None
+        calibration = factory()
+        if calibration is None or not calibration.begin(len(forward_batch.input_ids)):
+            return None
+        return calibration
 
     def _maybe_execute_deferred_mamba_cow_and_clear(
         self, forward_batch: ForwardBatch
