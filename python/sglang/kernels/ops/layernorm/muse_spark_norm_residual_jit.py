@@ -84,10 +84,11 @@ def _cluster_size_for_shape(hidden_size: int, num_tokens: int) -> int:
 
 
 def norm_residual_launch_config(
-    hidden_size: int, num_tokens: int
+    hidden_size: int, num_tokens: int, *, cluster_size: Optional[int] = None
 ) -> tuple[int, int, bool]:
-    """Return (cluster size, threads, prefetch) for the automatic shape policy."""
-    cluster_size = _cluster_size_for_shape(hidden_size, num_tokens)
+    """Return (cluster size, threads, prefetch), optionally fixing cluster size."""
+    if cluster_size is None:
+        cluster_size = _cluster_size_for_shape(hidden_size, num_tokens)
     threads, prefetch = _cluster_launch_config(hidden_size, num_tokens, cluster_size)
     return cluster_size, threads, prefetch
 

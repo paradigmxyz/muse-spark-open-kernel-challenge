@@ -26,9 +26,19 @@ if TYPE_CHECKING:
 _VEC = 8
 
 
-@cache_once
-def _supports_clusters() -> bool:
-    return torch.cuda.get_device_capability()[0] >= 10
+def _launch_config(
+    hidden_size: int, num_tokens: int, device: torch.device
+) -> tuple[int, int, bool]:
+    capability = torch.cuda.get_device_capability(device)
+    if capability == (9, 0):
+        # Match Hopper's unfused norm path: retain both reductions and the
+        # intervening BF16 round-trip, without using the cluster moment formula.
+        return norm_residual_launch_config(
+            hidden_size, num_tokens, cluster_size=1
+        )
+    if capability[0] >= 10:
+        return norm_residual_launch_config(hidden_size, num_tokens)
+    raise RuntimeError("fused all-gather norm requires Hopper or newer")
 
 
 @cache_once
@@ -78,11 +88,9 @@ def all_gather_norm_residual_supported(
         or num_tokens * hidden_size * 2 > comm.max_push_size
     ):
         return False
-    if not _supports_clusters():
-        return False
     try:
-        cluster_size, _, _ = norm_residual_launch_config(
-            hidden_size=hidden_size, num_tokens=num_tokens
+        cluster_size, _, _ = _launch_config(
+            hidden_size, num_tokens, comm.device
         )
     except RuntimeError:
         return False
@@ -106,7 +114,7 @@ def all_gather_norm_residual(
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Return BF16 normalized output and FP32 residual for the gathered branch."""
     num_tokens, hidden_size = stream.shape
-    config = norm_residual_launch_config(hidden_size=hidden_size, num_tokens=num_tokens)
+    config = _launch_config(hidden_size, num_tokens, stream.device)
     output = torch.empty(
         num_tokens, hidden_size, dtype=torch.bfloat16, device=stream.device
     )
