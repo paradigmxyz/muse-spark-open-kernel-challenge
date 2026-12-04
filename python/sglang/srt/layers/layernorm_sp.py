@@ -82,7 +82,10 @@ def runs_sp(forward_mode) -> bool:
     """
     from sglang.srt.model_executor.forward_batch_info import ForwardMode
 
-    return layernorm_sp_enabled() and forward_mode == ForwardMode.EXTEND
+    enabled = layernorm_sp_enabled()
+    if _sp_state.muse_reference is not None:
+        enabled = enabled and _sp_state.muse_reference
+    return enabled and forward_mode == ForwardMode.EXTEND
 
 
 class _SPForwardState:
@@ -94,9 +97,19 @@ class _SPForwardState:
     """
 
     num_tokens: int = 0
+    muse_reference: Optional[bool] = None
 
 
 _sp_state = _SPForwardState()
+
+
+def set_muse_sp_reference(active: Optional[bool]) -> None:
+    """Publish the Muse decision for entry, taps and logits exit.
+
+    Graph replays republish it from the eager tail: Python writes made
+    inside the captured body do not re-execute.
+    """
+    _sp_state.muse_reference = active
 
 
 def set_sp_num_tokens(num_tokens: int) -> None:
@@ -190,7 +203,15 @@ def sp_fused_matmul_eligible(linear) -> bool:
     Muse Spark selects CUTLASS; other models keep the Torch symmetric-memory
     path. Both require an unquantized, bias-free bf16/fp16 linear. The decision
     depends only on static layer properties and is identical across TP ranks.
+    Local-expert SP fuses only the attention input gather, per captured bucket,
+    with a verdict every rank recorded from the same replicated shape.
     """
+    if getattr(linear, "_sp_reference", False):
+        from sglang.srt.layers.muse_spark.muse_spark_sp_fused_gather import (
+            admits_fused_gather,
+        )
+
+        return admits_fused_gather(linear, sp_num_tokens())
     if (
         not (_HAS_TORCH_SYMM_MEM_FUSED or getattr(linear, "_sp_use_cutlass", False))
         or linear.bias is not None

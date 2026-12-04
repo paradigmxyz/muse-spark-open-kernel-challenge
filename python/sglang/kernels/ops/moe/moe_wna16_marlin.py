@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from functools import partial
 from typing import TYPE_CHECKING, Optional
 
 import torch
@@ -96,6 +97,73 @@ def moe_wna16_marlin_gemm(
     producer wrote an aligned int32 pair ``[padded_tokens, inactive_blocks]``
     for these tables and this block size. It is ignored outside sorted non-EP.
     """
+    return _moe_wna16_marlin_gemm(
+        False,
+        a,
+        c_or_none,
+        b_q_weight,
+        b_bias_or_none,
+        b_scales,
+        global_scale_or_none,
+        b_zeros_or_none,
+        g_idx_or_none,
+        perm_or_none,
+        workspace,
+        sorted_token_ids,
+        expert_ids,
+        num_tokens_post_padded,
+        topk_weights,
+        moe_block_size,
+        top_k,
+        mul_topk_weights,
+        is_ep,
+        b_q_type,
+        size_m,
+        size_n,
+        size_k,
+        is_k_full,
+        use_atomic_add,
+        use_fp32_reduce,
+        is_zp_float,
+        expert_ids_are_sorted,
+        zero_inactive_output,
+        has_inactive_prefix_count,
+    )
+
+
+def _moe_wna16_marlin_gemm(
+    use_muse_pipeline: bool,
+    /,
+    a: torch.Tensor,
+    c_or_none: Optional[torch.Tensor],
+    b_q_weight: torch.Tensor,
+    b_bias_or_none: Optional[torch.Tensor],
+    b_scales: torch.Tensor,
+    global_scale_or_none: Optional[torch.Tensor],
+    b_zeros_or_none: Optional[torch.Tensor],
+    g_idx_or_none: Optional[torch.Tensor],
+    perm_or_none: Optional[torch.Tensor],
+    workspace: torch.Tensor,
+    sorted_token_ids: torch.Tensor,
+    expert_ids: torch.Tensor,
+    num_tokens_post_padded: torch.Tensor,
+    topk_weights: torch.Tensor,
+    moe_block_size: int,
+    top_k: int,
+    mul_topk_weights: bool,
+    is_ep: bool,
+    b_q_type: ScalarType,
+    size_m: int,
+    size_n: int,
+    size_k: int,
+    is_k_full: bool = True,
+    use_atomic_add: bool = False,
+    use_fp32_reduce: bool = False,
+    is_zp_float: bool = False,
+    expert_ids_are_sorted: bool = False,
+    zero_inactive_output: bool = False,
+    has_inactive_prefix_count: bool = False,
+) -> torch.Tensor:
     device = a.device
 
     # Allocate output if not provided
@@ -206,6 +274,13 @@ def moe_wna16_marlin_gemm(
         use_atomic_add,
         use_fp32_reduce,
         is_zp_float,
+        use_muse_pipeline,
     )
 
     return c
+
+
+# The native selector checks the tile, dtype and resource constraints.
+_muse_moe_wna16_marlin_gemm = debug_kernel_api(
+    op_name="kernels.ops.moe.moe_wna16_marlin.moe_wna16_marlin_gemm"
+)(partial(_moe_wna16_marlin_gemm, True))

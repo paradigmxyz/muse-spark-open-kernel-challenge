@@ -52,6 +52,7 @@ from sglang.srt.entrypoints.openai import (
     chat_encoding_adapters,
     encoding_dsv32,
 )
+from sglang.srt.entrypoints.openai.chat_token_cache import ChatTokenCache
 from sglang.srt.entrypoints.openai.parallel_prompt_encode import (
     encode_prompt_segments,
     parallel_prompt_encode,
@@ -389,6 +390,7 @@ class OpenAIServingChat(OpenAIServingBase):
         tokenizer_manager: TokenizerManager,
         template_manager: TemplateManager,
     ):
+        """Initialize chat serving state and optional exact prefix tokenization reuse."""
         super().__init__(tokenizer_manager)
         self.template_manager = template_manager
         self.tool_call_parser = self.tokenizer_manager.config_value("tool_call_parser")
@@ -464,6 +466,10 @@ class OpenAIServingChat(OpenAIServingBase):
             )
         except Exception:
             self._tokenizer_auto_adds_specials = True
+        self._chat_token_cache = ChatTokenCache.for_tokenizer(
+            self.tokenizer_manager.tokenizer,
+            enabled=get_serving().enable_chat_token_cache,
+        )
         self._prompt_text_round_trip_is_lossy = self._probe_prompt_text_round_trip()
         self._template_reads_reasoning_content = (
             self._chat_template_reads_reasoning_content()
@@ -2266,6 +2272,7 @@ class OpenAIServingChat(OpenAIServingBase):
         use_cache: bool,
         add_generation_prompt: bool = True,
     ) -> tuple[List[int], Optional[str]]:
+        """Render and tokenize chat templates, falling back to stock encoding when reuse is unavailable."""
         cache_key = None
         if use_cache:
             try:
@@ -2328,9 +2335,19 @@ class OpenAIServingChat(OpenAIServingBase):
                     return_dict=False,
                     **template_kwargs,
                 )
-                prompt_ids = parallel_prompt_encode(
-                    self.tokenizer_manager.tokenizer, rendered_prompt, encode_kwargs
-                )
+                try:
+                    prompt_ids = (
+                        self._chat_token_cache.encode(rendered_prompt, encode_kwargs)
+                        if self._chat_token_cache is not None
+                        and not encode_kwargs.get("add_special_tokens", False)
+                        else None
+                    )
+                except Exception:
+                    prompt_ids = None
+                if prompt_ids is None:
+                    prompt_ids = parallel_prompt_encode(
+                        self.tokenizer_manager.tokenizer, rendered_prompt, encode_kwargs
+                    )
         decoded_prompt = (
             self.tokenizer_manager.tokenizer.decode(prompt_ids)
             if cache_key is not None

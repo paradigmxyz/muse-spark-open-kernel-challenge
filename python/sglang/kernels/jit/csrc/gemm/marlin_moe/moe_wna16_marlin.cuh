@@ -603,6 +603,12 @@ exec_config_t determine_exec_config(
   return exec_cfg;
 }
 
+template <bool m_block_size_8>
+constexpr MarlinFuncPtr deeper_small_nvfp4_kernel() {
+  return Marlin<__nv_bfloat16, host::kFE2M1f.id(), host::kFE4M3fn.id(),
+                128, 1, 8, 4, m_block_size_8, 6, 1, false, true, false, false, false, false>;
+}
+
 template <
     typename scalar_t,
     bool kIsEP,
@@ -648,7 +654,8 @@ void marlin_mm(
     int sms,
     bool use_atomic_add,
     bool use_fp32_reduce,
-    bool is_zp_float) {
+    bool is_zp_float,
+    bool allow_deeper_pipeline) {
   int thread_m_blocks = div_ceil(moe_block_size, 16);
   bool m_block_size_8 = moe_block_size == 8;
 
@@ -865,6 +872,39 @@ void marlin_mm(
         num_bits);
   }
 
+#if SGL_CUDA_ARCH >= 900
+  if constexpr (std::is_same_v<scalar_t, __nv_bfloat16> && kIsEP && !kHasBias &&
+                !kExpertIdsAreSorted && !kZeroInactiveOutput && !kHasInactivePrefixCount) {
+    if (allow_deeper_pipeline && q_type == host::kFE2M1f && group_blocks == 1 &&
+        !has_act_order && !has_zp && !is_zp_float && !use_atomic_add && use_fp32_reduce &&
+        thread_m_blocks == 1 && num_threads == 128 && thread_k_blocks == 4 && thread_n_blocks == 8) {
+      // Preserve the launch geometry and the streaming-A regime. Changing
+      // the ring must not switch a shape from cached A to reloading A.
+      constexpr int kTile = 64;
+      constexpr int nTile = 128;
+      constexpr int bytesPerWeightStage = kTile * nTile / 2 + (kTile / 16) * nTile;
+      constexpr int stages = 6;
+      const int activationStageBytes = moe_block_size * kTile * sizeof(scalar_t);
+      const int fixedBytes = moe_block_size * sizeof(int4) * 2 + kSharedMemoryLaunchReserve;
+      const int minBytes = fixedBytes + stages * (bytesPerWeightStage + activationStageBytes);
+      const int64_t activationBytes = static_cast<int64_t>(prob_k) * moe_block_size * sizeof(scalar_t);
+      if (minBytes <= max_shared_mem &&
+          activationBytes > max_shared_mem - fixedBytes - pipe_stages * bytesPerWeightStage &&
+          activationBytes > max_shared_mem - fixedBytes - stages * bytesPerWeightStage) {
+        auto deeper = m_block_size_8 ? deeper_small_nvfp4_kernel<true>() : deeper_small_nvfp4_kernel<false>();
+        cudaFuncAttributes attr{};
+        host::RuntimeDeviceCheck(cudaFuncGetAttributes(&attr, deeper));
+        if (attr.localSizeBytes == 0 && attr.maxThreadsPerBlock >= num_threads) {
+          host::RuntimeDeviceCheck(cudaFuncSetAttribute(deeper, cudaFuncAttributeMaxDynamicSharedMemorySize, max_shared_mem));
+          int resident = 0;
+          host::RuntimeDeviceCheck(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&resident, deeper, num_threads, max_shared_mem));
+          if (resident >= exec_cfg.blocks_per_sm) kernel = deeper;
+        }
+      }
+    }
+  }
+#endif
+
   host::RuntimeDeviceCheck(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, max_shared_mem));
   // clang-format off
   kernel<<<blocks, num_threads, max_shared_mem, stream>>>(
@@ -919,7 +959,8 @@ void moe_wna16_marlin_gemm(
     int64_t group_size,
     bool use_atomic_add,
     bool use_fp32_reduce,
-    bool is_zp_float) {
+    bool is_zp_float,
+    bool allow_deeper_pipeline) {
   using namespace host;
 
   static_assert(!kIsEP || !kExpertIdsAreSorted, "Sorted block IDs are specialized only without EP");
@@ -1166,7 +1207,8 @@ void moe_wna16_marlin_gemm(
           sms,
           use_atomic_add,
           use_fp32_reduce,
-          is_zp_float);
+          is_zp_float,
+          allow_deeper_pipeline);
 }
 
 }  // namespace sglang

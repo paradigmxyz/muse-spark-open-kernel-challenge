@@ -45,6 +45,7 @@ from sglang.kernels.ops.kvcache.cache_move import (
     set_kv_buffer_prefix_valid_tiled_fp8,
 )
 from sglang.kernels.ops.kvcache.cache_ops import launch_reshape_and_cache_flash
+from sglang.kernels.ops.kvcache.fp8_cast_store import try_cast_store
 from sglang.kernels.ops.kvcache.kvcache import can_use_store_cache, store_cache
 from sglang.kernels.ops.quantization.dsa_quant_k_cache import (
     quantize_k_cache,
@@ -2924,6 +2925,18 @@ class MHATokenToKVPool(KVCache):
             return
 
         if cache_k.dtype != self.dtype:
+            if getattr(
+                layer, "use_fused_fp8_kv_store", False
+            ) and self._set_kv_buffer_fused_fp8(
+                layer_id - self.start_layer,
+                loc,
+                cache_k,
+                cache_v,
+                k_scale,
+                v_scale,
+                dcp_kv_mask,
+            ):
+                return
             if k_scale is not None:
                 cache_k.div_(k_scale)
             if v_scale is not None:
@@ -2983,6 +2996,58 @@ class MHATokenToKVPool(KVCache):
             return
 
         self._store_kv_layer(layer_id - self.start_layer, loc, cache_k, cache_v)
+
+    def _set_kv_buffer_fused_fp8(
+        self,
+        layer_idx: int,
+        loc: torch.Tensor,
+        cache_k: torch.Tensor,
+        cache_v: torch.Tensor,
+        k_scale,
+        v_scale,
+        dcp_kv_mask: Optional[torch.Tensor],
+    ) -> bool:
+        """Try the fused FP8 cast + NHD slot scatter; False keeps stock.
+
+        The attention layer must explicitly opt in (currently Muse Spark).
+        Only serves the exact replacement domain: a CUDA pool, the plain NHD
+        layout, an e4m3fn pool dtype stored as uint8 rows, and the JIT
+        ``store_cache`` writer being what stock would run for this geometry
+        (its ``can_use_store_cache`` predicate). Every other case falls
+        through to the unmodified stock path.
+        """
+        if not (
+            torch.device(self.device).type == "cuda"
+            and dcp_kv_mask is None
+            and self.kv_cache_layout == "nhd"
+            and self.dtype == torch.float8_e4m3fn
+            and self.store_dtype == torch.uint8
+        ):
+            return False
+        row_bytes = self.row_dim * self.store_dtype.itemsize
+        v_row_bytes = self.v_row_dim * self.store_dtype.itemsize
+        # ``can_use_store_cache`` builds the JIT writer on a cold geometry,
+        # which cannot run inside CUDA graph capture. While capturing the
+        # probe is skipped: a warm fused specialization implies an earlier
+        # eager call already passed it, and a cold one still declines in
+        # ``try_cast_store``.
+        if (
+            not self.device_module.is_current_stream_capturing()
+            and not can_use_store_cache(row_bytes, v_row_bytes)
+        ):
+            return False
+        return try_cast_store(
+            cache_k,
+            cache_v,
+            self.k_buffer[layer_idx],
+            self.v_buffer[layer_idx],
+            loc,
+            k_scale,
+            v_scale,
+            row_bytes=row_bytes,
+            v_row_bytes=v_row_bytes,
+            size_limit=self.size + self.page_size,
+        )
 
     def _store_kv_layer(
         self,

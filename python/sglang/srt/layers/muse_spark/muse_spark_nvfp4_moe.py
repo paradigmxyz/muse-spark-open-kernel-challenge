@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import functools
+import logging
 from typing import cast
 
 import torch
@@ -11,6 +13,14 @@ from sglang.srt.layers.quantization.modelopt_quant import (
     _compute_gemm1_alphas,
 )
 from sglang.srt.layers.utils import copy_or_rebind_param
+
+logger = logging.getLogger(__name__)
+
+
+@functools.lru_cache(maxsize=1)
+def _warn_expert_id_prewarm_failed() -> None:
+    """Report the expert-id prewarm failure once per process."""
+    logger.warning("Expert-id prewarm failed; using lazy JIT", exc_info=True)
 
 
 def _align_fp4_moe_weights_for_flashinfer_trtllm(layer) -> None:
@@ -125,6 +135,7 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
     )
 
     def _process_weights_for_marlin(self, layer):
+        """Repack Marlin expert weights and optionally precompile routing-id remapping."""
         for alias, native in self._MARLIN_PARAM_ALIASES:
             setattr(layer, alias, getattr(layer, native))
         result = super().process_weights_after_loading(layer)
@@ -136,6 +147,21 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
                 del layer._parameters[native]
             elif hasattr(layer, native):
                 delattr(layer, native)
+        # Warm the routing-id remap now that the final Marlin parameters
+        # exist, so the first forward does not pay the Triton JIT compilation.
+        if getattr(layer, "_expert_map", None) is not None:
+            try:
+                from sglang.kernels.ops.moe.expert_map_topk import prewarm_expert_ids
+
+                prewarm_expert_ids(layer._expert_map, layer.top_k)
+            except Exception:
+                # Compilation is optional; the normal forward can compile
+                # lazily. Every layer repeats the same failure, so warn once
+                # per process.
+                _warn_expert_id_prewarm_failed()
+        after_repack = getattr(layer, "after_marlin_repack", None)
+        if after_repack is not None:
+            after_repack()
         return result
 
     def process_weights_after_loading(self, layer):

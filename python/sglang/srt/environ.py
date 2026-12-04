@@ -249,6 +249,8 @@ class InvariantCheckLevel(IntEnum):
 
 
 class Envs:
+    """Declare typed environment settings and their default values."""
+
     # Organization principles for this registry:
     # - Put every field in exactly one topical section. Prefer an existing
     #   section; add a new one only when no current section is a clear fit.
@@ -1679,6 +1681,10 @@ class Envs:
     SGLANG_REQUEST_STATE_WAIT_TIMEOUT = EnvInt(4)
     SGLANG_DEFAULT_THINKING = EnvBool(False)
 
+    # Chat tokenization cache (opt-in): reuse exact chat tokenization
+    # prefixes; budget: 64 MiB per cache instance.
+    SGLANG_ENABLE_CHAT_TOKEN_CACHE = EnvBool(False)
+
     # ===================================================================
     # Encoder pipeline and disaggregation
     # ===================================================================
@@ -2029,6 +2035,10 @@ class Envs:
     SGLANG_USE_CUSTOM_ROUTER_SUM = EnvBoolWithAlias(
         False, deprecated_name="SGLANG_USE_TRITON_ROUTER_SUM"
     )
+
+    # Disable Muse Spark grouped prefill MoE and keep Marlin. By default,
+    # supported layers use the cost model to choose between the two paths.
+    SGLANG_MUSE_PREFILL_MOE_DISABLE = EnvBool(False)
 
     # ===================================================================
     # MiniMax M3

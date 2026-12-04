@@ -177,6 +177,12 @@ class Serving(msgspec.Struct):
         Optional[str],
         "The buliltin chat template name or the path of the chat template file. This is only used for OpenAI-compatible API server.",
     ] = None
+    enable_chat_token_cache: A[
+        bool,
+        "Reuse exact tokenization prefixes across chat requests. Retains private "
+        "prompt text in a per-instance 64 MiB in-memory LRU; disabled by default. "
+        "SGLANG_ENABLE_CHAT_TOKEN_CACHE also enables it independently.",
+    ] = False
     trust_request_chat_template: A[
         bool,
         "Allow a request to override the server chat template via its chat_template_kwargs. Off by default for safety.",
