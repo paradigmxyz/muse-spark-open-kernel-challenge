@@ -128,6 +128,8 @@ class MuseSpark1xFp4Experts(nn.Module):
             inplace=False,
         )
         self.dispatcher = _DirectDispatcher()
+        # Set by the quant method when the fused Hopper kernel took the experts.
+        self._vj_state: Optional[dict] = None
 
         capability = get_device_capability() if is_cuda() else None
         self.use_marlin = self.moe_runner_backend.is_marlin()
@@ -538,6 +540,19 @@ class MuseSpark1xFp4Experts(nn.Module):
             )
         if pre_expert_norm is not None:
             hidden_states = pre_expert_norm(hidden_states)
+        if self._vj_state is not None:
+            from sglang.srt.layers.muse_spark.muse_spark_vj_moe import (
+                vj_experts_forward,
+            )
+
+            return vj_experts_forward(
+                self._vj_state,
+                hidden_states,
+                topk_ids,
+                topk_scores,
+                local_expert_offset=self.local_expert_offset,
+                num_local_experts=self.num_local_experts,
+            ).to(hidden_states.dtype)
         expert_outputs, local_topk_ids = self._marlin_expert_outputs(
             hidden_states, topk_scores, topk_ids
         )
