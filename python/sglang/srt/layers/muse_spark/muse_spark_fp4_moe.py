@@ -14,7 +14,7 @@ as the no-post-norm fallback and reference.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, NamedTuple, Optional
 
 import torch
 from torch import nn
@@ -51,6 +51,29 @@ _NVFP4_PER_TOKEN_SCALE_INV = 1.0 / (448.0 * 6.0)
 
 _MARLIN_SHAPE_ALIGNMENT = 64
 _MARLIN_BLOCK_SIZE_M_CANDIDATES = (8, 16, 32, 48, 64)
+
+
+class MarlinRoutes(NamedTuple):
+    """Alignment for one forward on one expert layer.
+
+    Build from the same top-k tensor passed to the consumer. Do not modify the
+    IDs or expert ownership between preparation and consumption. Workspace and
+    GEMM scratch remain owned by the consumer on its original stream.
+    """
+
+    local_topk_ids: torch.Tensor
+    sorted_token_ids: torch.Tensor
+    expert_ids: torch.Tensor
+    num_tokens_post_padded: torch.Tensor
+    block_size_m: int
+
+    def tensors(self) -> tuple[torch.Tensor, ...]:
+        return (
+            self.local_topk_ids,
+            self.sorted_token_ids,
+            self.expert_ids,
+            self.num_tokens_post_padded,
+        )
 
 
 def _resolve_moe_runner_backend():
@@ -377,39 +400,53 @@ class MuseSpark1xFp4Experts(nn.Module):
         )
         return output.to(out_dtype)
 
-    def _marlin_expert_outputs(
-        self,
-        hidden_states: torch.Tensor,
-        topk_scores: torch.Tensor,
-        topk_ids: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Project local routes; finalization skips undefined inactive slots."""
-        from sgl_kernel.scalar_type import scalar_types
+    def _marlin_block_size_m(self, num_tokens: int, topk: int) -> int:
+        # Preserve the stock choice as the fallback and upper bound.
+        for block_size_m in _MARLIN_BLOCK_SIZE_M_CANDIDATES:
+            if num_tokens * topk / self.num_local_experts / block_size_m < 0.9:
+                break
+        stock_block_size_m = block_size_m
+        if (
+            self._sm_major != 9
+            or self.params_dtype != torch.bfloat16
+            or self.num_local_experts >= self.global_num_experts
+            or stock_block_size_m == 8
+        ):
+            return stock_block_size_m
 
-        from sglang.kernels.ops.activation.activation import silu_and_mul
-        from sglang.kernels.ops.moe.moe_wna16_marlin import moe_wna16_marlin_gemm
+        # EP ranks hold a subset of the globally selected experts. Estimate the
+        # rows per expert from the global population, with load headroom. This
+        # is a scheduling estimate, not a bound on individual expert occupancy.
+        # Keep Hopper's regular M16-or-larger kernels and the original M8 cases.
+        headroom_numerator, headroom_denominator = (3, 2)
+        density_numerator = num_tokens * topk * headroom_numerator
+        density_denominator = self.global_num_experts * headroom_denominator
+        for block_size_m in _MARLIN_BLOCK_SIZE_M_CANDIDATES:
+            # Compare with 9/10 exactly at the new density policy's boundaries.
+            if density_numerator * 10 < density_denominator * block_size_m * 9:
+                break
+        return min(stock_block_size_m, max(16, block_size_m))
+
+    def prepare_marlin_routes(
+        self, topk_ids: torch.Tensor, *, topk_ids_are_local: bool = False
+    ) -> MarlinRoutes:
+        """Prepare IDs and alignment without reading or changing activations.
+
+        Already-local IDs must follow this layer's existing expert map, with -1
+        for inactive routes. Callers must join this work before either GEMM.
+        """
         from sglang.srt.layers.moe.fused_moe_triton import moe_align_block_size
         from sglang.srt.layers.moe.token_dispatcher.standard import (
             _map_topk_ids_to_local_experts,
         )
-        from sglang.srt.layers.quantization.marlin_utils import marlin_make_workspace
 
-        hidden_states = hidden_states.contiguous()
-        num_tokens, size_k = hidden_states.shape
-        topk = topk_ids.shape[1]
-        size_n = self.intermediate_size_per_partition
-        gemm1_n = 2 * size_n
+        num_tokens, topk = topk_ids.shape
         expert_map = self._expert_map
-
         local_topk_ids = topk_ids.to(torch.int32)
-        if expert_map is not None:
+        if expert_map is not None and not topk_ids_are_local:
             local_topk_ids = _map_topk_ids_to_local_experts(local_topk_ids, expert_map)
         local_topk_ids = local_topk_ids.contiguous()
-        topk_weights = topk_scores.to(torch.float32).contiguous()
-
-        for block_size_m in _MARLIN_BLOCK_SIZE_M_CANDIDATES:
-            if num_tokens * topk / self.num_local_experts / block_size_m < 0.9:
-                break
+        block_size_m = self._marlin_block_size_m(num_tokens, topk)
 
         if num_tokens == 1 and topk <= 32 and expert_map is None:
             from sglang.kernels.ops.moe.moe_align_single_token import (
@@ -436,6 +473,57 @@ class MuseSpark1xFp4Experts(nn.Module):
 
         # Both aligners emit ascending block IDs with inactive blocks first;
         # no expert remapping occurs after this ordering is established.
+        return MarlinRoutes(
+            local_topk_ids,
+            sorted_token_ids,
+            expert_ids,
+            num_tokens_post_padded,
+            block_size_m,
+        )
+
+    def _marlin_expert_outputs(
+        self,
+        hidden_states: torch.Tensor,
+        topk_scores: torch.Tensor,
+        topk_ids: torch.Tensor,
+        *,
+        topk_ids_are_local: bool = False,
+        prepared_routes: Optional[MarlinRoutes] = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Project local routes; finalization skips undefined inactive slots."""
+        from sgl_kernel.scalar_type import scalar_types
+
+        from sglang.kernels.ops.activation.activation import silu_and_mul
+        from sglang.kernels.ops.moe.moe_wna16_marlin import moe_wna16_marlin_gemm
+        from sglang.srt.layers.quantization.marlin_utils import marlin_make_workspace
+
+        hidden_states = hidden_states.contiguous()
+        num_tokens, size_k = hidden_states.shape
+        topk = topk_ids.shape[1]
+        size_n = self.intermediate_size_per_partition
+        gemm1_n = 2 * size_n
+        expert_map = self._expert_map
+
+        if topk_ids.shape[0] != num_tokens:
+            raise ValueError("Marlin routes and activations must have equal row counts")
+        if prepared_routes is None:
+            prepared_routes = self.prepare_marlin_routes(
+                topk_ids, topk_ids_are_local=topk_ids_are_local
+            )
+        (
+            local_topk_ids,
+            sorted_token_ids,
+            expert_ids,
+            num_tokens_post_padded,
+            block_size_m,
+        ) = prepared_routes
+        if local_topk_ids.shape != topk_ids.shape:
+            raise ValueError("Prepared Marlin routes must match the current top-k shape")
+        if local_topk_ids.device != hidden_states.device:
+            raise ValueError("Prepared Marlin routes must share the activation device")
+        topk_weights = topk_scores.to(torch.float32).contiguous()
+
+        # Keep workspace creation and GEMM scratch on the original consumer stream.
         workspace = marlin_make_workspace(hidden_states.device, max_blocks_per_sm=4)
         cache2 = torch.empty(
             (num_tokens * topk, size_n),
@@ -524,6 +612,9 @@ class MuseSpark1xFp4Experts(nn.Module):
         topk_ids: torch.Tensor,
         post_expert_norm: Optional[nn.Module],
         pre_expert_norm: Optional[nn.Module] = None,
+        *,
+        topk_ids_are_local: bool = False,
+        prepared_routes: Optional[MarlinRoutes] = None,
     ) -> torch.Tensor:
         if post_expert_norm is None:
             raise ValueError(
@@ -539,7 +630,11 @@ class MuseSpark1xFp4Experts(nn.Module):
         if pre_expert_norm is not None:
             hidden_states = pre_expert_norm(hidden_states)
         expert_outputs, local_topk_ids = self._marlin_expert_outputs(
-            hidden_states, topk_scores, topk_ids
+            hidden_states,
+            topk_scores,
+            topk_ids,
+            topk_ids_are_local=topk_ids_are_local,
+            prepared_routes=prepared_routes,
         )
         if self._post_expert_norm is not post_expert_norm:
             self.set_post_expert_norm(post_expert_norm)
@@ -644,7 +739,15 @@ class MuseSpark1xFp4Experts(nn.Module):
         ] = None,
         *,
         ar_workspace: FinalizePushWorkspace | None = None,
+        topk_ids_are_local: bool = False,
+        prepared_routes: Optional[MarlinRoutes] = None,
     ) -> torch.Tensor:
+        # Only Marlin accepts IDs already mapped by this layer's router.
+        # Keep the default global-ID contract for all existing callers.
+        if prepared_routes is not None and not self.use_marlin:
+            raise ValueError("Prepared routes require the Marlin backend")
+        if topk_ids_are_local and not self.use_marlin:
+            raise ValueError("Local expert IDs require the Marlin backend")
         if self.use_marlin:
             return self._forward_marlin(
                 hidden_states,
@@ -652,6 +755,8 @@ class MuseSpark1xFp4Experts(nn.Module):
                 topk_ids,
                 post_expert_norm,
                 pre_expert_norm=pre_expert_norm,
+                topk_ids_are_local=topk_ids_are_local,
+                prepared_routes=prepared_routes,
             )
 
         from flashinfer.fused_moe import trtllm_fp4_block_scale_routed_moe

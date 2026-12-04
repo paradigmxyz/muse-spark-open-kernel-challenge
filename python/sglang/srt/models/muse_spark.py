@@ -40,6 +40,7 @@ from sglang.kernels.ops.layernorm.muse_spark_norm_residual import (
 )
 from sglang.kernels.ops.moe.muse_spark_routing import (
     FusedMuseSparkRouting,
+    pack_topk_ids_native,
 )
 from sglang.srt.configs.muse_spark import (
     MuseSparkTextConfig,
@@ -70,6 +71,7 @@ from sglang.srt.layers.linear import (
     RowParallelLinear,
 )
 from sglang.srt.layers.logits_processor import LogitsProcessor as OSSLogitsProcessor
+from sglang.srt.layers.moe import get_moe_runner_backend
 from sglang.srt.layers.moe.topk import StandardTopKOutput
 from sglang.srt.layers.muse_spark.muse_spark_bf16_moe import MuseSpark1xBf16Experts
 from sglang.srt.layers.muse_spark.muse_spark_fp4_moe import MuseSpark1xFp4Experts
@@ -191,6 +193,17 @@ def _use_split_bf16_router(num_tokens: int) -> bool:
     if num_tokens <= ROUTER_GEMM_MAX_TOKENS or not _split_bf16_router_supported():
         return False
     return True
+
+
+def _router_num_tokens(local_rows: int) -> int:
+    """Rows that select the router kernel, the full sequence under SP prefill.
+
+    Sharding must not change which router arithmetic a token receives, so SP
+    ranks choose the kernel from the replicated token count, as the TP path does.
+    """
+    if getattr(get_forward(), "sp_active", False):
+        return layernorm_sp.sp_num_tokens()
+    return local_rows
 
 
 def _fused_norm_boundary(
@@ -610,6 +623,9 @@ class MuseSpark1xMoE(nn.Module):
         self.experts.post_expert_norm = post_expert_norm
         self.experts.use_megamoe = self.use_megamoe
         self.sp_dispatcher = None
+        # SP prefill gathers the sequence around experts that read replicated
+        # tokens instead of dispatching rows through FlashInfer A2A.
+        self.sp_gather_experts = False
         self.finalize_ar_workspace = None
         self.unpool_gather_boundary: Optional[FusedPostNormResidualPreNorm] = None
         self.side_stream = None
@@ -779,7 +795,7 @@ class MuseSpark1xMoE(nn.Module):
             return hidden_states.new_zeros((0, self.expert_hidden_size))
         use_split2 = (
             self.router_in_fp32
-            and _use_split_bf16_router(hidden_states.shape[0])
+            and _use_split_bf16_router(_router_num_tokens(hidden_states.shape[0]))
             and self.gate.weight.dtype == torch.float32
             and hidden_states.dtype in (torch.bfloat16, torch.float16)
         )
@@ -788,6 +804,12 @@ class MuseSpark1xMoE(nn.Module):
                 hidden_states.float() if self.router_in_fp32 else hidden_states
             )
         sp_active = getattr(get_forward(), "sp_active", False)
+        use_marlin_routing = (
+            self.nvfp4_checkpoint
+            and getattr(self.experts, "use_marlin", False)
+            and not sp_active
+        )
+        capturer = get_global_experts_capturer()
         prepare_early = (
             self.nvfp4_checkpoint
             # Measured to help up to 128 tokens (decode c<=128); untested above.
@@ -796,6 +818,8 @@ class MuseSpark1xMoE(nn.Module):
             and not getattr(self.experts, "use_marlin", False)
         )
         prepared_input = None
+        prepared_routes = None
+        pre_expert_norm = self.pre_expert_norm
         use_side_stream = not _is_cpu and torch.cuda.is_available()
         main_stream = torch.cuda.current_stream() if use_side_stream else None
         side_stream = self._side_stream() if use_side_stream else None
@@ -833,10 +857,51 @@ class MuseSpark1xMoE(nn.Module):
                 if use_split2
                 else self.gate(router_input)
             )
-            topk_scores, topk_ids, packed_topk_ids = self._routing_op()(
-                None, router_logits, self.top_k, True, want_packed=True
+            routing_op = self._routing_op()
+            # Capturers need global IDs, including the identities of nonlocal
+            # experts. Otherwise the router can apply Marlin's map directly.
+            local_expert_mapping = (
+                self.experts._expert_map
+                if use_marlin_routing
+                and capturer is None
+                and routing_op.sol_topk_out is None
+                else None
             )
+            # Refresh the eager/capture reference and clear it on fallbacks.
+            # Buffer replacement or capture-mode changes require graph recapture;
+            # this setter cannot update pointers or branches in an existing graph.
+            routing_op.set_local_expert_mapping(local_expert_mapping)
+            want_packed = not use_marlin_routing and not (
+                sp_active and self.sp_gather_experts
+            )
+            routing_output = routing_op(
+                None, router_logits, self.top_k, True, want_packed=want_packed
+            )
+            topk_scores, topk_ids = routing_output[:2]
+            packed_topk_ids = routing_output[2] if want_packed else None
+        prepare_routes = (
+            use_marlin_routing
+            and use_side_stream
+            and capturer is None
+            and routing_op.sol_topk_out is None
+            and (pre_expert_norm is not None or self.pre_expert_proj is not None)
+        )
+        if prepare_routes:
+            if pre_expert_norm is not None:
+                # Record the router join BEFORE alignment is enqueued. The norm
+                # may alias router inputs, so retain the stock router-before-norm
+                # dependency while overlapping alignment with normalization.
+                main_stream.wait_stream(side_stream)
+            with torch.cuda.stream(side_stream):
+                prepared_routes = self.experts.prepare_marlin_routes(
+                    topk_ids,
+                    topk_ids_are_local=local_expert_mapping is not None,
+                )
+            if pre_expert_norm is not None:
+                expert_input = pre_expert_norm(expert_input)
+                pre_expert_norm = None
         if use_side_stream:
+            # Both GEMMs and finalization consume the route tables after this join.
             main_stream.wait_stream(side_stream)
         if use_side_stream and not torch.cuda.is_current_stream_capturing():
             cross_stream_tensors = (
@@ -844,11 +909,13 @@ class MuseSpark1xMoE(nn.Module):
                 if getattr(get_forward(), "sp_active", False)
                 else (topk_scores, topk_ids, packed_topk_ids)
             )
+            if prepared_routes is not None:
+                cross_stream_tensors += prepared_routes.tensors()
             for tensor in cross_stream_tensors:
                 if tensor is not None:
                     tensor.record_stream(main_stream)
 
-        if (capturer := get_global_experts_capturer()) is not None:
+        if capturer is not None:
             # Capture on main after the router join, in full unpadded token order.
             # SP experts below still consume the local ids.
             capture_topk_ids = topk_ids
@@ -867,10 +934,12 @@ class MuseSpark1xMoE(nn.Module):
                 topk_scores,
                 topk_ids,
                 self.experts.post_expert_norm,
-                pre_expert_norm=self.pre_expert_norm,
+                pre_expert_norm=pre_expert_norm,
                 prepared_input=prepared_input,
                 packed_topk_ids=packed_topk_ids,
                 ar_workspace=ar_workspace,
+                topk_ids_are_local=local_expert_mapping is not None,
+                prepared_routes=prepared_routes,
             )
         else:
             if self.pre_expert_norm is not None:
@@ -905,6 +974,10 @@ class MuseSpark1xMoE(nn.Module):
                 topk_ids,
                 self.experts.post_expert_norm,
             )
+        if self.sp_gather_experts:
+            return self._forward_sp_gathered_experts(
+                expert_input, topk_scores, topk_ids
+            )
         if self.sp_dispatcher is None:
             raise RuntimeError(
                 "Muse Spark SP prefill requires an initialized FlashInfer A2A dispatcher."
@@ -916,6 +989,47 @@ class MuseSpark1xMoE(nn.Module):
             dispatch_output, self.experts.post_expert_norm
         )
         return self.sp_dispatcher.combine(combine_input)
+
+    def _forward_sp_gathered_experts(
+        self,
+        expert_input: torch.Tensor,
+        topk_scores: torch.Tensor,
+        topk_ids: torch.Tensor,
+    ) -> torch.Tensor:
+        """SP experts for backends that read replicated tokens (Marlin, Triton).
+
+        Gather normalized rows and global routes in token order. Drop SP
+        padding before expert dispatch and use the ordinary TP all-reduce so
+        Marlin tiling and collective accumulation match the unsharded path.
+        """
+        tp_group = get_parallel().tp_group
+        world_size = tp_group.world_size
+        num_rows, hidden_size = expert_input.shape
+        top_k = topk_ids.shape[1]
+        num_tokens = layernorm_sp.sp_num_tokens()
+        gathered_input = expert_input.new_empty((num_rows * world_size, hidden_size))
+        tp_group.all_gather_into_tensor(gathered_input, expert_input.contiguous())
+        # One collective carries both route tensors: int32 IDs and FP32 score bits.
+        scores = topk_scores.to(torch.float32).contiguous()
+        routes = torch.cat((topk_ids.to(torch.int32), scores.view(torch.int32)), dim=1)
+        gathered_routes = routes.new_empty((num_rows * world_size, 2 * top_k))
+        tp_group.all_gather_into_tensor(gathered_routes, routes.contiguous())
+        gathered_ids = gathered_routes[:num_tokens, :top_k].contiguous()
+        gathered_scores = gathered_routes[:num_tokens, top_k:].contiguous()
+        gathered_scores = gathered_scores.view(torch.float32)
+        # BF16 TRT-LLM layers in a Marlin model consume packed, BF16-rounded
+        # weights on the ordinary TP path. Marlin and Triton retain FP32 scores.
+        packed_ids = None
+        if getattr(self.experts, "use_trtllm", False):
+            packed_ids = pack_topk_ids_native(gathered_ids, gathered_scores)
+        partial = self.experts(
+            gathered_input[:num_tokens],
+            gathered_scores,
+            gathered_ids,
+            self.experts.post_expert_norm,
+            packed_topk_ids=packed_ids,
+        )
+        return layernorm_sp.sp_local_shard(tensor_model_parallel_all_reduce(partial))
 
 
 class MuseSpark1xDecoderLayer(nn.Module):
@@ -1016,7 +1130,9 @@ class MuseSpark1xDecoderLayer(nn.Module):
         """Returns the updated residual stream and the next layer's attention input."""
         attn_output = self.self_attn(positions, attn_input, forward_batch)
         router_dtype = self._router_dtype
-        if router_dtype is not None and _use_split_bf16_router(attn_output.shape[0]):
+        if router_dtype is not None and _use_split_bf16_router(
+            _router_num_tokens(attn_output.shape[0])
+        ):
             router_dtype = None
         ffn_input, stream, router_input = self._fused_attn_boundary(
             stream,
@@ -1161,16 +1277,26 @@ class MuseSpark1xModel(nn.Module):
         if layernorm_sp.layernorm_sp_enabled():
             # Scope CUTLASS collectives to Muse; leave the generic Qwen SP
             # path unchanged. Decode never calls the SP participant hooks.
+            # A gathered Marlin prefill keeps the original all-reduce precision
+            # at both its attention and expert boundaries, including on SM10x.
+            gather_experts = get_moe_runner_backend().is_marlin()
             for layer in self.layers:
                 linears = [layer.self_attn.qkv_proj, layer.self_attn.o_proj]
                 if not layer.is_moe_layer:
                     linears.extend([layer.mlp.gate_up_proj, layer.mlp.down_proj])
                 for linear in linears:
-                    linear._sp_use_cutlass = True
+                    if gather_experts:
+                        linear._sp_use_plain_collectives = True
+                    else:
+                        linear._sp_use_cutlass = True
             moe_layers = [layer.mlp for layer in self.layers if layer.is_moe_layer]
-            if moe_layers and not getattr(
+            use_megamoe = getattr(
                 get_parallel(), "enable_megamoe_for_layernorm_sp", False
-            ):
+            )
+            if moe_layers and not use_megamoe and gather_experts:
+                for moe_layer in moe_layers:
+                    moe_layer.sp_gather_experts = True
+            elif moe_layers and not use_megamoe:
                 from sglang.srt.layers.moe.token_dispatcher.flashinfer import (
                     FlashinferDispatcher,
                 )
