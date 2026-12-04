@@ -51,6 +51,8 @@ _NVFP4_PER_TOKEN_SCALE_INV = 1.0 / (448.0 * 6.0)
 
 _MARLIN_SHAPE_ALIGNMENT = 64
 _MARLIN_BLOCK_SIZE_M_CANDIDATES = (8, 16, 32, 48, 64)
+# Routes a hot local expert takes beyond the mean load under EP.
+_MARLIN_EP_HOT_EXPERT_ROUTES = 8
 
 
 def _resolve_moe_runner_backend():
@@ -407,9 +409,24 @@ class MuseSpark1xFp4Experts(nn.Module):
         local_topk_ids = local_topk_ids.contiguous()
         topk_weights = topk_scores.to(torch.float32).contiguous()
 
-        for block_size_m in _MARLIN_BLOCK_SIZE_M_CANDIDATES:
-            if num_tokens * topk / self.num_local_experts / block_size_m < 0.9:
-                break
+        if expert_map is None:
+            for block_size_m in _MARLIN_BLOCK_SIZE_M_CANDIDATES:
+                if num_tokens * topk / self.num_local_experts / block_size_m < 0.9:
+                    break
+        else:
+            # Under EP every rank sees all tokens but only the routes of its
+            # local experts, so the mean load comes from the global count.
+            # Routing is skewed and each extra block re-reads that expert's
+            # weights, so take the smallest block that holds a hot expert:
+            # the mean plus an allowance, and never more than the batch.
+            hot_routes = min(
+                num_tokens,
+                num_tokens * topk / self.global_num_experts
+                + _MARLIN_EP_HOT_EXPERT_ROUTES,
+            )
+            for block_size_m in _MARLIN_BLOCK_SIZE_M_CANDIDATES:
+                if block_size_m >= hot_routes:
+                    break
 
         if num_tokens == 1 and topk <= 32 and expert_map is None:
             from sglang.kernels.ops.moe.moe_align_single_token import (
