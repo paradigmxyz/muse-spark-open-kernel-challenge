@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import dataclasses
 import logging
+import operator
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 import torch
@@ -679,7 +680,29 @@ class SamplingBatchInfo:
     def copy_for_forward(self):
         # Accumulate the penalty into a pre-allocated buffer to get rid of the dependency of `penalizer_orchestrator` later
         self.update_penalties()
+        if type(self) is SamplingBatchInfo and _SAMPLING_COPY_PLAIN:
+            try:
+                values = _SAMPLING_FIELD_GETTER(self.__dict__)
+            except KeyError:
+                # Preserve dataclass defaults for fields absent from the instance.
+                pass
+            else:
+                result = object.__new__(SamplingBatchInfo)
+                result.__dict__.update(zip(_SAMPLING_FIELD_NAMES, values))
+                result.penalizer_orchestrator = None
+                return result
         return dataclasses.replace(self, penalizer_orchestrator=None)
+
+
+_SAMPLING_FIELD_NAMES = tuple(f.name for f in dataclasses.fields(SamplingBatchInfo))
+_SAMPLING_FIELD_GETTER = operator.itemgetter(*_SAMPLING_FIELD_NAMES)
+# The concrete class has a generated dataclass initializer and plain fields.
+_SAMPLING_COPY_PLAIN = (
+    not hasattr(SamplingBatchInfo, "__post_init__")
+    and all(f.init for f in dataclasses.fields(SamplingBatchInfo))
+    and SamplingBatchInfo.__getattribute__ is object.__getattribute__
+    and SamplingBatchInfo.__setattr__ is object.__setattr__
+)
 
 
 def merge_bias_tensor(

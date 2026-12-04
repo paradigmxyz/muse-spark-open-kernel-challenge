@@ -95,7 +95,7 @@ from sglang.srt.model_executor.forward_context import (
     get_token_to_kv_pool,
 )
 from sglang.srt.model_loader.weight_utils import default_weight_loader
-from sglang.srt.runtime_context import get_forward, get_memory, get_parallel
+from sglang.srt.runtime_context import get_exec, get_forward, get_memory, get_parallel
 from sglang.srt.state_capturer.routed_experts import get_global_experts_capturer
 from sglang.srt.utils import add_prefix, is_cpu, use_intel_amx_backend
 from sglang.srt.utils.common import get_device_capability, is_cuda
@@ -833,9 +833,61 @@ class MuseSpark1xMoE(nn.Module):
                 if use_split2
                 else self.gate(router_input)
             )
-            topk_scores, topk_ids, packed_topk_ids = self._routing_op()(
-                None, router_logits, self.top_k, True, want_packed=True
+            # Marlin consumes the separate IDs and FP32 weights, not packed routing.
+            want_packed = not getattr(self.experts, "use_marlin", False)
+            routing_op = self._routing_op()
+            capturer = get_global_experts_capturer()
+            expert_map = getattr(self.experts, "_expert_map", None)
+            topk_ids_are_local = (
+                type(self.experts) is MuseSpark1xFp4Experts
+                and self.nvfp4_checkpoint
+                and self.experts.use_marlin
+                and type(routing_op) is FusedMuseSparkRouting
+                and is_cuda()
+                and router_logits.is_cuda
+                and not sp_active
+                and capturer is None
+                and routing_op.sol_topk_out is None
+                and get_exec().moe.expert_distribution_recorder_mode is None
+                and expert_map is not None
+                and expert_map.dtype == torch.int32
+                and expert_map.is_contiguous()
+                and expert_map.device == router_logits.device
+                and expert_map.shape == (self.experts.global_num_experts,)
+                and router_logits.shape[-1] == self.experts.global_num_experts
+                # Fill both CUDA's 128-entry groups and Triton's power-of-two
+                # capacity, keeping exceptional-score winners inside the map.
+                and self.experts.global_num_experts >= 128
+                and (
+                    self.experts.global_num_experts
+                    & (self.experts.global_num_experts - 1)
+                )
+                == 0
             )
+            if type(routing_op) is FusedMuseSparkRouting:
+                routing_op.set_local_expert_mapping(
+                    expert_map if topk_ids_are_local else None
+                )
+            routing_output = routing_op(
+                None, router_logits, self.top_k, True, want_packed=want_packed
+            )
+            if want_packed:
+                topk_scores, topk_ids, packed_topk_ids = routing_output
+            else:
+                topk_scores, topk_ids = routing_output
+                packed_topk_ids = None
+        pre_expert_norm = self.pre_expert_norm
+        if (
+            use_side_stream
+            and self.nvfp4_checkpoint
+            and getattr(self.experts, "use_marlin", False)
+            and not sp_active
+            and pre_expert_norm is not None
+        ):
+            # Marlin uses the ordinary norm, independent of the router output.
+            # Keep it on the main stream but enqueue it before the router join.
+            expert_input = pre_expert_norm(expert_input)
+            pre_expert_norm = None
         if use_side_stream:
             main_stream.wait_stream(side_stream)
         if use_side_stream and not torch.cuda.is_current_stream_capturing():
@@ -848,7 +900,7 @@ class MuseSpark1xMoE(nn.Module):
                 if tensor is not None:
                     tensor.record_stream(main_stream)
 
-        if (capturer := get_global_experts_capturer()) is not None:
+        if capturer is not None:
             # Capture on main after the router join, in full unpadded token order.
             # SP experts below still consume the local ids.
             capture_topk_ids = topk_ids
@@ -867,10 +919,11 @@ class MuseSpark1xMoE(nn.Module):
                 topk_scores,
                 topk_ids,
                 self.experts.post_expert_norm,
-                pre_expert_norm=self.pre_expert_norm,
+                pre_expert_norm=pre_expert_norm,
                 prepared_input=prepared_input,
                 packed_topk_ids=packed_topk_ids,
                 ar_workspace=ar_workspace,
+                **({"topk_ids_are_local": True} if topk_ids_are_local else {}),
             )
         else:
             if self.pre_expert_norm is not None:

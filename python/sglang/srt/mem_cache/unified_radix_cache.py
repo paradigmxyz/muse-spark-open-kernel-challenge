@@ -623,7 +623,55 @@ class UnifiedRadixCache(BasePrefixCache):
         # Apply the walk's actions (e.g. a pending write-through relocation on
         # a split) before the finalizers, which can evict or raise.
         self._apply_cache_actions(result.cache_actions)
+        result = self._clip_swa_match_boundary(params, result)
         return self._finalize_match_result(params, result)
+
+    def _clip_swa_match_boundary(
+        self, params: MatchPrefixParams, result: MatchResult
+    ) -> MatchResult:
+        """Run after initial walk actions, before cache finalizers/admission.
+
+        Native match splits preserve tree locks, values and pending-copy identities;
+        the cache must execute every emitted relocation action before the next walk.
+        """
+        core = self.tree_core
+        if (result.swa_host_hit_length <= 0 or self.buffer_pipeline is not None
+                or self.linker is not None or core.is_eagle or params.key.is_bigram
+                or not core.has_swa_host_pool
+                or set(self.components) != {ComponentType.FULL, ComponentType.SWA}
+                or type(self.components[ComponentType.FULL]) is not FullComponent
+                or type(self.components[ComponentType.SWA]) is not SWAComponent
+                or core.is_root(result.best_match_node)):
+            return result
+        window = self.components[ComponentType.SWA].sliding_window_size
+        if not window or window <= 0:
+            return result
+        window = (window + core.page_size - 1) // core.page_size * core.page_size
+        anchor = result.best_match_node
+        path = core.collect_path_info([anchor])[0]
+        end = path[-1].path_end
+        boundary = end - window
+        crossing = next((n for n in path if n.path_start < boundary < n.path_end), None)
+        if crossing is None or end > len(params.key):
+            return result
+        if core.prefetch_anchor_info(anchor) != (params.key.extra_key, params.key.cache_salt):
+            return result
+        # Native foreign-pending ownership rejection remains authoritative. These
+        # two standard components need no request-local Mamba state to form the spec.
+        _, auxiliary = core.build_load_back_spec(anchor)
+        transfers = auxiliary.get(ComponentType.SWA, ())
+        if not transfers or crossing.node_id not in (transfers[0].nodes_to_load or ()):
+            return result
+        split = core.match_prefix(MatchPrefixParams(key=params.key[:boundary], req=params.req))
+        self._apply_cache_actions(split.cache_actions)
+        refreshed = core.match_prefix(params)
+        self._apply_cache_actions(refreshed.cache_actions)
+        assert refreshed.best_match_node == anchor
+        assert refreshed.full_kv_hit_length == result.full_kv_hit_length
+        assert refreshed.device_prefix_len == result.device_prefix_len
+        assert refreshed.host_hit_length == result.host_hit_length
+        assert refreshed.swa_host_hit_length <= result.swa_host_hit_length
+        return refreshed
 
     def _finalize_match_result(
         self, params: MatchPrefixParams, result: MatchResult

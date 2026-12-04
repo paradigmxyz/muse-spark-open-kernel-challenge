@@ -38,6 +38,7 @@ from sglang.srt.mem_cache.layout.paged_view import paged_kv_view, paged_view
 from sglang.srt.mem_cache.memory_pool import KVWriteLoc
 from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, ForwardMode
+from sglang.srt.model_executor.runner_utils import capture_mode
 from sglang.srt.runtime_context import (
     get_exec,
     get_memory,
@@ -1535,18 +1536,33 @@ class FlashAttentionBackend(AttentionBackend):
                 else:
                     k_scale = k_descale if self.kv_cache_is_mxfp8 else layer.k_scale
                     v_scale = v_descale if self.kv_cache_is_mxfp8 else layer.v_scale
-                    self.token_to_kv_pool.set_kv_buffer(
-                        layer,
-                        KVWriteLoc.for_layer(
-                            forward_batch,
-                            layer,
-                            swa_loc=self.forward_metadata.swa_out_cache_loc,
-                        ),
-                        k,
-                        v,
-                        k_scale,
-                        v_scale,
+                    write_loc = KVWriteLoc.for_layer(
+                        forward_batch, layer,
+                        swa_loc=self.forward_metadata.swa_out_cache_loc,
                     )
+                    fused_q = None
+                    if (
+                        capture_mode.is_capture_mode
+                        and self.fa_impl_ver == 3
+                        and self.kv_cache_dtype == torch.float8_e4m3fn
+                        and not self.kv_cache_is_mxfp8
+                        and forward_batch.forward_mode.is_target_verify()
+                        and not layer.is_cross_attention
+                        and layer.head_dim <= 256
+                        and forward_batch.dcp_kv_mask is None
+                        and q_rope is None and k_rope is None
+                        and q_descale is None and k_descale is None and v_descale is None
+                        and k_scale is None and v_scale is None
+                    ):
+                        fused_q = self.token_to_kv_pool.try_set_kv_buffer_with_query(
+                            layer, write_loc, q, k, v
+                        )
+                    if fused_q is None:
+                        self.token_to_kv_pool.set_kv_buffer(
+                            layer, write_loc, k, v, k_scale, v_scale,
+                        )
+                    else:
+                        q = fused_q
 
         # Use precomputed metadata across all layers
         metadata = self.forward_metadata

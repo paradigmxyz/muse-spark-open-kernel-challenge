@@ -57,6 +57,7 @@ import copy
 import dataclasses
 import hashlib
 import logging
+import operator
 import re
 import sys
 import weakref
@@ -4133,6 +4134,29 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             f"ScheduleBatch(forward_mode={self.forward_mode.name if self.forward_mode else 'None'}, "
             f"#req={(len(self.reqs))})"
         )
+
+
+_SCHEDULE_BATCH_FIELD_NAMES = tuple(f.name for f in dataclasses.fields(ScheduleBatch))
+_SCHEDULE_BATCH_FIELD_GETTER = operator.itemgetter(*_SCHEDULE_BATCH_FIELD_NAMES)
+
+
+def schedule_batch_field_names(batch: ScheduleBatch):
+    if type(batch) is ScheduleBatch:
+        return _SCHEDULE_BATCH_FIELD_NAMES
+    return tuple(f.name for f in dataclasses.fields(batch))
+
+
+def schedule_batch_field_values(batch: ScheduleBatch, *, strict: bool = False):
+    """Snapshot field references, preserving attribute lookup for subclasses."""
+    if type(batch) is ScheduleBatch:
+        try:
+            return _SCHEDULE_BATCH_FIELD_GETTER(batch.__dict__)
+        except KeyError:
+            pass
+    names = schedule_batch_field_names(batch)
+    if strict:
+        return tuple(getattr(batch, name) for name in names)
+    return tuple(getattr(batch, name, None) for name in names)
 
 
 class NextBatchPlan(msgspec.Struct):
