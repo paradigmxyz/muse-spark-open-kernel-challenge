@@ -29,6 +29,7 @@ from sglang.kernels.ops.layernorm.muse_spark_rmsnorm_nvfp4_quant import (
 from sglang.kernels.ops.moe.muse_spark_post_expert_finalize_triton import (
     fused_post_expert_norm_weighted_sum,
 )
+from sglang.srt.layers import okc_moe
 from sglang.srt.layers.moe import MoeRunnerBackend, get_moe_runner_backend
 from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
 from sglang.srt.layers.muse_spark.muse_spark_nvfp4_moe import (
@@ -128,6 +129,7 @@ class MuseSpark1xFp4Experts(nn.Module):
             inplace=False,
         )
         self.dispatcher = _DirectDispatcher()
+        self.okc_bank = None
 
         capability = get_device_capability() if is_cuda() else None
         self.use_marlin = self.moe_runner_backend.is_marlin()
@@ -538,6 +540,11 @@ class MuseSpark1xFp4Experts(nn.Module):
             )
         if pre_expert_norm is not None:
             hidden_states = pre_expert_norm(hidden_states)
+        # The bank returns the local expert result; the outer model still owns all-reduce.
+        if self.okc_bank is not None:
+            output = okc_moe.forward(self, hidden_states, topk_scores, topk_ids, post_expert_norm)
+            if output is not None:
+                return output
         expert_outputs, local_topk_ids = self._marlin_expert_outputs(
             hidden_states, topk_scores, topk_ids
         )

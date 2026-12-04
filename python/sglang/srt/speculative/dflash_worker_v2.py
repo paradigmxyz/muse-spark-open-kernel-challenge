@@ -26,6 +26,7 @@ from sglang.srt.layers.logits_processor import (
     should_apply_lm_head_quant_method,
 )
 from sglang.srt.layers.logprob_processor import compute_spec_logprobs
+from sglang.srt.layers import okc_sp_symm
 from sglang.srt.lora.layers import unwrap_lora_layer
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.scheduler import GenerationBatchResult
@@ -47,6 +48,7 @@ from sglang.srt.model_executor.runner_utils.pool import (
 )
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import (
+    get_disagg,
     get_exec,
     get_parallel,
     get_schedule,
@@ -92,6 +94,9 @@ from sglang.srt.speculative.lilicorr_utils import (
     resolve_sampling_enabled,
     target_input_embeddings,
 )
+from sglang.srt.speculative import okc_fc_shard
+from sglang.srt.speculative.okc_fc_shard import FcShard, build_fc_shard
+from sglang.srt.speculative.okc_ngram import NgramDraftTail, build_ngram_draft_tail
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.speculative.spec_sampling_mask import (
     SpeculativeSamplingMaskCapture,
@@ -614,6 +619,9 @@ class DFlashWorkerV2(BaseSpecWorker):
         self._out_tokens_bufs: List[torch.Tensor] = []
         self._new_seq_lens_bufs: List[torch.Tensor] = []
         self._target_logits_processor = self._defer_target_verify_gather()
+        # Built in alloc_memory_pool: the req->token pool does not exist yet here.
+        self._ngram: Optional[NgramDraftTail] = None
+        self._fc_shard: Optional[FcShard] = None
 
     def _defer_target_verify_gather(self) -> Optional[LogitsProcessor]:
         processors = [
@@ -681,6 +689,55 @@ class DFlashWorkerV2(BaseSpecWorker):
                 ),
                 token_to_kv_pool_allocator=token_to_kv_pool_allocator,
             )
+        try:
+            # The builder catches every failure before its one collective; this only
+            # guards the steps after it, which run alike on every rank.
+            self._ngram = build_ngram_draft_tail(
+                req_to_token_pool=(
+                    req_to_token_pool
+                    if req_to_token_pool is not None
+                    else self.model_runner.req_to_token_pool
+                ),
+                block_size=int(self.block_size),
+                device=self.device,
+                tp_group=get_parallel().tp_group,
+                disagg_decode=get_disagg().disaggregation_mode == "decode",
+            )
+        except Exception as exc:
+            self._disable_ngram(where="build", exc=exc)
+        self._fc_shard = self._build_fc_shard()
+
+    def _build_fc_shard(self) -> Optional[FcShard]:
+        # The builder votes over every TP rank and never raises; this guards the argument reads.
+        try:
+            from sglang.srt.layers.layernorm_sp import layernorm_sp_enabled
+
+            return build_fc_shard(
+                draft_model=self.draft_model,
+                target_model=self.target_worker.model_runner.model,
+                project=self._project_context_rows,
+                sp_enabled=layernorm_sp_enabled(),
+                draft_tp_group_is_target=self.draft_parallel_layout.tp_group is None,
+                device=self.device,
+                tp_group=get_parallel().tp_group,
+            )
+        except Exception as exc:
+            logger.warning("OKC fc shard off after setup raised %s: %s", type(exc).__name__, str(exc)[-300:])
+            return None
+
+    def _project_context_rows(self, rows: torch.Tensor) -> torch.Tensor:
+        with draft_tp_context(self.draft_parallel_layout):
+            return self.draft_model.project_target_hidden(rows)
+
+    def _disable_ngram(self, *, where: str, exc: Exception) -> None:
+        # Deterministic failures hit every TP rank alike, so all ranks fall back together.
+        logger.warning(
+            "OKC n-gram off after %s raised %s: %s; keeping the DFlash tail from now on",
+            where,
+            type(exc).__name__,
+            str(exc)[-300:],
+        )
+        self._ngram = None
 
     def init_attention_backends(self):
         with (
@@ -1926,7 +1983,11 @@ class DFlashWorkerV2(BaseSpecWorker):
             torch.inference_mode(),
             draft_tp_context(self.draft_parallel_layout),
         ):
-            ctx_hidden = self.draft_model.project_target_hidden(target_hidden)
+            if self._fc_shard is not None and self._fc_shard.is_projected(target_hidden):
+                # The target's SP tail already projected and normed these rows.
+                ctx_hidden = target_hidden
+            else:
+                ctx_hidden = self.draft_model.project_target_hidden(target_hidden)
             if self.lilicorr is not None:
                 self._lilicorr_anchor = publish_anchor(
                     draft_sampler=self._draft_sampler,
@@ -2415,6 +2476,23 @@ class DFlashWorkerV2(BaseSpecWorker):
             # Avoid copying large hidden-state buffers to CPU in overlap scheduling.
             logits_output.hidden_states = None
 
+            if batch.forward_mode.is_extend():
+                try:
+                    okc_sp_symm.announce_first_prefill()
+                    okc_fc_shard.announce_first_prefill()
+                except Exception:
+                    pass
+            if self._ngram is not None and batch.forward_mode.is_extend():
+                try:
+                    self._ngram.seed(
+                        reqs=batch.reqs,
+                        prefix_lens=batch.prefix_lens,
+                        extend_lens=batch.extend_lens,
+                        bonus_tokens=next_token_ids,
+                    )
+                except Exception as exc:
+                    self._disable_ngram(where="seed", exc=exc)
+
             batch_output.next_draft_input = self._make_next_draft_input_prefill(
                 bonus_tokens=next_token_ids,
                 seq_lens=new_seq_lens,
@@ -2810,6 +2888,20 @@ class DFlashWorkerV2(BaseSpecWorker):
         draft_tokens = self._draft_block_tokens_buf[:bs]
         draft_tokens[:, 0].copy_(block_ids[:, 0])
         draft_tokens[:, 1:].copy_(draft_next)
+        # Replaces hit rows' tails before every candidate consumer below.
+        ngram_proposed = False
+        if self._ngram is not None:
+            try:
+                ngram_proposed = self._ngram.maybe_propose(
+                    draft_tokens=draft_tokens,
+                    req_pool_indices=batch.req_pool_indices,
+                    prefix_lens=prefix_lens,
+                    all_greedy=_is_all_greedy(batch.sampling_info),
+                    has_grammar=batch.has_grammar,
+                    has_selector_sample=self._selector_sample is not None,
+                )
+            except Exception as exc:
+                self._disable_ngram(where="maybe_propose", exc=exc)
 
         # Must stay ahead of the target verify launch below.
         grammar_tree = (
@@ -2919,6 +3011,14 @@ class DFlashWorkerV2(BaseSpecWorker):
             grammar_mask.apply(logits_output.next_token_logits)
 
         candidates = draft_tokens
+        if (
+            ngram_proposed
+            and self._ngram is not None
+            and self._ngram.stats
+            and target_predict is None
+        ):
+            # The greedy accept below takes this same argmax.
+            target_predict = torch.argmax(logits_output.next_token_logits, dim=-1)
         (
             accept_len,
             commit_lens,
@@ -2934,6 +3034,26 @@ class DFlashWorkerV2(BaseSpecWorker):
             bs=bs,
             target_predict=target_predict,
         )
+        if self._ngram is not None:
+            try:
+                self._ngram.append(
+                    req_pool_indices=batch.req_pool_indices,
+                    prefix_lens=prefix_lens,
+                    out_tokens=out_tokens,
+                    commit_lens=commit_lens,
+                )
+                if ngram_proposed and self._ngram.stats:
+                    self._ngram.record_stats(
+                        draft_tokens=draft_tokens,
+                        accept_lens=accept_len,
+                        target_predict=(
+                            None
+                            if target_predict is None
+                            else target_predict.view(bs, block_size)
+                        ),
+                    )
+            except Exception as exc:
+                self._disable_ngram(where="append", exc=exc)
 
         sampling_mask_capture = SpeculativeSamplingMaskCapture.from_logits(
             sampling_info,
