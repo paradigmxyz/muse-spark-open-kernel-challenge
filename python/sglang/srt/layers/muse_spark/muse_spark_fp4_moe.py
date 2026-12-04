@@ -646,6 +646,15 @@ class MuseSpark1xFp4Experts(nn.Module):
         ar_workspace: FinalizePushWorkspace | None = None,
     ) -> torch.Tensor:
         if self.use_marlin:
+            if getattr(self, "_muse_w4a16_state", None) is not None:
+                from sglang.srt.layers.muse_spark.muse_w4a16_adapter import run
+
+                if ar_workspace is not None:
+                    raise RuntimeError("W4A16 uses the separate expert all-reduce")
+                return run(
+                    self, hidden_states, topk_scores, topk_ids,
+                    post_expert_norm, pre_expert_norm,
+                )
             return self._forward_marlin(
                 hidden_states,
                 topk_scores,

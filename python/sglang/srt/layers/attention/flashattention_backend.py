@@ -51,7 +51,7 @@ from sglang.srt.speculative.ragged_verify import build_ragged_target_verify_geom
 from sglang.srt.speculative.spec_info import SpecInput, SpeculativeAlgorithm
 from sglang.srt.speculative.spec_utils import resolve_num_tokens_per_req
 from sglang.srt.utils import get_compiler_backend
-from sglang.srt.utils.common import get_device_capability
+from sglang.srt.utils.common import get_device_capability, is_cuda
 
 if TYPE_CHECKING:
     from sglang.srt.mem_cache.kv_loc_plan import KVLocPlan
@@ -463,23 +463,34 @@ class FlashAttentionBackend(AttentionBackend):
         k_sf, v_sf = self.token_to_kv_pool.get_kv_scale_buffer(layer.layer_id)
         return {"sfq": q_descale, "sfk": k_sf, "sfv": v_sf}
 
-    def _capture_unified_verify_metadata(self, forward_batch: ForwardBatch) -> bool:
+    def _capture_verify_metadata(self, forward_batch: ForwardBatch) -> bool:
         # Fixed-width verify uses only capture-stable request/length buffers.
         # Ragged layouts and encoder offsets still use their eager builders.
+        if (
+            not forward_batch.forward_mode.is_target_verify()
+            or self.topk > 1
+            or forward_batch.encoder_lens is not None
+            or getattr(forward_batch.spec_info, "ragged_verify_layout", None)
+            is not None
+        ):
+            return False
+        translator = self.kv_index_translator
+        if translator.reads_are_translated:
+            return self.fa_impl_ver == 4
         return (
-            forward_batch.forward_mode.is_target_verify()
-            and self.fa_impl_ver == 4
-            and self.kv_index_translator.reads_are_translated
-            and self.topk <= 1
-            and forward_batch.encoder_lens is None
-            and getattr(forward_batch.spec_info, "ragged_verify_layout", None) is None
+            getattr(forward_batch, "_in_graph_metadata_owner", None) is self
+            and type(self) is FlashAttentionBackend
+            and is_cuda()
+            and self._kv_shard_pool is None
+            and self._can_capture_untranslated_page_metadata()
         )
 
     def init_forward_metadata_in_graph(self, forward_batch: ForwardBatch) -> None:
-        if self._capture_unified_verify_metadata(forward_batch):
+        if self._capture_verify_metadata(forward_batch):
             metadata = self.target_verify_metadata[forward_batch.batch_size]
             translator = self.kv_index_translator
-            swa = translator.space(IdSpaceKind.SLIDING_WINDOW)
+            translated = translator.reads_are_translated
+            swa = translator.space(IdSpaceKind.SLIDING_WINDOW) if translated else None
             normal_decode_set_metadata(
                 metadata.cache_seqlens_int32,
                 metadata.cu_seqlens_k,
@@ -491,9 +502,14 @@ class FlashAttentionBackend(AttentionBackend):
                 self.speculative_num_draft_tokens,
                 self.page_size,
                 metadata.swa_page_table,
-                full_v2p=translator.space(IdSpaceKind.FULL).read_v2p,
+                full_to_swa_index_mapping=(
+                    None if translated else self._in_graph_full_to_swa_index_mapping()
+                ),
+                full_v2p=(
+                    translator.space(IdSpaceKind.FULL).read_v2p if translated else None
+                ),
                 swa_v2p=None if swa is None else swa.read_v2p,
-                zero_tail=True,
+                zero_tail=translated,
             )
             return
         # Single-CG has no Python between steps, so one capturable kernel updates
@@ -551,13 +567,12 @@ class FlashAttentionBackend(AttentionBackend):
         return self.token_to_kv_pool.full_to_swa_index_mapping
 
     def draft_extend_metadata_captured_in_graph(self) -> bool:
-        # A translating backend rebuilds out of graph: the captured gather
-        # would bake raw req_to_token (virtual) ids into the page table.
-        if self.kv_index_translator.is_translating:
-            return False
-        return (
+        return self._can_capture_untranslated_page_metadata()
+
+    def _can_capture_untranslated_page_metadata(self) -> bool:
+        return not self.kv_index_translator.is_translating and (
             not self.use_sliding_window_kv_pool
-            or self.token_to_kv_pool.full_to_swa_index_mapping is not None
+            or self._in_graph_full_to_swa_index_mapping() is not None
         )
 
     def init_forward_metadata_out_graph(
@@ -626,7 +641,7 @@ class FlashAttentionBackend(AttentionBackend):
             else:
                 self.cuda_graph_swa_out_cache_loc[:n].copy_(swa_out_cache_loc)
 
-        if self._capture_unified_verify_metadata(forward_batch):
+        if self._capture_verify_metadata(forward_batch):
             if in_capture:
                 self._bind_metadata_buffers(
                     bs,
