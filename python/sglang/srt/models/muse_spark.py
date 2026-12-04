@@ -22,6 +22,7 @@ from torch import nn
 from sglang.kernels.ops.attention.muse_spark_qk_norm_rope_store import FusedQKNorm
 from sglang.kernels.ops.communication.muse_spark_all_gather import (
     gemm_ag_supported,
+    large_projection_gather_supported,
 )
 from sglang.kernels.ops.communication.muse_spark_all_gather_norm_residual import (
     all_gather_norm_residual,
@@ -547,7 +548,7 @@ class MuseSpark1xMoE(nn.Module):
             self.pre_expert_proj is not None
             and self.tp_size in (4, 8)
             and torch.cuda.is_available()
-            and torch.cuda.get_device_capability() == (10, 3)
+            and large_projection_gather_supported(torch.device("cuda"))
         ):
             ca_comm = get_parallel().tp_group.ca_comm
             reserve_projection_workspace(
@@ -808,11 +809,8 @@ class MuseSpark1xMoE(nn.Module):
             expert_input, _ = self.pre_expert_proj(hidden_states)
         else:
             comm = get_parallel().tp_group.ca_comm if self.tp_size > 1 else None
-            if (
-                self.tp_size in (4, 8)
-                and not sp_active
-                and torch.cuda.get_device_capability(hidden_states.device) == (10, 3)
-                and gemm_ag_supported(comm, hidden_states, self.pre_expert_proj.weight)
+            if not sp_active and gemm_ag_supported(
+                comm, hidden_states, self.pre_expert_proj.weight
             ):
                 expert_input = gemm_ag(comm, hidden_states, self.pre_expert_proj.weight)
             else:

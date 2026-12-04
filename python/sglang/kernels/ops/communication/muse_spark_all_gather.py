@@ -33,6 +33,13 @@ if TYPE_CHECKING:
 SMALL_PROJECTION_MAX_TOKENS = 8
 MAX_TOKENS = 512
 _VEC = 8
+# Devices where the sharded GEMM plus gather beats the replicated GEMM above
+# SMALL_PROJECTION_MAX_TOKENS; measured end to end on B300 and H200 (TP8).
+LARGE_PROJECTION_CAPABILITIES = ((9, 0), (10, 3))
+
+
+def large_projection_gather_supported(device: torch.device) -> bool:
+    return torch.cuda.get_device_capability(device) in LARGE_PROJECTION_CAPABILITIES
 
 
 @cache_once
@@ -72,7 +79,7 @@ def gemm_ag_supported(
             or (
                 comm.world_size in (4, 8)
                 and n in (4096, 8192)
-                and torch.cuda.get_device_capability(x.device) == (10, 3)
+                and large_projection_gather_supported(x.device)
             )
         )
         and weight.shape[1] == k
