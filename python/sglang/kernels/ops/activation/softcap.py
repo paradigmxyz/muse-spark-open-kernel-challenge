@@ -101,6 +101,7 @@ def _gathered_softcap_logits_kernel(
     output_row_stride,
     softcapping_value,
     BLOCK_SIZE: tl.constexpr,
+    APPLY_SOFTCAP: tl.constexpr = True,
 ):
     row = tl.program_id(1).to(tl.int64)
     cols = tl.program_id(0).to(tl.int64) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
@@ -113,9 +114,10 @@ def _gathered_softcap_logits_kernel(
         - shard * shard_width,
         mask=mask,
     )
-    x = x / softcapping_value
-    x = libdevice.tanh(x)
-    x = x * softcapping_value
+    if APPLY_SOFTCAP:
+        x = x / softcapping_value
+        x = libdevice.tanh(x)
+        x = x * softcapping_value
     tl.store(output_ptr + row * output_row_stride + cols, x, mask=mask)
 
 
@@ -135,7 +137,103 @@ def gathered_softcap_logits(gathered, final_logit_softcapping, output):
         shard_width,
         vocab_size,
         output.stride(0),
-        final_logit_softcapping,
+        float(final_logit_softcapping) if final_logit_softcapping is not None else 1.0,
         BLOCK_SIZE=BLOCK_SIZE,
+        APPLY_SOFTCAP=final_logit_softcapping is not None,
     )
     return output
+
+
+def gathered_copy_logits(gathered, output):
+    """Transpose rank-major all-gathered logits ``[world, tokens, shard]`` into
+    vocab-major ``output[tokens, :vocab]`` when softcap was applied per shard."""
+    return gathered_softcap_logits(gathered, None, output)
+
+
+@triton.jit
+def _softcap_temp_scale_shard_kernel(
+    logits_ptr,
+    temp_ptr,
+    out_ptr,
+    logits_row_stride,
+    out_row_stride,
+    temp_stride,
+    rows_per_request,
+    valid_width,
+    out_width,
+    softcapping_value,
+    APPLY_SOFTCAP: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+):
+    row = tl.program_id(1).to(tl.int64)
+    cols = tl.program_id(0).to(tl.int64) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    out_mask = cols < out_width
+    valid_mask = cols < valid_width
+    temp = tl.load(temp_ptr + (row // rows_per_request) * temp_stride).to(tl.float32)
+    x = tl.load(
+        logits_ptr + row * logits_row_stride + cols, mask=valid_mask, other=0.0
+    ).to(tl.float32)
+    if APPLY_SOFTCAP:
+        x = x / softcapping_value
+        x = libdevice.tanh(x)
+        x = x * softcapping_value
+    x = tl.where(valid_mask, x / temp, -float("inf"))
+    tl.store(out_ptr + row * out_row_stride + cols, x, mask=out_mask)
+
+
+def softcap_temp_scale_shard(
+    logits: torch.Tensor,
+    temperatures: torch.Tensor,
+    rows_per_request: int,
+    valid_width: int,
+    final_logit_softcapping,
+    min_width: int = 1,
+) -> torch.Tensor:
+    """Apply optional softcap, temperature scaling, and ``col >= valid_width`` masking
+    to a ``[num_tokens, shard_width]`` vocab shard (in-place when ``shard_width >= min_width``)."""
+    num_tokens, shard_width = logits.shape
+    out_width = max(shard_width, int(min_width))
+    valid_width = max(0, min(int(valid_width), shard_width))
+    if not logits.is_cuda:
+        bs = num_tokens // rows_per_request
+        temps = torch.repeat_interleave(
+            temperatures.reshape(bs).to(torch.float32), rows_per_request, dim=0
+        )[:, None]
+        out = torch.full(
+            (num_tokens, out_width),
+            float("-inf"),
+            dtype=torch.float32,
+            device=logits.device,
+        )
+        if valid_width > 0:
+            sub = logits[:, :valid_width].to(torch.float32)
+            if final_logit_softcapping is not None:
+                s = float(final_logit_softcapping)
+                sub = torch.tanh(sub / s) * s
+            out[:, :valid_width] = sub / temps
+        return out
+
+    if out_width == shard_width and logits.dtype == torch.float32 and logits.stride(1) == 1:
+        out = logits
+    else:
+        out = torch.empty((num_tokens, out_width), dtype=torch.float32, device=logits.device)
+    if num_tokens == 0 or out_width == 0:
+        return out
+    temps_1d = temperatures.reshape(num_tokens // rows_per_request)
+    BLOCK_SIZE = 1024
+    grid = (triton.cdiv(out_width, BLOCK_SIZE), num_tokens)
+    _softcap_temp_scale_shard_kernel[grid](
+        logits,
+        temps_1d,
+        out,
+        logits.stride(0),
+        out.stride(0),
+        temps_1d.stride(0),
+        int(rows_per_request),
+        valid_width,
+        out_width,
+        float(final_logit_softcapping) if final_logit_softcapping is not None else 1.0,
+        APPLY_SOFTCAP=final_logit_softcapping is not None,
+        BLOCK_SIZE=BLOCK_SIZE,
+    )
+    return out

@@ -1199,7 +1199,8 @@ class KVCacheConfigurator:
         region_kv_dtype = self.kv_cache_dtype
         draft_kv_cache_dtype = get_spec().speculative_draft_kv_cache_dtype
         if draft_kv_cache_dtype not in (None, "auto") or (
-            self.spec_algorithm.is_dflash_family() and draft_backend == "fa4"
+            self.spec_algorithm.is_dflash_family()
+            and draft_backend in ("fa4", "fa3")
         ):
             from sglang.srt.mem_cache.kv_cache_dtype import (
                 allow_target_draft_different_cache_dtype,

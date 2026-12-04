@@ -216,13 +216,18 @@ def _fused_decode_metadata_kernel(
     full_v2p_stride_0,
     swa_v2p,
     swa_v2p_stride_0,
+    out_cache_loc,
+    swa_out_cache_loc,
     B,
     max_seq_pages,
+    tokens_per_req,
     PAGE_SIZE: tl.constexpr,
     SEQ_LEN_DELTA: tl.constexpr,
     BLOCK_COLS: tl.constexpr,
     SKIP_PAGE_TABLE: tl.constexpr,
     ZERO_TAIL: tl.constexpr,
+    HAS_SWA_OUT_LOC: tl.constexpr,
+    OUT_BLOCK: tl.constexpr,
 ):
     pid_b = tl.program_id(0)
     pid_c = tl.program_id(1)
@@ -237,6 +242,20 @@ def _fused_decode_metadata_kernel(
             tl.store(cu_seqlens_k + idx * cu_seqlens_k_stride_0, acc)
             acc += val
         tl.store(cu_seqlens_k + B * cu_seqlens_k_stride_0, acc)
+
+    if HAS_SWA_OUT_LOC:
+        if pid_c == 0:
+            tok_idx = tl.arange(0, OUT_BLOCK)
+            tok_mask = tok_idx < tokens_per_req
+            tok_offsets = pid_b * tokens_per_req + tok_idx
+            full_locs = tl.load(out_cache_loc + tok_offsets, mask=tok_mask, other=0)
+            swa_locs = tl.load(
+                full_to_swa_index_mapping
+                + tl.maximum(full_locs, 0) * full_to_swa_mapping_stride_0,
+                mask=tok_mask,
+                other=0,
+            )
+            tl.store(swa_out_cache_loc + tok_offsets, swa_locs, mask=tok_mask)
 
     if SKIP_PAGE_TABLE:
         return
@@ -518,6 +537,8 @@ def normal_decode_set_metadata(
     full_v2p: Optional[torch.Tensor] = None,
     swa_v2p: Optional[torch.Tensor] = None,
     zero_tail: bool = False,
+    out_cache_loc: Optional[torch.Tensor] = None,
+    swa_out_cache_loc: Optional[torch.Tensor] = None,
 ):
     """Fill sequence lengths, their prefix sum and page tables in one launch.
 
@@ -542,6 +563,21 @@ def normal_decode_set_metadata(
         )
 
     batch_size = cache_seqlens_int32.shape[0]
+    has_swa_out_loc = (
+        swa_out_cache_loc is not None
+        and out_cache_loc is not None
+        and full_to_swa_index_mapping is not None
+    )
+    if has_swa_out_loc:
+        num_out_tokens = out_cache_loc.shape[0]
+        assert swa_out_cache_loc.shape[0] == num_out_tokens
+        assert num_out_tokens > 0 and num_out_tokens % batch_size == 0
+        tokens_per_req = num_out_tokens // batch_size
+        out_block = triton.next_power_of_2(tokens_per_req)
+    else:
+        tokens_per_req = 0
+        out_block = 1
+
     # Lengths-only/unmapped token gathers use 256 columns, other gathers 128.
     block_cols = (
         256
@@ -550,7 +586,7 @@ def normal_decode_set_metadata(
         else 128
     )
     grid = (
-        (1, 1)
+        (batch_size if has_swa_out_loc else 1, 1)
         if skip_page_table or max_seq_pages == 0
         else (batch_size, triton.cdiv(max_seq_pages, block_cols))
     )
@@ -580,13 +616,18 @@ def normal_decode_set_metadata(
         full_v2p.stride(0) if full_v2p is not None else 0,
         swa_v2p,
         swa_v2p.stride(0) if swa_v2p is not None else 0,
+        out_cache_loc if has_swa_out_loc else None,
+        swa_out_cache_loc if has_swa_out_loc else None,
         batch_size,
         max_seq_pages,
+        tokens_per_req,
         PAGE_SIZE=page_size,
         SEQ_LEN_DELTA=seq_len_delta,
         BLOCK_COLS=block_cols,
         SKIP_PAGE_TABLE=skip_page_table,
         ZERO_TAIL=zero_tail,
+        HAS_SWA_OUT_LOC=has_swa_out_loc,
+        OUT_BLOCK=out_block,
         num_warps=block_cols // 32,
         num_stages=3,
     )

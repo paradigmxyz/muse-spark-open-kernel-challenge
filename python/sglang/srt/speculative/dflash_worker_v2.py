@@ -16,6 +16,7 @@ from sglang.kernels.ops.speculative.dflash import (
 )
 from sglang.kernels.ops.speculative.dspark.dspark_accept import (
     accept_sampling,
+    accept_sampling_sparse,
 )
 from sglang.srt.configs.hybrid_arch import mambaish_config
 from sglang.srt.environ import envs
@@ -31,7 +32,7 @@ from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.scheduler import GenerationBatchResult
 from sglang.srt.managers.tp_worker import TpModelWorker
 from sglang.srt.mem_cache.kv_loc_plan import KVLocPlan
-from sglang.srt.mem_cache.memory_pool import KVWriteLoc
+from sglang.srt.mem_cache.memory_pool import KVWriteLoc, MHATokenToKVPool
 from sglang.srt.model_executor.cuda_graph_config import Backend
 from sglang.srt.model_executor.forward_batch_info import (
     CaptureHiddenMode,
@@ -63,6 +64,7 @@ from sglang.srt.speculative.dflash_utils import (
     _get_or_create_chain_verify_buffers,
     apply_dflash_simulated_acceptance,
     apply_dflash_verify_logits_adjustments,
+    build_speculative_verify_sparse_topk_probs,
     can_dflash_use_fused_qkv_proj,
     compute_dflash_sampling_correct_drafts_and_bonus,
     is_dense_head_weight,
@@ -265,6 +267,9 @@ class _SelectorDraftSampler:
         self.sampling_enabled = sampling_enabled
         max_bs, gamma, top_k = int(max_bs), self.block_size - 1, self.selector.top_k
         self.out = torch.empty((max_bs * gamma,), dtype=torch.int64, device=device)
+        self.full_out = torch.empty(
+            (max_bs, self.block_size), dtype=torch.int64, device=device
+        )
         # Written by the host before replay, or read after it; the addresses are
         # baked into the captured graph.
         self.temperatures = torch.ones((max_bs,), dtype=torch.float32, device=device)
@@ -309,6 +314,8 @@ class _SelectorDraftSampler:
             greedy_mask=self.greedy_mask[:bs],
         )
         self.out[: tokens.numel()].copy_(tokens.reshape(-1))
+        self.full_out[:bs, 0].copy_(block_ids[:, 0])
+        self.full_out[:bs, 1:].copy_(tokens)
         self.candidate_out[:bs].copy_(candidate_ids)
         self.q_out[:bs].copy_(q_rows)
 
@@ -646,6 +653,58 @@ class DFlashWorkerV2(BaseSpecWorker):
             and sampling_info.sampling_mask_batch_indices is None
         )
 
+    @staticmethod
+    def _extract_sparse_max_top_k(sampling_info, draft_input, vocab_size: int) -> Optional[int]:
+        if (
+            sampling_info is None
+            or sampling_info.is_all_greedy
+            or not getattr(sampling_info, "need_top_k_sampling", False)
+            or getattr(sampling_info, "need_min_p_sampling", False)
+        ):
+            return None
+        dk = getattr(draft_input, "max_top_k", None)
+        if hasattr(sampling_info, "max_top_k"):
+            smk = sampling_info.max_top_k
+            if smk is None:
+                return None
+            max_k = int(smk)
+            if dk is not None and 0 < int(dk) < max_k:
+                max_k = int(dk)
+        elif dk is not None:
+            max_k = int(dk)
+        else:
+            return None
+        if 0 < max_k <= 256 and max_k < vocab_size:
+            return max_k
+        return None
+
+    def _resolve_verify_sparse_top_k(
+        self, batch: ScheduleBatch, sampling_info, draft_input, vocab_size: int
+    ) -> Optional[int]:
+        if (
+            self._selector_sample is None
+            or batch.has_grammar
+            or batch.return_logprob
+        ):
+            return None
+        max_k = self._extract_sparse_max_top_k(sampling_info, draft_input, vocab_size)
+        if max_k is None:
+            return None
+        selector_candidate_ids, _ = self._selector_sample
+        if int(selector_candidate_ids.shape[-1]) > 256:
+            return None
+        penalizer = sampling_info.penalizer_orchestrator
+        if (
+            sampling_info.has_custom_logit_processor
+            or getattr(sampling_info, "acc_linear_penalties", None) is not None
+            or (penalizer is not None and penalizer.is_required)
+            or getattr(sampling_info, "grammar_mask", None) is not None
+            or getattr(sampling_info, "logit_bias", None) is not None
+            or sampling_info.sampling_mask_batch_indices is not None
+        ):
+            return None
+        return max_k
+
     @property
     def draft_worker(self):
         # DFLASH drives the draft model through a plain TpModelWorker: the
@@ -697,6 +756,7 @@ class DFlashWorkerV2(BaseSpecWorker):
 
     def init_cuda_graphs(self):
         target_dp_enabled = get_parallel().attn_dp_enabled
+        target_tp_size = get_parallel().tp_size
         with (
             draft_pp_context(),
             draft_tp_context(self.draft_parallel_layout),
@@ -739,6 +799,20 @@ class DFlashWorkerV2(BaseSpecWorker):
                         available_mem,
                     )
             if capture_decode_cuda_graph:
+                if (
+                    self.draft_model.embed_tokens is None
+                    and self._full_embed_gpu is None
+                    and self.model_runner.lora_manager is None
+                    and get_parallel().tp_size == target_tp_size
+                ):
+                    embed_mod = unwrap_lora_layer(
+                        _resolve_dflash_embedding_module(
+                            self.draft_model, self._target_worker.model_runner.model
+                        )
+                    )
+                    self.draft_model.attach_shared_embed(
+                        embed_mod, self._noise_embed_scale
+                    )
                 # Must run before capture so the draft graph folds the head in.
                 self._draft_sampler = self._maybe_build_draft_sampler()
                 if self._draft_sampler is not None:
@@ -1521,16 +1595,73 @@ class DFlashWorkerV2(BaseSpecWorker):
         self,
         *,
         candidates: torch.Tensor,
-        next_token_logits: torch.Tensor,
+        next_token_logits: Optional[torch.Tensor],
         candidate_ids: torch.Tensor,
         q_rows: torch.Tensor,
         sampling_info,
         draft_input,
+        target_topk: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+        vocab_size: Optional[int] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
-        """Scatter the selector's sparse q into a dense one for DSpark's kernel."""
+        """Verify selector proposals on sparse top-k support when eligible, with dense fallback."""
         bs, block = candidates.shape
         gamma = block - 1
+        if target_topk is not None:
+            assert vocab_size is not None
+            topk_logits, topk_indices = target_topk
+            topk_probs, topk_ids = build_speculative_verify_sparse_topk_probs(
+                sampling_info=sampling_info,
+                draft_token_num=block,
+                bs=bs,
+                max_top_k=int(topk_logits.shape[-1]),
+                uniform_top_k_value=draft_input.uniform_top_k_value,
+                topk_logits=topk_logits,
+                topk_indices=topk_indices,
+                vocab_size=int(vocab_size),
+            )
+            accept_len, bonus, _ = accept_sampling_sparse(
+                candidates=candidates,
+                target_topk_probs=topk_probs,
+                target_topk_ids=topk_ids,
+                draft_cand_ids=candidate_ids,
+                draft_q_rows=q_rows,
+                vocab_size=int(vocab_size),
+                gamma=gamma,
+                cutoff_verify_lens=None,
+                block_verification=self._block_verification,
+            )
+            return accept_len, bonus
+
+        assert next_token_logits is not None
         vocab = int(next_token_logits.shape[-1])
+        sparse_k = (
+            self._extract_sparse_max_top_k(sampling_info, draft_input, vocab)
+            if int(candidate_ids.shape[-1]) <= 256
+            else None
+        )
+        if sparse_k is not None:
+            topk_probs, topk_ids = build_speculative_verify_sparse_topk_probs(
+                sampling_info=sampling_info,
+                draft_token_num=block,
+                bs=bs,
+                max_top_k=sparse_k,
+                uniform_top_k_value=draft_input.uniform_top_k_value,
+                next_token_logits=next_token_logits,
+                vocab_size=vocab,
+            )
+            accept_len, bonus, _ = accept_sampling_sparse(
+                candidates=candidates,
+                target_topk_probs=topk_probs,
+                target_topk_ids=topk_ids,
+                draft_cand_ids=candidate_ids,
+                draft_q_rows=q_rows,
+                vocab_size=vocab,
+                gamma=gamma,
+                cutoff_verify_lens=None,
+                block_verification=self._block_verification,
+            )
+            return accept_len, bonus
+
         # A fresh dense q would zero the whole vocabulary to carry top_k per row.
         buffer = self._draft_probs_buf
         if buffer is None or buffer.shape[0] < bs or buffer.shape[1:] != (gamma, vocab):
@@ -2050,6 +2181,51 @@ class DFlashWorkerV2(BaseSpecWorker):
         if self._fused_kv_helper is None:
             raise RuntimeError("DFLASH fused KV helper is not initialized.")
 
+        if (
+            type(token_to_kv_pool) is MHATokenToKVPool
+            and not getattr(token_to_kv_pool, "use_hnd", False)
+            and getattr(token_to_kv_pool, "layer_transfer_counter", None) is None
+        ):
+            pool_dtype = token_to_kv_pool.dtype
+            start_layer = int(getattr(token_to_kv_pool, "start_layer", 0))
+            k_bufs = []
+            v_bufs = []
+            unscaled_pool = pool_dtype in (torch.bfloat16, torch.float16)
+            for layer in self.draft_model.layers:
+                attn_mod = layer.self_attn.attn
+                if not unscaled_pool and (
+                    attn_mod.k_scale is not None or attn_mod.v_scale is not None
+                ):
+                    k_bufs = []
+                    break
+                idx = attn_mod.layer_id - start_layer
+                kb = token_to_kv_pool.k_buffer[idx]
+                vb = token_to_kv_pool.v_buffer[idx]
+                if kb.dtype != pool_dtype and kb.element_size() == pool_dtype.itemsize:
+                    kb = kb.view(pool_dtype)
+                if vb.dtype != pool_dtype and vb.element_size() == pool_dtype.itemsize:
+                    vb = vb.view(pool_dtype)
+                k_bufs.append(kb)
+                v_bufs.append(vb)
+            use_prefix_valid = ctx_cache_loc_2d is not None and commit_lens is not None
+            if k_bufs and self._fused_kv_helper.materialize_into_pool(
+                ctx_hidden=ctx_hidden,
+                positions=ctx_positions,
+                locs=(
+                    ctx_cache_loc_2d.reshape(-1)
+                    if use_prefix_valid
+                    else ctx_cache_loc
+                ),
+                k_buffers=k_bufs,
+                v_buffers=v_bufs,
+                pool_dtype=pool_dtype,
+                commit_lens=commit_lens if use_prefix_valid else None,
+                locs_row_width=(
+                    int(ctx_cache_loc_2d.shape[1]) if use_prefix_valid else None
+                ),
+            ):
+                return
+
         def _write_layer_kv(
             layer_idx: int,
             cache_k: torch.Tensor,
@@ -2188,12 +2364,14 @@ class DFlashWorkerV2(BaseSpecWorker):
         self,
         *,
         candidates: torch.Tensor,
-        next_token_logits: torch.Tensor,
+        next_token_logits: Optional[torch.Tensor],
         sampling_info,
         draft_input,
         prefix_lens: torch.Tensor,
         bs: int,
         target_predict: Optional[torch.Tensor] = None,
+        target_topk: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+        vocab_size: Optional[int] = None,
     ):
         new_seq_lens = None
         if self._selector_sample is not None:
@@ -2205,10 +2383,31 @@ class DFlashWorkerV2(BaseSpecWorker):
                 q_rows=selector_q_rows,
                 sampling_info=sampling_info,
                 draft_input=draft_input,
+                target_topk=target_topk,
+                vocab_size=vocab_size,
             )
-            self._tp_sync.sync(SpecTpSyncSite.DFLASH_SELECTOR, accept_len)
-            self._tp_sync.sync(SpecTpSyncSite.DFLASH_SELECTOR, bonus)
-            out_tokens, commit_lens = _commit_accept(candidates, accept_len, bonus)
+            (
+                _,
+                commit_lens_buf,
+                _,
+                out_tokens_buf,
+                new_seq_lens_buf,
+            ) = self._next_accept_bonus_buffers(bs)
+            if self._tp_sync.sync_and_commit_accept(
+                SpecTpSyncSite.DFLASH_SELECTOR,
+                accept_len,
+                bonus,
+                candidates,
+                prefix_lens,
+                commit_lens_buf,
+                out_tokens_buf,
+                new_seq_lens_buf,
+            ):
+                out_tokens = out_tokens_buf
+                commit_lens = commit_lens_buf
+                new_seq_lens = new_seq_lens_buf
+            else:
+                out_tokens, commit_lens = _commit_accept(candidates, accept_len, bonus)
         elif target_predict is None and (
             not _is_all_greedy(sampling_info) and is_dflash_sampling_verify_available()
         ):
@@ -2219,9 +2418,28 @@ class DFlashWorkerV2(BaseSpecWorker):
                 max_top_k=draft_input.max_top_k,
                 uniform_top_k_value=draft_input.uniform_top_k_value,
             )
-            self._tp_sync.sync(SpecTpSyncSite.DFLASH_ACCEPT_SAMPLE, accept_len)
-            self._tp_sync.sync(SpecTpSyncSite.DFLASH_ACCEPT_SAMPLE, bonus)
-            out_tokens, commit_lens = _commit_accept(candidates, accept_len, bonus)
+            (
+                _,
+                commit_lens_buf,
+                _,
+                out_tokens_buf,
+                new_seq_lens_buf,
+            ) = self._next_accept_bonus_buffers(bs)
+            if self._tp_sync.sync_and_commit_accept(
+                SpecTpSyncSite.DFLASH_ACCEPT_SAMPLE,
+                accept_len,
+                bonus,
+                candidates,
+                prefix_lens,
+                commit_lens_buf,
+                out_tokens_buf,
+                new_seq_lens_buf,
+            ):
+                out_tokens = out_tokens_buf
+                commit_lens = commit_lens_buf
+                new_seq_lens = new_seq_lens_buf
+            else:
+                out_tokens, commit_lens = _commit_accept(candidates, accept_len, bonus)
         else:
             if target_predict is None:
                 target_predict = torch.argmax(next_token_logits, dim=-1)
@@ -2569,17 +2787,20 @@ class DFlashWorkerV2(BaseSpecWorker):
             )
             verify_out_cache_loc_2d.copy_(verify_out_cache_loc.view(bs, block_size))
 
-        if self._full_embed_gpu is not None:
-            # A borrowed embedding may use target-wide collectives, while
-            # other DP replicas are idle or looking up different token IDs.
-            noise_embedding = torch.nn.functional.embedding(
-                block_ids, self._full_embed_gpu
-            )
+        if hasattr(self.draft_model, "forward_embed"):
+            input_embeds = None
         else:
-            noise_embedding = embed_module(block_ids)
-        if self._noise_embed_scale != 1.0:
-            noise_embedding = noise_embedding * self._noise_embed_scale
-        input_embeds = noise_embedding.view(-1, noise_embedding.shape[-1])
+            if self._full_embed_gpu is not None:
+                # A borrowed embedding may use target-wide collectives, while
+                # other DP replicas are idle or looking up different token IDs.
+                noise_embedding = torch.nn.functional.embedding(
+                    block_ids, self._full_embed_gpu
+                )
+            else:
+                noise_embedding = embed_module(block_ids)
+            if self._noise_embed_scale != 1.0:
+                noise_embedding = noise_embedding * self._noise_embed_scale
+            input_embeds = noise_embedding.view(-1, noise_embedding.shape[-1])
 
         positions = positions_2d.reshape(-1)
         verify_out_cache_loc = verify_out_cache_loc_2d.reshape(-1)
@@ -2688,6 +2909,7 @@ class DFlashWorkerV2(BaseSpecWorker):
             draft_out = self.draft_model_runner.forward(forward_batch)
         draft_logits_output = draft_out.logits_output
 
+        draft_tokens = None
         if (
             self._is_domino
             and self._draft_sampler is not None
@@ -2730,9 +2952,13 @@ class DFlashWorkerV2(BaseSpecWorker):
                 in_cuda_graph=False,
             )
         elif self._draft_sampler is not None and draft_out.can_run_graph:
-            draft_next = self._draft_sampler.out[
-                : bs * (int(self.block_size) - 1)
-            ].view(bs, int(self.block_size) - 1)
+            if getattr(self._draft_sampler, "full_out", None) is not None:
+                draft_tokens = self._draft_sampler.full_out[:bs]
+                draft_next = None
+            else:
+                draft_next = self._draft_sampler.out[
+                    : bs * (int(self.block_size) - 1)
+                ].view(bs, int(self.block_size) - 1)
             if (
                 self.selector is not None
                 and not _is_all_greedy(batch.sampling_info)
@@ -2807,9 +3033,10 @@ class DFlashWorkerV2(BaseSpecWorker):
                     lm_head=lm_head,
                 ).view(bs, int(self.block_size) - 1)
 
-        draft_tokens = self._draft_block_tokens_buf[:bs]
-        draft_tokens[:, 0].copy_(block_ids[:, 0])
-        draft_tokens[:, 1:].copy_(draft_next)
+        if draft_tokens is None:
+            draft_tokens = self._draft_block_tokens_buf[:bs]
+            draft_tokens[:, 0].copy_(block_ids[:, 0])
+            draft_tokens[:, 1:].copy_(draft_next)
 
         # Must stay ahead of the target verify launch below.
         grammar_tree = (
@@ -2883,6 +3110,8 @@ class DFlashWorkerV2(BaseSpecWorker):
         logits_output = target_out.logits_output
         can_run_cuda_graph = target_out.can_run_cuda_graph
         target_predict = None
+        target_topk = None
+        verify_vocab_size = None
         target_lp = self._target_logits_processor
         if target_lp is not None and target_lp.is_deferred_shard(
             logits_output.next_token_logits
@@ -2893,9 +3122,22 @@ class DFlashWorkerV2(BaseSpecWorker):
                 )
                 logits_output.next_token_logits = None
             else:
-                logits_output.next_token_logits = target_lp.finish_deferred_gather(
-                    logits_output.next_token_logits
+                sparse_k = self._resolve_verify_sparse_top_k(
+                    batch, sampling_info, draft_input, int(target_lp.vocab_size)
                 )
+                if sparse_k is not None:
+                    verify_vocab_size = int(target_lp.vocab_size)
+                    target_topk = target_lp.deferred_topk(
+                        logits_output.next_token_logits,
+                        temperatures=sampling_info.temperatures,
+                        rows_per_request=int(self.block_size),
+                        k=sparse_k,
+                    )
+                    logits_output.next_token_logits = None
+                else:
+                    logits_output.next_token_logits = target_lp.finish_deferred_gather(
+                        logits_output.next_token_logits
+                    )
 
         grammar_mask = None
         if batch.has_grammar:
@@ -2907,7 +3149,11 @@ class DFlashWorkerV2(BaseSpecWorker):
                 barrier=grammar_barrier,
             )
 
-        if sampling_info is not None and target_predict is None:
+        if (
+            sampling_info is not None
+            and target_predict is None
+            and logits_output.next_token_logits is not None
+        ):
             apply_dflash_verify_logits_adjustments(
                 next_token_logits=logits_output.next_token_logits,
                 sampling_info=sampling_info,
@@ -2933,6 +3179,8 @@ class DFlashWorkerV2(BaseSpecWorker):
             prefix_lens=prefix_lens,
             bs=bs,
             target_predict=target_predict,
+            target_topk=target_topk,
+            vocab_size=verify_vocab_size,
         )
 
         sampling_mask_capture = SpeculativeSamplingMaskCapture.from_logits(

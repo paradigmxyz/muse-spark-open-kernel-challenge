@@ -268,6 +268,489 @@ def accept_sampling_triton(
     return correct_len, bonus, cap_trim_lens
 
 
+@triton.jit
+def _sparse_speculative_sampling_kernel(
+    AcceptLenOut,
+    BonusOut,
+    CapTrimOut,
+    Candidates,
+    TargetTopkProbs,
+    TargetTopkIds,
+    DraftCandIds,
+    DraftQRows,
+    UniformSamples,
+    UniformSamplesFinal,
+    CutoffVerifyLens,
+    stride_cand_b,
+    stride_cand_s,
+    stride_uni_b,
+    stride_uni_s,
+    k_t,
+    k_sel,
+    vocab_size,
+    NUM_SLOTS: tl.constexpr,
+    BLOCK_KT: tl.constexpr,
+    K_SEL_ALIGNED: tl.constexpr,
+    CHUNK_SEL: tl.constexpr,
+    BLOCK_VERIFICATION: tl.constexpr,
+    HAS_CUTOFF: tl.constexpr,
+):
+    pid = tl.program_id(0).to(tl.int64)
+    cand_ptr_base = Candidates + pid * stride_cand_b
+    uni_ptr_base = UniformSamples + pid * stride_uni_b
+
+    offs_kt = tl.arange(0, BLOCK_KT)
+    mask_kt = offs_kt < k_t
+    pad_ids = vocab_size + offs_kt + 1
+
+    num_accept = 0
+    cur_prob_row = 0
+    residual_scale = 1.0
+    norm_sum = -1.0
+
+    if BLOCK_VERIFICATION:
+        prefix_prob = 1.0
+        prefix_probs = ()
+        for step in tl.static_range(1, NUM_SLOTS):
+            draft_token = tl.load(cand_ptr_base + step * stride_cand_s).to(tl.int64)
+            tp_row_off = (pid * NUM_SLOTS + (step - 1)) * k_t
+            t_ids_s = tl.load(
+                TargetTopkIds + tp_row_off + offs_kt, mask=mask_kt, other=-1
+            ).to(tl.int64)
+            t_prb_s = tl.load(
+                TargetTopkProbs + tp_row_off + offs_kt, mask=mask_kt, other=0.0
+            ).to(tl.float32)
+            p = tl.sum(tl.where(t_ids_s == draft_token, t_prb_s, 0.0), axis=0)
+
+            dp_row_off = (pid * (NUM_SLOTS - 1) + (step - 1)) * k_sel
+            q = 0.0
+            for s0 in tl.static_range(0, K_SEL_ALIGNED, CHUNK_SEL):
+                offs_c = s0 + tl.arange(0, CHUNK_SEL)
+                mask_c = offs_c < k_sel
+                d_ids_c = tl.load(
+                    DraftCandIds + dp_row_off + offs_c, mask=mask_c, other=-2
+                ).to(tl.int64)
+                d_prb_c = tl.load(
+                    DraftQRows + dp_row_off + offs_c, mask=mask_c, other=0.0
+                ).to(tl.float32)
+                mc = mask_c & (d_ids_c == draft_token)
+                any_c = tl.max(mc.to(tl.int32), axis=0) > 0
+                last_c = tl.max(tl.where(mc, offs_c, -1), axis=0)
+                q_c = tl.sum(tl.where(offs_c == last_c, d_prb_c, 0.0), axis=0)
+                q = tl.where(any_c, q_c, q)
+
+            q_is_prob = (q > 0.0) & (q <= 1.0)
+            prefix_prob = tl.where(q_is_prob, tl.minimum(prefix_prob * p / q, 1.0), 0.0)
+            prefix_probs += (prefix_prob,)
+
+        for step in tl.static_range(NUM_SLOTS - 1, 0, -1):
+            if num_accept == 0:
+                prefix_prob = prefix_probs[step - 1]
+                coin = tl.load(uni_ptr_base + (step - 1) * stride_uni_s).to(tl.float32)
+                if coin < prefix_prob:
+                    accept_prob = prefix_prob
+                    residual_mass = -1.0
+                    if (
+                        (step < NUM_SLOTS - 1)
+                        & (prefix_prob > 0.0)
+                        & (prefix_prob < 1.0)
+                    ):
+                        tp_next_off = (pid * NUM_SLOTS + step) * k_t
+                        t_ids_n = tl.load(
+                            TargetTopkIds + tp_next_off + offs_kt,
+                            mask=mask_kt,
+                            other=-1,
+                        ).to(tl.int64)
+                        t_prb_n = tl.load(
+                            TargetTopkProbs + tp_next_off + offs_kt,
+                            mask=mask_kt,
+                            other=0.0,
+                        ).to(tl.float32)
+                        dp_next_off = (pid * (NUM_SLOTS - 1) + step) * k_sel
+                        q_for_n = tl.zeros([BLOCK_KT], dtype=tl.float32)
+                        for s0 in tl.static_range(0, K_SEL_ALIGNED, CHUNK_SEL):
+                            offs_c = s0 + tl.arange(0, CHUNK_SEL)
+                            mask_c = offs_c < k_sel
+                            d_ids_c = tl.load(
+                                DraftCandIds + dp_next_off + offs_c,
+                                mask=mask_c,
+                                other=-2,
+                            ).to(tl.int64)
+                            d_prb_c = tl.load(
+                                DraftQRows + dp_next_off + offs_c,
+                                mask=mask_c,
+                                other=0.0,
+                            ).to(tl.float32)
+                            m2d = (
+                                mask_kt[:, None]
+                                & mask_c[None, :]
+                                & (t_ids_n[:, None] == d_ids_c[None, :])
+                            )
+                            any_m = tl.max(m2d.to(tl.int32), axis=1) > 0
+                            last_c = tl.max(tl.where(m2d, offs_c[None, :], -1), axis=1)
+                            q_c = tl.sum(
+                                tl.where(
+                                    offs_c[None, :] == last_c[:, None],
+                                    d_prb_c[None, :],
+                                    0.0,
+                                ),
+                                axis=1,
+                            )
+                            q_for_n = tl.where(any_m, q_c, q_for_n)
+                        q_for_n = tl.where(
+                            (q_for_n >= 0.0) & (q_for_n <= 1.0), q_for_n, 0.0
+                        )
+                        diff_n = tl.where(
+                            mask_kt,
+                            tl.maximum(prefix_prob * t_prb_n - q_for_n, 0.0),
+                            0.0,
+                        )
+                        residual_mass = tl.sum(diff_n, axis=0)
+                        accept_prob = residual_mass / (
+                            residual_mass + 1.0 - prefix_prob
+                        )
+                    if coin < accept_prob:
+                        num_accept = step
+                        residual_scale = prefix_prob
+                        norm_sum = residual_mass
+        cur_prob_row = num_accept
+    else:
+        step = 1
+        continue_verifying = 1
+        while (step < NUM_SLOTS) and (continue_verifying == 1):
+            draft_token = tl.load(cand_ptr_base + step * stride_cand_s).to(tl.int64)
+            tp_row_off = (pid * NUM_SLOTS + cur_prob_row) * k_t
+            t_ids_s = tl.load(
+                TargetTopkIds + tp_row_off + offs_kt, mask=mask_kt, other=-1
+            ).to(tl.int64)
+            t_prb_s = tl.load(
+                TargetTopkProbs + tp_row_off + offs_kt, mask=mask_kt, other=0.0
+            ).to(tl.float32)
+            p = tl.sum(tl.where(t_ids_s == draft_token, t_prb_s, 0.0), axis=0)
+
+            dp_row_off = (pid * (NUM_SLOTS - 1) + cur_prob_row) * k_sel
+            q = 0.0
+            for s0 in tl.static_range(0, K_SEL_ALIGNED, CHUNK_SEL):
+                offs_c = s0 + tl.arange(0, CHUNK_SEL)
+                mask_c = offs_c < k_sel
+                d_ids_c = tl.load(
+                    DraftCandIds + dp_row_off + offs_c, mask=mask_c, other=-2
+                ).to(tl.int64)
+                d_prb_c = tl.load(
+                    DraftQRows + dp_row_off + offs_c, mask=mask_c, other=0.0
+                ).to(tl.float32)
+                mc = mask_c & (d_ids_c == draft_token)
+                any_c = tl.max(mc.to(tl.int32), axis=0) > 0
+                last_c = tl.max(tl.where(mc, offs_c, -1), axis=0)
+                q_c = tl.sum(tl.where(offs_c == last_c, d_prb_c, 0.0), axis=0)
+                q = tl.where(any_c, q_c, q)
+
+            coin = tl.load(uni_ptr_base + (step - 1) * stride_uni_s).to(tl.float32)
+            q_is_prob = (q > 0.0) & (q <= 1.0)
+            if q_is_prob & (coin * q < p):
+                num_accept += 1
+                cur_prob_row = step
+                step += 1
+            else:
+                continue_verifying = 0
+
+    all_drafts_accepted = num_accept == (NUM_SLOTS - 1)
+    coin_final = tl.load(UniformSamplesFinal + pid).to(tl.float32)
+
+    tp_fin_off = (pid * NUM_SLOTS + cur_prob_row) * k_t
+    t_ids_raw = tl.load(
+        TargetTopkIds + tp_fin_off + offs_kt, mask=mask_kt, other=0
+    ).to(tl.int64)
+    t_ids = tl.where(mask_kt, t_ids_raw, pad_ids.to(tl.int64))
+    t_probs = tl.load(
+        TargetTopkProbs + tp_fin_off + offs_kt, mask=mask_kt, other=0.0
+    ).to(tl.float32)
+
+    if all_drafts_accepted:
+        val_unsorted = tl.where(mask_kt, t_probs, 0.0)
+    else:
+        dp_fin_off = (pid * (NUM_SLOTS - 1) + cur_prob_row) * k_sel
+        q_for_t = tl.zeros([BLOCK_KT], dtype=tl.float32)
+        for s0 in tl.static_range(0, K_SEL_ALIGNED, CHUNK_SEL):
+            offs_c = s0 + tl.arange(0, CHUNK_SEL)
+            mask_c = offs_c < k_sel
+            d_ids_c = tl.load(
+                DraftCandIds + dp_fin_off + offs_c, mask=mask_c, other=-2
+            ).to(tl.int64)
+            d_prb_c = tl.load(
+                DraftQRows + dp_fin_off + offs_c, mask=mask_c, other=0.0
+            ).to(tl.float32)
+            m2d = (
+                mask_kt[:, None]
+                & mask_c[None, :]
+                & (t_ids[:, None] == d_ids_c[None, :])
+            )
+            any_m = tl.max(m2d.to(tl.int32), axis=1) > 0
+            last_c = tl.max(tl.where(m2d, offs_c[None, :], -1), axis=1)
+            q_c = tl.sum(
+                tl.where(
+                    offs_c[None, :] == last_c[:, None], d_prb_c[None, :], 0.0
+                ),
+                axis=1,
+            )
+            q_for_t = tl.where(any_m, q_c, q_for_t)
+        q_for_t = tl.where((q_for_t >= 0.0) & (q_for_t <= 1.0), q_for_t, 0.0)
+        diff = residual_scale * t_probs - q_for_t
+        val_unsorted = tl.where(mask_kt & (diff > 0.0), diff, 0.0)
+
+    val_bits = val_unsorted.to(tl.uint32, bitcast=True).to(tl.int64) & 0xFFFFFFFF
+    packed_kv = (t_ids << 32) | val_bits
+    sorted_kv = tl.sort(packed_kv, descending=False)
+    sorted_ids = sorted_kv >> 32
+    sorted_vals = (sorted_kv & 0xFFFFFFFF).to(tl.uint32).to(tl.float32, bitcast=True)
+
+    if norm_sum < 0.0:
+        norm_sum = tl.sum(sorted_vals, axis=0)
+
+    target_u = coin_final * norm_sum
+    cumsum = tl.cumsum(sorted_vals, axis=0)
+    cand_mask = (sorted_ids < vocab_size) & (cumsum > target_u)
+    has_match = tl.max(cand_mask.to(tl.int32), axis=0) > 0
+    first_idx = tl.min(tl.where(cand_mask, offs_kt, BLOCK_KT), axis=0)
+    matched_tok = tl.sum(tl.where(offs_kt == first_idx, sorted_ids, 0), axis=0)
+    final_token = tl.where(has_match, matched_tok, vocab_size - 1)
+
+    if HAS_CUTOFF:
+        ell_r = tl.load(CutoffVerifyLens + pid).to(tl.int32) - 1
+        capped = tl.minimum(num_accept, ell_r)
+        trim = num_accept - capped
+        bonus = tl.where(
+            capped < num_accept,
+            tl.load(cand_ptr_base + (capped + 1) * stride_cand_s).to(tl.int64),
+            final_token,
+        )
+        tl.store(AcceptLenOut + pid, capped)
+        tl.store(CapTrimOut + pid, trim)
+        tl.store(BonusOut + pid, bonus)
+    else:
+        tl.store(AcceptLenOut + pid, num_accept)
+        tl.store(BonusOut + pid, final_token)
+
+
+def _accept_sampling_sparse_torch(
+    *,
+    candidates: torch.Tensor,
+    target_topk_probs: torch.Tensor,
+    target_topk_ids: torch.Tensor,
+    draft_cand_ids: torch.Tensor,
+    draft_q_rows: torch.Tensor,
+    vocab_size: int,
+    uniform_samples: torch.Tensor,
+    uniform_samples_final: torch.Tensor,
+    cutoff_verify_lens: Optional[torch.Tensor] = None,
+    block_verification: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    bs, num_slots = candidates.shape
+    device = candidates.device
+    accept_len_out = torch.empty((bs,), dtype=torch.int32, device=device)
+    bonus_out = torch.empty((bs,), dtype=torch.int64, device=device)
+    cap_trim_out = torch.zeros((bs,), dtype=torch.int32, device=device)
+
+    for b in range(bs):
+        num_accept = 0
+        residual_scale = 1.0
+        norm_sum = -1.0
+
+        def _lookup_p(row: int, tok: int) -> float:
+            ids_r = target_topk_ids[b, row]
+            prb_r = target_topk_probs[b, row]
+            m = ids_r == tok
+            return float(prb_r[m][0].item()) if bool(m.any()) else 0.0
+
+        def _lookup_q(row: int, tok: int) -> float:
+            ids_r = draft_cand_ids[b, row]
+            prb_r = draft_q_rows[b, row]
+            idx = (ids_r == tok).nonzero(as_tuple=False)
+            return float(prb_r[int(idx[-1].item())].item()) if idx.numel() > 0 else 0.0
+
+        def _lookup_q_vec(row: int, toks: torch.Tensor) -> torch.Tensor:
+            q_vec = torch.zeros_like(toks, dtype=torch.float32)
+            ids_r = draft_cand_ids[b, row]
+            prb_r = draft_q_rows[b, row].float()
+            for j in range(ids_r.shape[0]):
+                q_vec = torch.where(toks == ids_r[j], prb_r[j], q_vec)
+            return torch.where((q_vec >= 0.0) & (q_vec <= 1.0), q_vec, 0.0)
+
+        if block_verification:
+            prefix_prob = 1.0
+            prefix_probs = []
+            for step in range(1, num_slots):
+                tok = int(candidates[b, step].item())
+                p = _lookup_p(step - 1, tok)
+                q = _lookup_q(step - 1, tok)
+                if 0.0 < q <= 1.0:
+                    prefix_prob = min(prefix_prob * p / q, 1.0)
+                else:
+                    prefix_prob = 0.0
+                prefix_probs.append(prefix_prob)
+
+            for step in range(num_slots - 1, 0, -1):
+                if num_accept == 0:
+                    pp = prefix_probs[step - 1]
+                    coin = float(uniform_samples[b, step - 1].item())
+                    if coin < pp:
+                        accept_prob = pp
+                        residual_mass = -1.0
+                        if step < num_slots - 1 and 0.0 < pp < 1.0:
+                            t_ids_n = target_topk_ids[b, step]
+                            t_prb_n = target_topk_probs[b, step].float()
+                            q_n = _lookup_q_vec(step, t_ids_n)
+                            residual_mass = float(
+                                torch.clamp(pp * t_prb_n - q_n, min=0.0).sum().item()
+                            )
+                            accept_prob = residual_mass / (residual_mass + 1.0 - pp)
+                        if coin < accept_prob:
+                            num_accept = step
+                            residual_scale = pp
+                            norm_sum = residual_mass
+            cur_prob_row = num_accept
+        else:
+            cur_prob_row = 0
+            for step in range(1, num_slots):
+                tok = int(candidates[b, step].item())
+                p = _lookup_p(cur_prob_row, tok)
+                q = _lookup_q(cur_prob_row, tok)
+                coin = float(uniform_samples[b, step - 1].item())
+                if 0.0 < q <= 1.0 and coin * q < p:
+                    num_accept += 1
+                    cur_prob_row = step
+                else:
+                    break
+
+        t_ids = target_topk_ids[b, cur_prob_row].to(torch.int64)
+        t_probs = target_topk_probs[b, cur_prob_row].float()
+        if num_accept == num_slots - 1:
+            vals = t_probs
+        else:
+            q_vec = _lookup_q_vec(cur_prob_row, t_ids)
+            vals = torch.clamp(residual_scale * t_probs - q_vec, min=0.0)
+
+        order = torch.argsort(t_ids)
+        sorted_ids = t_ids[order]
+        sorted_vals = vals[order]
+        if norm_sum < 0.0:
+            norm_sum = float(sorted_vals.sum().item())
+        target_u = float(uniform_samples_final[b].item()) * norm_sum
+        csum = torch.cumsum(sorted_vals, dim=0)
+        matches = (sorted_ids < vocab_size) & (csum > target_u)
+        if bool(matches.any()):
+            first_idx = int(matches.nonzero(as_tuple=False)[0].item())
+            final_tok = int(sorted_ids[first_idx].item())
+        else:
+            final_tok = int(vocab_size - 1)
+
+        if cutoff_verify_lens is not None:
+            ell_r = int(cutoff_verify_lens[b].item()) - 1
+            capped = min(num_accept, ell_r)
+            cap_trim_out[b] = num_accept - capped
+            if capped < num_accept:
+                bonus_out[b] = int(candidates[b, capped + 1].item())
+            else:
+                bonus_out[b] = final_tok
+            accept_len_out[b] = capped
+        else:
+            accept_len_out[b] = num_accept
+            bonus_out[b] = final_tok
+
+    return accept_len_out, bonus_out, cap_trim_out
+
+
+def accept_sampling_sparse(
+    *,
+    candidates: torch.Tensor,
+    target_topk_probs: torch.Tensor,
+    target_topk_ids: torch.Tensor,
+    draft_cand_ids: torch.Tensor,
+    draft_q_rows: torch.Tensor,
+    vocab_size: int,
+    gamma: int,
+    cutoff_verify_lens: Optional[torch.Tensor] = None,
+    block_verification: bool = False,
+    uniform_samples: Optional[torch.Tensor] = None,
+    uniform_samples_final: Optional[torch.Tensor] = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Exact speculative chain/block verification directly on sparse top-k support."""
+    bs, num_slots = candidates.shape
+    device = candidates.device
+    uniform_width = candidates.shape[1] if _is_npu else gamma
+    if uniform_samples is None:
+        uniform_samples = torch.rand(
+            (bs, uniform_width), dtype=torch.float32, device=device
+        )
+    if uniform_samples_final is None:
+        uniform_samples_final = torch.rand((bs,), dtype=torch.float32, device=device)
+
+    if not candidates.is_cuda or _is_npu:
+        return _accept_sampling_sparse_torch(
+            candidates=candidates,
+            target_topk_probs=target_topk_probs,
+            target_topk_ids=target_topk_ids,
+            draft_cand_ids=draft_cand_ids,
+            draft_q_rows=draft_q_rows,
+            vocab_size=int(vocab_size),
+            uniform_samples=uniform_samples,
+            uniform_samples_final=uniform_samples_final,
+            cutoff_verify_lens=cutoff_verify_lens,
+            block_verification=block_verification,
+        )
+
+    k_t = int(target_topk_probs.shape[-1])
+    k_sel = int(draft_cand_ids.shape[-1])
+    tp_probs = target_topk_probs.float().contiguous()
+    tp_ids = target_topk_ids.contiguous()
+    dp_ids = draft_cand_ids.contiguous()
+    dp_probs = draft_q_rows.float().contiguous()
+    uni_fin = uniform_samples_final.float().contiguous()
+
+    accept_len_out = torch.empty((bs,), dtype=torch.int32, device=device)
+    bonus_out = torch.empty((bs,), dtype=torch.int64, device=device)
+    has_cutoff = cutoff_verify_lens is not None
+    cap_trim_out = (
+        torch.empty((bs,), dtype=torch.int32, device=device)
+        if has_cutoff
+        else torch.zeros((bs,), dtype=torch.int32, device=device)
+    )
+    cutoff_ptr = cutoff_verify_lens.contiguous() if has_cutoff else accept_len_out
+
+    block_kt = max(16, triton.next_power_of_2(k_t))
+    chunk_sel = min(max(16, triton.next_power_of_2(k_sel)), 32)
+    k_sel_aligned = triton.cdiv(max(1, k_sel), chunk_sel) * chunk_sel
+
+    _sparse_speculative_sampling_kernel[(bs,)](
+        accept_len_out,
+        bonus_out,
+        cap_trim_out,
+        candidates,
+        tp_probs,
+        tp_ids,
+        dp_ids,
+        dp_probs,
+        uniform_samples,
+        uni_fin,
+        cutoff_ptr,
+        candidates.stride(0),
+        candidates.stride(1),
+        uniform_samples.stride(0),
+        uniform_samples.stride(1),
+        k_t,
+        k_sel,
+        int(vocab_size),
+        NUM_SLOTS=int(num_slots),
+        BLOCK_KT=block_kt,
+        K_SEL_ALIGNED=k_sel_aligned,
+        CHUNK_SEL=chunk_sel,
+        BLOCK_VERIFICATION=bool(block_verification),
+        HAS_CUTOFF=has_cutoff,
+        num_warps=4,
+    )
+    return accept_len_out, bonus_out, cap_trim_out
+
+
 try:
     from flashinfer.sampling import softmax as _flashinfer_softmax
 except ImportError:

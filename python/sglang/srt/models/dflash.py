@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import logging
+import types
 from functools import partial
 from typing import Iterable, Optional, Tuple
 
@@ -14,9 +15,13 @@ from torch import nn
 
 from sglang.kernels.ops.speculative.dflash import selector_walk_triton
 from sglang.kernels.ops.speculative.lilicorr import lilicorr_topk_lse
+from sglang.kernels.ops.speculative.muse_spark_dflash_topk import try_pull_topk_gather
 from sglang.srt.configs.draft_parallel import DraftParallelSpec, DraftTPExecution
 from sglang.srt.configs.laguna import normalize_gating
-from sglang.srt.distributed.communication_op import tensor_model_parallel_all_gather
+from sglang.srt.distributed.communication_op import (
+    tensor_model_parallel_all_gather,
+    tensor_model_parallel_all_reduce,
+)
 from sglang.srt.layers.activation import SiluAndMul
 from sglang.srt.layers.layernorm import GemmaRMSNorm, RMSNorm
 from sglang.srt.layers.linear import (
@@ -110,6 +115,8 @@ def candidate_topk(
     k: int,
     *,
     with_partition: bool = False,
+    output_multiplier: float = 1.0,
+    final_logit_softcapping: Optional[float] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
     """Global top-k candidates from the target head: hidden [N, H] -> ids / vals [N, K].
 
@@ -127,7 +134,8 @@ def candidate_topk(
             "DFlash candidate top-k requires a dense FP16/BF16/FP32 target lm_head "
             "or a supported lm_head.quant_method."
         )
-    tp = get_parallel().tp_size == 1
+    parallel = get_parallel()
+    tp = parallel.tp_size == 1
     num_org = (
         int(lm_head.org_vocab_size)
         if tp
@@ -142,8 +150,28 @@ def candidate_topk(
     else:
         vals, ids = _radix_topk(logits, k)
     if tp:
+        if output_multiplier != 1.0 or final_logit_softcapping is not None:
+            vals = vals.float()
+            if output_multiplier != 1.0:
+                vals = vals * output_multiplier
+            if final_logit_softcapping is not None:
+                vals = (vals / final_logit_softcapping).tanh_() * final_logit_softcapping
         return ids.long(), vals, lse
-    global_ids = ids.long() + int(lm_head.shard_indices.org_vocab_start_index)
+    col_offset = int(lm_head.shard_indices.org_vocab_start_index)
+    if lse is None:
+        pulled = try_pull_topk_gather(
+            vals,
+            ids,
+            k,
+            col_offset=col_offset,
+            tp_group=parallel.tp_group,
+            output_multiplier=output_multiplier,
+            softcap=final_logit_softcapping,
+        )
+        if pulled is not None:
+            out_ids, out_vals = pulled
+            return out_ids, out_vals, None
+    global_ids = ids.long() + col_offset
     gathered_vals = tensor_model_parallel_all_gather(vals.float(), dim=-1)
     gathered_ids = tensor_model_parallel_all_gather(global_ids, dim=-1)
     top_vals, sel = torch.topk(gathered_vals, k, dim=-1)
@@ -151,6 +179,12 @@ def candidate_topk(
         lse = torch.logsumexp(
             tensor_model_parallel_all_gather(lse.unsqueeze(-1), dim=-1), dim=-1
         )
+    if output_multiplier != 1.0 or final_logit_softcapping is not None:
+        top_vals = top_vals.float()
+        if output_multiplier != 1.0:
+            top_vals.mul_(output_multiplier)
+        if final_logit_softcapping is not None:
+            top_vals.div_(final_logit_softcapping).tanh_().mul_(final_logit_softcapping)
     return torch.gather(gathered_ids, -1, sel).long(), top_vals, lse
 
 
@@ -759,10 +793,12 @@ class DFlashDraftModel(nn.Module):
         num_context_features = len(target_layer_ids)
 
         self.num_context_features = int(num_context_features)
+        self._fc_total_in_features = self.num_context_features * hidden_size
+        self._fc_tp_sharded = False
         if self.quantizable:
             fc_prefix = f"{prefix}.fc" if prefix else "fc"
             self.fc = ReplicatedLinear(
-                self.num_context_features * hidden_size,
+                self._fc_total_in_features,
                 hidden_size,
                 bias=False,
                 quant_config=quant_config,
@@ -770,7 +806,7 @@ class DFlashDraftModel(nn.Module):
             )
         else:
             self.fc = nn.Linear(
-                self.num_context_features * hidden_size, hidden_size, bias=False
+                self._fc_total_in_features, hidden_size, bias=False
             )
         self.hidden_norm = norm_cls(hidden_size, eps=rms_norm_eps)
 
@@ -827,9 +863,15 @@ class DFlashDraftModel(nn.Module):
     ) -> torch.Tensor:
         return ctx_hidden
 
-    def project_target_hidden(self, target_hidden: torch.Tensor) -> torch.Tensor:
+    def project_target_hidden(
+        self, target_hidden: torch.Tensor, *, num_tokens: Optional[int] = None
+    ) -> torch.Tensor:
         """Project concatenated target-layer hidden states into draft hidden_size."""
-        expected = int(self.fc.input_size if self.quantizable else self.fc.in_features)
+        expected = (
+            self._fc_total_in_features
+            if self._fc_tp_sharded
+            else int(self.fc.input_size if self.quantizable else self.fc.in_features)
+        )
         if target_hidden.ndim != 2 or int(target_hidden.shape[-1]) != expected:
             raise ValueError(
                 "DFLASH target_hidden feature dim mismatch. "
@@ -839,10 +881,34 @@ class DFlashDraftModel(nn.Module):
                 "This usually means the target model is capturing a different number of layer features than "
                 "the draft checkpoint/config expects."
             )
-        projected = self.fc(target_hidden)
-        if self.quantizable:
-            projected = projected[0]
+        if self._fc_tp_sharded:
+            tp_group = get_parallel().tp_group
+            local_in = self.fc.in_features
+            start = tp_group.rank_in_group * local_in
+            projected = tensor_model_parallel_all_reduce(
+                self.fc(target_hidden[:, start : start + local_in])
+            )
+        else:
+            projected = self.fc(target_hidden)
+            if self.quantizable:
+                projected = projected[0]
         return self.hidden_norm(projected)
+
+    def attach_shared_embed(
+        self, embed_tokens: nn.Module, noise_embed_scale: float = 1.0
+    ) -> None:
+        """Bind a shared target embedding for in-graph draft token lookup."""
+        scale = float(noise_embed_scale)
+
+        def _forward_embed(model_self, input_ids: torch.Tensor) -> torch.Tensor:
+            embed_mod, embed_scale = model_self._shared_embed_box
+            out = embed_mod(input_ids)
+            if embed_scale != 1.0:
+                out = out * embed_scale
+            return out
+
+        object.__setattr__(self, "_shared_embed_box", (embed_tokens, scale))
+        object.__setattr__(self, "forward_embed", types.MethodType(_forward_embed, self))
 
     @torch.no_grad()
     def forward(
@@ -997,6 +1063,24 @@ class DFlashDraftModel(nn.Module):
                     "DFLASH Domino checkpoint is missing required projector weights: "
                     f"{sorted(missing)}."
                 )
+        self.post_load_weights()
+
+    @torch.no_grad()
+    def post_load_weights(self) -> None:
+        if self.quantizable or self._fc_tp_sharded:
+            return
+        tp_group = get_parallel().tp_group
+        tp_size = tp_group.world_size
+        if tp_size <= 1 or self._fc_total_in_features % tp_size != 0:
+            return
+        local_in = self._fc_total_in_features // tp_size
+        start = tp_group.rank_in_group * local_in
+        self.fc.in_features = local_in
+        self.fc.weight = nn.Parameter(
+            self.fc.weight.data[:, start : start + local_in].contiguous(),
+            requires_grad=False,
+        )
+        self._fc_tp_sharded = True
 
 
 class DFlashLagunaAttention(DFlashAttention):
@@ -1076,9 +1160,15 @@ class DFlashLagunaForCausalLM(DFlashDraftModel):
     ) -> torch.Tensor:
         return layer.input_layernorm(ctx_hidden)
 
-    def project_target_hidden(self, target_hidden: torch.Tensor) -> torch.Tensor:
-        expected = int(
-            self.fc.input_size if self.is_nemotron_35_draft else self.fc.in_features
+    def project_target_hidden(
+        self, target_hidden: torch.Tensor, *, num_tokens: Optional[int] = None
+    ) -> torch.Tensor:
+        expected = (
+            self._fc_total_in_features
+            if self._fc_tp_sharded
+            else int(
+                self.fc.input_size if self.is_nemotron_35_draft else self.fc.in_features
+            )
         )
         if target_hidden.ndim != 2 or int(target_hidden.shape[-1]) != expected:
             raise ValueError(
@@ -1098,9 +1188,17 @@ class DFlashLagunaForCausalLM(DFlashDraftModel):
         for i, norm in enumerate(self.aux_hidden_norms):
             normed[:, i, :] = norm(slices[:, i, :])
         fused = normed.reshape(target_hidden.shape[0], -1)
-        projected = self.fc(fused)
-        if self.is_nemotron_35_draft:
-            projected = projected[0]
+        if self._fc_tp_sharded:
+            tp_group = get_parallel().tp_group
+            local_in = self.fc.in_features
+            start = tp_group.rank_in_group * local_in
+            projected = tensor_model_parallel_all_reduce(
+                self.fc(fused[:, start : start + local_in])
+            )
+        else:
+            projected = self.fc(fused)
+            if self.is_nemotron_35_draft:
+                projected = projected[0]
         return self.hidden_norm(projected)
 
 
@@ -1297,9 +1395,13 @@ class DFlash2DraftModel(DFlashDraftModel):
         candidate_ids / unary_logits [N, K]."""
         assert self.lm_head is not None, "draft_model.lm_head unset before capture"
         ids, vals, _ = candidate_topk(
-            hidden, self.lm_head, self.candidate_selector.top_k
+            hidden,
+            self.lm_head,
+            self.candidate_selector.top_k,
+            output_multiplier=self.draft_config.output_multiplier,
+            final_logit_softcapping=self.draft_config.final_logit_softcapping,
         )
-        return ids, self._transform_unary_logits(vals)
+        return ids, vals.float()
 
 
 class MiniMaxDFlash2DraftModel(DFlash2DraftModel):

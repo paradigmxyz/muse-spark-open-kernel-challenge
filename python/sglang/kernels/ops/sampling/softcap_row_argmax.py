@@ -54,3 +54,55 @@ def softcap_row_argmax(logits, final_logit_softcapping, valid_width, col_offset)
         num_warps=8,
     )
     return out
+
+
+@triton.jit
+def _softcap_row_argmax_pair_kernel(
+    logits_ptr,
+    vals_ptr,
+    ids_ptr,
+    row_stride,
+    valid_width,
+    softcapping_value,
+    BLOCK_SIZE: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    best_val = -float("inf")
+    best_idx = 0
+    for start in range(0, valid_width, BLOCK_SIZE):
+        cols = start + tl.arange(0, BLOCK_SIZE)
+        mask = cols < valid_width
+        x = tl.load(logits_ptr + row * row_stride + cols, mask=mask, other=0.0)
+        x = x / softcapping_value
+        x = libdevice.tanh(x)
+        x = x * softcapping_value
+        x = tl.where(mask, x, -float("inf"))
+        block_val, block_idx = tl.max(
+            x, axis=0, return_indices=True, return_indices_tie_break_left=True
+        )
+        take = block_val > best_val
+        best_idx = tl.where(take, start + block_idx, best_idx)
+        best_val = tl.where(take, block_val, best_val)
+    tl.store(vals_ptr + row, best_val)
+    tl.store(ids_ptr + row, best_idx.to(tl.int32))
+
+
+def softcap_row_argmax_pair(logits, final_logit_softcapping, valid_width):
+    """Per row of a vocab shard: ``(max_vals [rows, 1] fp32, local_ids [rows, 1] int32)``."""
+    assert logits.dtype == torch.float32 and logits.stride(1) == 1
+    rows = logits.shape[0]
+    vals = torch.empty((rows, 1), dtype=torch.float32, device=logits.device)
+    ids = torch.empty((rows, 1), dtype=torch.int32, device=logits.device)
+    if rows > 0:
+        _softcap_row_argmax_pair_kernel[(rows,)](
+            logits,
+            vals,
+            ids,
+            logits.stride(0),
+            valid_width,
+            final_logit_softcapping,
+            BLOCK_SIZE=4096,
+            num_warps=8,
+        )
+    return vals, ids
+
