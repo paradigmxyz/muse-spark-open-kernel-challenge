@@ -45,7 +45,7 @@ from sglang.srt.configs.muse_spark import (
     MuseSparkTextConfig,
     should_skip_weight_loading,
 )
-from sglang.srt.distributed import tensor_model_parallel_all_reduce
+from sglang.srt.distributed import get_tp_group, tensor_model_parallel_all_reduce
 from sglang.srt.environ import envs
 from sglang.srt.layers import layernorm_sp
 from sglang.srt.layers.attention.trtllm_mha_backend import TRTLLMHAAttnBackend
@@ -191,6 +191,22 @@ def _use_split_bf16_router(num_tokens: int) -> bool:
     if num_tokens <= ROUTER_GEMM_MAX_TOKENS or not _split_bf16_router_supported():
         return False
     return True
+
+
+# Prefill: the pooler / unpooler are replicated on every TP rank (each rank holds all
+# tokens). From this many tokens up, each rank projects only its 1/tp row block and the
+# rows are all-gathered; the unpooler takes a reduce-scatter in place of the all-reduce.
+# Same per-row math (bf16 GEMM over the full K), 1/tp of the FLOPs.
+_ROW_SPLIT_MIN_TOKENS = 2048
+
+
+def _row_block(x: torch.Tensor, rank: int, world: int) -> torch.Tensor:
+    """This rank's row block of x, zero-padded to ceil(M / world) rows."""
+    m = -(-x.shape[0] // world)
+    xs = x[rank * m : min(x.shape[0], (rank + 1) * m)]
+    if xs.shape[0] < m:
+        xs = F.pad(xs, (0, 0, 0, m - xs.shape[0]))
+    return xs.contiguous()
 
 
 def _fused_norm_boundary(
@@ -547,7 +563,7 @@ class MuseSpark1xMoE(nn.Module):
             self.pre_expert_proj is not None
             and self.tp_size in (4, 8)
             and torch.cuda.is_available()
-            and torch.cuda.get_device_capability() == (10, 3)
+            and torch.cuda.get_device_capability() in ((9, 0), (10, 3))
         ):
             ca_comm = get_parallel().tp_group.ca_comm
             reserve_projection_workspace(
@@ -710,7 +726,46 @@ class MuseSpark1xMoE(nn.Module):
             router_input,
             ar_workspace=ar_workspace,
         )
+        if ar_workspace is None and self._row_split_ok(output):
+            return self._unpool_row_split(output)
         return self._reduce_and_unpool(output, already_reduced=ar_workspace is not None)
+
+    def _row_split_ok(self, x: torch.Tensor) -> bool:
+        return (
+            self.pre_expert_proj is not None
+            and not _is_cpu
+            and self.tp_size > 1
+            and self.moe_tp_size == 1
+            and x.shape[0] >= _ROW_SPLIT_MIN_TOKENS
+            and x.dtype == torch.bfloat16
+            and x.dim() == 2
+            and not getattr(get_forward(), "sp_active", False)
+        )
+
+    def _pool_row_split(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        group = get_tp_group()
+        world, num_tokens = group.world_size, hidden_states.shape[0]
+        local = bf16_gemm_dispatch(
+            _row_block(hidden_states, group.rank_in_group, world),
+            self.pre_expert_proj.weight,
+            None,
+        )
+        out = local.new_empty((local.shape[0] * world, local.shape[1]))
+        group.all_gather_into_tensor(out, local)
+        return out[:num_tokens]
+
+    def _unpool_row_split(self, partial: torch.Tensor) -> torch.Tensor:
+        group = get_tp_group()
+        world, num_tokens = group.world_size, partial.shape[0]
+        rows = -(-num_tokens // world)
+        if rows * world != num_tokens:
+            partial = F.pad(partial, (0, 0, 0, rows * world - num_tokens))
+        reduced = partial.new_empty((rows, partial.shape[1]))
+        group.reduce_scatter_tensor(reduced, partial.contiguous())
+        local = bf16_gemm_dispatch(reduced, self.post_expert_proj.weight, None)
+        out = local.new_empty((rows * world, local.shape[1]))
+        group.all_gather_into_tensor(out, local)
+        return out[:num_tokens]
 
     def _reduce_and_unpool(
         self, output: torch.Tensor, *, already_reduced: bool = False
@@ -788,6 +843,7 @@ class MuseSpark1xMoE(nn.Module):
                 hidden_states.float() if self.router_in_fp32 else hidden_states
             )
         sp_active = getattr(get_forward(), "sp_active", False)
+        row_split = ar_workspace is None and self._row_split_ok(hidden_states)
         prepare_early = (
             self.nvfp4_checkpoint
             # Measured to help up to 128 tokens (decode c<=128); untested above.
@@ -811,10 +867,13 @@ class MuseSpark1xMoE(nn.Module):
             if (
                 self.tp_size in (4, 8)
                 and not sp_active
-                and torch.cuda.get_device_capability(hidden_states.device) == (10, 3)
+                and torch.cuda.get_device_capability(hidden_states.device)
+                in ((9, 0), (10, 3))
                 and gemm_ag_supported(comm, hidden_states, self.pre_expert_proj.weight)
             ):
                 expert_input = gemm_ag(comm, hidden_states, self.pre_expert_proj.weight)
+            elif row_split:
+                expert_input = self._pool_row_split(hidden_states)
             else:
                 expert_input = bf16_gemm_dispatch(
                     hidden_states, self.pre_expert_proj.weight, None

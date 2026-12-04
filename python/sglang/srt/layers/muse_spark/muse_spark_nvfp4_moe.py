@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from typing import cast
 
 import torch
@@ -11,6 +12,8 @@ from sglang.srt.layers.quantization.modelopt_quant import (
     _compute_gemm1_alphas,
 )
 from sglang.srt.layers.utils import copy_or_rebind_param
+
+logger = logging.getLogger(__name__)
 
 
 def _align_fp4_moe_weights_for_flashinfer_trtllm(layer) -> None:
@@ -96,22 +99,53 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
         """Allocate the serialized HF expert tensors without renaming them."""
         n, h, i = num_experts, hidden_size, intermediate_size_per_partition
         group = self.quant_config.group_size
-        for name, shape, dtype in (
-            ("gate_up_proj", (n, 2 * i, h // 2), torch.uint8),
-            ("down_proj", (n, h, i // 2), torch.uint8),
-            ("gate_up_proj_weight_scale", (n, 2 * i, h // group), torch.float8_e4m3fn),
-            ("down_proj_weight_scale", (n, h, i // group), torch.float8_e4m3fn),
-            ("gate_up_proj_weight_scale_2", (n, 2), torch.float32),
-            ("down_proj_weight_scale_2", (n,), torch.float32),
-            ("gate_up_proj_input_scale", (n, 2), torch.float32),
-            ("down_proj_input_scale", (n,), torch.float32),
+        # On the SM90 wgmma path each projection's codes and block scales share one buffer
+        # that the repack later overwrites in place, so no second copy is ever allocated.
+        shared = self._wgmma_moe_eligible(layer)
+        for codes, scale, shape in (
+            ("gate_up_proj", "gate_up_proj_weight_scale", (n, 2 * i, h)),
+            ("down_proj", "down_proj_weight_scale", (n, h, i)),
+        ):
+            rows, cols = shape[0] * shape[1], shape[2]
+            if shared:
+                buf = torch.empty(rows * (cols // 2 + cols // group), dtype=torch.uint8)
+                code_t = buf[: rows * cols // 2].view(*shape[:2], cols // 2)
+                scale_t = buf[rows * cols // 2 :].view(torch.float8_e4m3fn).view(*shape[:2], cols // group)
+            else:
+                code_t = torch.empty((*shape[:2], cols // 2), dtype=torch.uint8)
+                scale_t = torch.empty((*shape[:2], cols // group), dtype=torch.float8_e4m3fn)
+            layer.register_parameter(codes, torch.nn.Parameter(code_t, requires_grad=False))
+            layer.register_parameter(scale, torch.nn.Parameter(scale_t, requires_grad=False))
+        for name, shape in (
+            ("gate_up_proj_weight_scale_2", (n, 2)),
+            ("down_proj_weight_scale_2", (n,)),
+            ("gate_up_proj_input_scale", (n, 2)),
+            ("down_proj_input_scale", (n,)),
         ):
             layer.register_parameter(
                 name,
                 torch.nn.Parameter(
-                    torch.empty(shape, dtype=dtype), requires_grad=False
+                    torch.empty(shape, dtype=torch.float32), requires_grad=False
                 ),
             )
+
+    def _wgmma_moe_eligible(self, layer) -> bool:
+        from sglang.kernels.ops.moe.muse_spark_nvfp4_wgmma_moe import (
+            is_supported_shape,
+        )
+
+        backend = getattr(self, "_moe_runner_backend", None)
+        return (
+            backend is not None
+            and backend.is_marlin()
+            and self.quant_config.group_size == 16
+            and is_supported_shape(
+                num_local_experts=layer.num_local_experts,
+                hidden_size=layer.hidden_size,
+                intermediate_size=layer.intermediate_size_per_partition,
+                top_k=layer.top_k,
+            )
+        )
 
     # The base method's Marlin branch, and prepare_moe_nvfp4_layer_for_marlin
     # underneath it, address the experts by their pre-rename names.
@@ -124,7 +158,42 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
         ("w2_weight_scale_2", "down_proj_weight_scale_2"),
     )
 
+    def _process_weights_for_wgmma_moe(self, layer) -> bool:
+        """Repack for the SM90 wgmma expert kernel in place of Marlin, if it fits.
+
+        Uses the same per-expert global scales as Marlin (gate column, bf16), so the
+        two backends compute the same math.
+        """
+        from sglang.kernels.ops.moe.muse_spark_nvfp4_wgmma_moe import (
+            pack_experts_in_place,
+        )
+
+        if not self._wgmma_moe_eligible(layer):
+            return False
+        packed = pack_experts_in_place(
+            layer.gate_up_proj.data,
+            layer.gate_up_proj_weight_scale.data,
+            layer.down_proj.data,
+            layer.down_proj_weight_scale.data,
+        )
+        if packed is None:
+            logger.info("Muse NVFP4 experts: block scales outside the wgmma kernel's range; using Marlin")
+            return False
+        w13_gs = layer.gate_up_proj_weight_scale_2.data
+        if w13_gs.dim() == 2:
+            w13_gs = w13_gs[:, 0]
+        to_kernel_scale = lambda s: s.to(torch.bfloat16).float().contiguous()
+        layer.wgmma_w13 = torch.nn.Parameter(packed[0], requires_grad=False)
+        layer.wgmma_w2 = torch.nn.Parameter(packed[1], requires_grad=False)
+        layer.wgmma_w13_global_scale = to_kernel_scale(w13_gs)
+        layer.wgmma_w2_global_scale = to_kernel_scale(layer.down_proj_weight_scale_2.data)
+        for _, native in self._MARLIN_PARAM_ALIASES:
+            del layer._parameters[native]
+        return True
+
     def _process_weights_for_marlin(self, layer):
+        if self._process_weights_for_wgmma_moe(layer):
+            return None
         for alias, native in self._MARLIN_PARAM_ALIASES:
             setattr(layer, alias, getattr(layer, native))
         result = super().process_weights_after_loading(layer)
