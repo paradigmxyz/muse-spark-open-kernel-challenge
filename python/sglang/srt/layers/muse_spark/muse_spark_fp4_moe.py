@@ -26,6 +26,11 @@ from sglang.kernels.ops.layernorm.muse_spark_rmsnorm_nvfp4_quant import (
     fused_norm_fp4_quant,
     fused_norm_fp4_quant_static,
 )
+from sglang.kernels.ops.moe.marlin_nvfp4_moe_large_m import (
+    LARGE_M_BLOCK_M,
+    marlin_nvfp4_moe_large_m_gemm,
+    supports_marlin_nvfp4_moe_large_m,
+)
 from sglang.kernels.ops.moe.muse_spark_post_expert_finalize_triton import (
     fused_post_expert_norm_weighted_sum,
 )
@@ -51,6 +56,9 @@ _NVFP4_PER_TOKEN_SCALE_INV = 1.0 / (448.0 * 6.0)
 
 _MARLIN_SHAPE_ALIGNMENT = 64
 _MARLIN_BLOCK_SIZE_M_CANDIDATES = (8, 16, 32, 48, 64)
+# Arbitrary, not tuned: the large-batch GEMM takes over once experts average
+# one of its routing blocks.
+_LARGE_M_MIN_ROUTES_PER_EXPERT = LARGE_M_BLOCK_M
 
 
 def _resolve_moe_runner_backend():
@@ -152,6 +160,18 @@ class MuseSpark1xFp4Experts(nn.Module):
                 "Marlin preparation asserts on the unpadded shape instead of "
                 "padding."
             )
+        # Hopper only: the kernel is built around tl.dot lowering to async wgmma.
+        self._use_large_m_gemm = (
+            self.use_marlin
+            and self._sm_major == 9
+            and self.params_dtype == torch.bfloat16
+            and supports_marlin_nvfp4_moe_large_m(
+                size_n=2 * intermediate_size, size_k=hidden_size
+            )
+            and supports_marlin_nvfp4_moe_large_m(
+                size_n=hidden_size, size_k=intermediate_size
+            )
+        )
 
         # post_expert_norm is unknown until set_post_expert_norm; start with the
         # OSS default (standard, eps=1e-8) and rebuild when the real module arrives.
@@ -405,6 +425,16 @@ class MuseSpark1xFp4Experts(nn.Module):
         if expert_map is not None:
             local_topk_ids = _map_topk_ids_to_local_experts(local_topk_ids, expert_map)
         local_topk_ids = local_topk_ids.contiguous()
+        if (
+            self._use_large_m_gemm
+            and hidden_states.dtype == torch.bfloat16
+            and num_tokens * topk
+            >= _LARGE_M_MIN_ROUTES_PER_EXPERT * self.global_num_experts
+        ):
+            expert_outputs = self._large_m_expert_outputs(
+                hidden_states=hidden_states, local_topk_ids=local_topk_ids
+            )
+            return expert_outputs, local_topk_ids
         topk_weights = topk_scores.to(torch.float32).contiguous()
 
         for block_size_m in _MARLIN_BLOCK_SIZE_M_CANDIDATES:
@@ -516,6 +546,72 @@ class MuseSpark1xFp4Experts(nn.Module):
             expert_ids_are_sorted=True,
             has_inactive_prefix_count=expert_map is None,
         ).view(num_tokens, topk, size_k), local_topk_ids
+
+    def _large_m_expert_outputs(
+        self, *, hidden_states: torch.Tensor, local_topk_ids: torch.Tensor
+    ) -> torch.Tensor:
+        """``_marlin_expert_outputs`` for large batches: the same Marlin-packed
+        weights through a tensor-core grouped GEMM that matches Marlin's
+        arithmetic up to FP32 summation order."""
+        from sglang.kernels.ops.activation.activation import silu_and_mul
+        from sglang.srt.layers.moe.fused_moe_triton import moe_align_block_size
+
+        num_tokens, size_k = hidden_states.shape
+        topk = local_topk_ids.shape[1]
+        size_n = self.intermediate_size_per_partition
+        gemm1_n = 2 * size_n
+        align_num_experts = (
+            self.global_num_experts
+            if self._expert_map is not None
+            else self.num_local_experts
+        )
+        sorted_token_ids, expert_ids, num_tokens_post_padded = moe_align_block_size(
+            local_topk_ids, LARGE_M_BLOCK_M, align_num_experts
+        )
+        routing = dict(
+            sorted_token_ids=sorted_token_ids,
+            expert_ids=expert_ids,
+            num_tokens_post_padded=num_tokens_post_padded,
+            num_inactive_routes=(local_topk_ids < 0).sum(dtype=torch.int32),
+        )
+
+        cache2 = torch.empty(
+            (num_tokens * topk, size_n),
+            device=hidden_states.device,
+            dtype=hidden_states.dtype,
+        )
+        cache13 = torch.empty(
+            (num_tokens * topk * max(gemm1_n, size_k),),
+            device=hidden_states.device,
+            dtype=hidden_states.dtype,
+        )
+        cache1 = cache13[: num_tokens * topk * gemm1_n].view(-1, gemm1_n)
+        cache3 = cache13[: num_tokens * topk * size_k].view(-1, size_k)
+
+        marlin_nvfp4_moe_large_m_gemm(
+            a=hidden_states,
+            c=cache1,
+            b_q_weight=self.w13_weight,
+            b_scales=self.w13_weight_scale,
+            global_scale=self.w13_weight_scale_2,
+            top_k=topk,
+            size_n=gemm1_n,
+            size_k=size_k,
+            **routing,
+        )
+        silu_and_mul(cache1, cache2, expert_ids=local_topk_ids.view(-1), expert_step=1)
+        marlin_nvfp4_moe_large_m_gemm(
+            a=cache2,
+            c=cache3,
+            b_q_weight=self.w2_weight,
+            b_scales=self.w2_weight_scale,
+            global_scale=self.w2_weight_scale_2,
+            top_k=1,
+            size_n=size_k,
+            size_k=size_n,
+            **routing,
+        )
+        return cache3.view(num_tokens, topk, size_k)
 
     def _forward_marlin(
         self,

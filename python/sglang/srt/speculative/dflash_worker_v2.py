@@ -92,6 +92,10 @@ from sglang.srt.speculative.lilicorr_utils import (
     resolve_sampling_enabled,
     target_input_embeddings,
 )
+from sglang.srt.speculative.prompt_lookup_assist import (
+    PromptLookupAssist,
+    history_fits,
+)
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.speculative.spec_sampling_mask import (
     SpeculativeSamplingMaskCapture,
@@ -606,6 +610,8 @@ class DFlashWorkerV2(BaseSpecWorker):
         # gather's implicit nonzero D2H + lengths.max().item()); keep it only
         # for platforms without GPU triton.
         self._use_triton_compact_rebuild = supports_gpu_triton
+        # Built in init_cuda_graphs, once the request-to-token pool exists.
+        self._prompt_lookup: Optional[PromptLookupAssist] = None
         self._accept_bonus_buffer_cap: int = 0
         self._accept_bonus_buffer_slot: int = 0
         self._accept_len_buf: Optional[torch.Tensor] = None
@@ -750,6 +756,59 @@ class DFlashWorkerV2(BaseSpecWorker):
             )
             if target_dp_enabled and not _is_npu and self.selector is not None:
                 self._warm_eager_selector()
+        self._prompt_lookup = self._build_prompt_lookup()
+
+    def _build_prompt_lookup(self) -> Optional[PromptLookupAssist]:
+        """Build the prompt-lookup assist and compile its kernels before serving."""
+        num_drafts = int(self.block_size) - 1
+        num_slots, max_len = self.model_runner.req_to_token_pool.req_to_token.shape
+        if (
+            not self._use_triton_prepare_block
+            or num_drafts < 1
+            or not history_fits(num_slots=num_slots, max_len=max_len)
+        ):
+            return None
+        # No fallback here or at run time: a rank that dropped the assist alone
+        # would verify a different block than its TP peers.
+        assist = PromptLookupAssist(
+            num_slots=num_slots,
+            max_len=max_len,
+            num_drafts=num_drafts,
+            device=torch.device(self.device),
+        )
+        assist.warm_up()
+        return assist
+
+    def _fill_draft_tokens(
+        self,
+        *,
+        batch: ScheduleBatch,
+        prefix_lens: torch.Tensor,
+        draft_next: torch.Tensor,
+        draft_tokens: torch.Tensor,
+    ) -> bool:
+        """Fill the block's drafts; returns whether the prompt lookup spliced them."""
+        # A sampled proposal carries its own probabilities; leave it untouched.
+        if (
+            self._prompt_lookup is not None
+            and self._selector_sample is None
+            and _is_all_greedy(batch.sampling_info)
+        ):
+            self._prompt_lookup.splice(
+                slots=batch.req_pool_indices,
+                prefix_lens=prefix_lens,
+                drafts=draft_next.contiguous(),
+                block_tokens=draft_tokens,
+            )
+            return True
+        draft_tokens[:, 1:].copy_(draft_next)
+        if self._prompt_lookup is not None:
+            self._prompt_lookup.record(
+                slots=batch.req_pool_indices,
+                prefix_lens=prefix_lens,
+                block_tokens=draft_tokens,
+            )
+        return False
 
     def _warm_eager_selector(self) -> None:
         # Build selector kernels before serving rather than under the watchdog.
@@ -2415,6 +2474,12 @@ class DFlashWorkerV2(BaseSpecWorker):
             # Avoid copying large hidden-state buffers to CPU in overlap scheduling.
             logits_output.hidden_states = None
 
+            if self._prompt_lookup is not None:
+                for req in batch.reqs:
+                    self._prompt_lookup.load_prompt(
+                        slot=req.kv.req_pool_idx, token_ids=req.get_fill_ids()
+                    )
+
             batch_output.next_draft_input = self._make_next_draft_input_prefill(
                 bonus_tokens=next_token_ids,
                 seq_lens=new_seq_lens,
@@ -2809,7 +2874,12 @@ class DFlashWorkerV2(BaseSpecWorker):
 
         draft_tokens = self._draft_block_tokens_buf[:bs]
         draft_tokens[:, 0].copy_(block_ids[:, 0])
-        draft_tokens[:, 1:].copy_(draft_next)
+        lookup_spliced = self._fill_draft_tokens(
+            batch=batch,
+            prefix_lens=prefix_lens,
+            draft_next=draft_next,
+            draft_tokens=draft_tokens,
+        )
 
         # Must stay ahead of the target verify launch below.
         grammar_tree = (
@@ -2934,6 +3004,10 @@ class DFlashWorkerV2(BaseSpecWorker):
             bs=bs,
             target_predict=target_predict,
         )
+        if lookup_spliced and self._prompt_lookup is not None:
+            self._prompt_lookup.observe(
+                num_correct_drafts=accept_len, bonus_tokens=bonus
+            )
 
         sampling_mask_capture = SpeculativeSamplingMaskCapture.from_logits(
             sampling_info,

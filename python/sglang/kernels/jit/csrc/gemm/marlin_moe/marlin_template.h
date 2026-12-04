@@ -1390,7 +1390,8 @@ __global__ void Marlin(
       for (int i = 0; i < thread_m_blocks; i++) {
         if constexpr (m_block_size_8) {
           mma_trans<scalar_t>(frag_a[k2][i], frag_b0, frag_b1, frag_c[i][j][0]);
-        } else {
+        } else if (i * 16 < block_num_valid_tokens) {
+          // Valid rows lead a routing block; a sub-tile of padding accumulates nothing that is stored.
           mma<scalar_t>(frag_a[k2][i], frag_b0, frag_c[i][j][0]);
           mma<scalar_t>(frag_a[k2][i], frag_b1, frag_c[i][j][1]);
         }
