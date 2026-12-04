@@ -1104,19 +1104,23 @@ class LogitsProcessor(nn.Module):
         """``argmax`` of the full softcapped logits from a target-verify vocab
         shard, gathering only each rank's row maxima. Ties resolve to the lowest
         vocab index, as ``torch.argmax`` over the gathered row does."""
+        from sglang.srt.layers import muse_spark_opt
         group = get_parallel().tp_group
         num_tokens, shard_width = logits.shape
         col_offset = group.rank_in_group * shard_width
         valid_width = max(0, min(shard_width, self.vocab_size - col_offset))
-        local = softcap_row_argmax(
-            logits, self.final_logit_softcapping, valid_width, col_offset
+        local = muse_spark_opt.row_argmax(
+            softcap_row_argmax,
+            logits,
+            self.final_logit_softcapping,
+            valid_width,
+            col_offset,
         )
         gathered = torch.empty(
             (group.world_size, num_tokens, 2), dtype=local.dtype, device=local.device
         )
         group.all_gather_into_tensor(gathered.view(-1, 2), local)
-        best_rank = gathered[..., 0].argmax(dim=0, keepdim=True)
-        return gathered[..., 1].gather(0, best_rank).squeeze(0).long()
+        return muse_spark_opt.rank_select(gathered)
 
     def _gather_softcap_fused(
         self,

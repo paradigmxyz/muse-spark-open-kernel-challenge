@@ -29,6 +29,7 @@ from sglang.kernels.ops.layernorm.muse_spark_rmsnorm_nvfp4_quant import (
 from sglang.kernels.ops.moe.muse_spark_post_expert_finalize_triton import (
     fused_post_expert_norm_weighted_sum,
 )
+from sglang.srt.layers import muse_spark_opt
 from sglang.srt.layers.moe import MoeRunnerBackend, get_moe_runner_backend
 from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
 from sglang.srt.layers.muse_spark.muse_spark_nvfp4_moe import (
@@ -537,9 +538,17 @@ class MuseSpark1xFp4Experts(nn.Module):
                 "SM100+ with --moe-runner-backend flashinfer_trtllm instead."
             )
         if pre_expert_norm is not None:
-            hidden_states = pre_expert_norm(hidden_states)
-        expert_outputs, local_topk_ids = self._marlin_expert_outputs(
-            hidden_states, topk_scores, topk_ids
+            hidden_states = muse_spark_opt.pre_expert_norm(pre_expert_norm, hidden_states)
+        fused = muse_spark_opt.fused_experts(
+            self, hidden_states=hidden_states, topk_scores=topk_scores, topk_ids=topk_ids
+        )
+        if fused is not None:
+            return fused
+        expert_outputs, local_topk_ids = muse_spark_opt.expert_outputs(
+            self,
+            hidden_states=hidden_states,
+            topk_scores=topk_scores,
+            topk_ids=topk_ids,
         )
         if self._post_expert_norm is not post_expert_norm:
             self.set_post_expert_norm(post_expert_norm)

@@ -192,6 +192,7 @@ from sglang.srt.managers.io_struct import (
     UpdateWeightVersionReqOutput,
     sock_send,
 )
+from sglang.srt.managers.admission_gate import AdmissionGate
 from sglang.srt.managers.load_snapshot import create_load_snapshot_writer
 from sglang.srt.managers.min_free_slots_delayer import (
     MinFreeSlotsDelayer,
@@ -669,6 +670,7 @@ class Scheduler(
 
         # Init schedule policy and new token estimation
         self.init_schedule_policy()
+        self.init_admission_gate()
 
         # Init watchdog, memory saver, input blocker and recv skipper
         self.init_watch_dog_memory_saver_input_blocker()
@@ -1431,6 +1433,11 @@ class Scheduler(
             scheduler=self,
             metrics_collector_context=self.metrics_collector_context,
             metrics_collector=self.metrics_collector,
+        )
+    def init_admission_gate(self):
+        self.admission_gate = AdmissionGate(
+            stock_delayer=self.min_free_slots_delayer,
+            log_enabled=get_parallel().attn_tp_rank == 0,
         )
 
     def init_schedule_policy(self):
@@ -4022,6 +4029,11 @@ class Scheduler(
         if ret:
             set_schedule_time_batch(ret)
 
+        self.admission_gate.on_plan(
+            batch=ret,
+            running_bs=len(running_batch.reqs),
+            waiting_len=len(self.waiting_queue),
+        )
         return NextBatchPlan(batch_to_run=ret, running_batch=running_batch)
 
     def get_num_allocatable_reqs(
@@ -4102,15 +4114,12 @@ class Scheduler(
 
         running_bs = len(running_batch.reqs)
         # Skipped during a chunked prefill: that pass must proceed regardless.
-        if (
-            self.min_free_slots_delayer is not None
-            and self.chunked_req is None
-            and self.min_free_slots_delayer.should_delay(
-                running_bs=running_bs,
-                num_allocatable_reqs=self.get_num_allocatable_reqs(
-                    running_bs, running_batch=running_batch
-                ),
-            )
+        if self.chunked_req is None and self.admission_gate.should_delay(
+            running_bs=running_bs,
+            num_allocatable_reqs=self.get_num_allocatable_reqs(
+                running_bs, running_batch=running_batch
+            ),
+            waiting_queue=self.waiting_queue,
         ):
             return None, running_batch
 
@@ -4173,6 +4182,7 @@ class Scheduler(
             prefill_tile_block_m=prefill_tile_block_m,
         )
 
+        adder.new_chunk_cap = self.admission_gate.busy_chunk_cap(running_bs=running_bs)
         if self.chunked_req is not None:
             self.chunked_req.init_next_round_input()
             adder.chunked_req_limit = self.policy.shortest_prefill_chunk_limit(
@@ -4181,6 +4191,14 @@ class Scheduler(
                 adder.rem_chunk_tokens or 0,
                 self.page_size,
             )
+            if adder.chunked_req_limit is None:
+                adder.chunked_req_limit = self.admission_gate.chunk_limit(
+                    budget=adder.rem_chunk_tokens or 0,
+                    page_size=self.page_size,
+                    waiting_queue=self.waiting_queue,
+                    tree_cache=self.tree_cache,
+                    running_bs=running_bs,
+                )
             self.chunked_req = adder.add_chunked_req(self.chunked_req)
 
         if self.enable_lora:

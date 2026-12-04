@@ -36,6 +36,7 @@ _CLUSTER_SIZES = (1, 2, 4, 8, 16)
 # by 0.3-0.5 us per call at M<=32.
 _SMALL_M = 192
 _SMALL_M_THREAD_CHOICES = (256, 512, 1024, 128)
+SM90_CLUSTER_RULES = ()
 
 
 def _launch_config(hidden_size: int, num_tokens: int) -> tuple[int, bool]:
@@ -81,6 +82,25 @@ def _cluster_size_for_shape(hidden_size: int, num_tokens: int) -> int:
     while cluster_size > 1 and _cluster_num_threads(hidden_size, cluster_size) is None:
         cluster_size //= 2
     return cluster_size
+def sm90_cluster_size(hidden_size: int, num_tokens: int) -> int:
+    """The cluster size SM90_CLUSTER_RULES picks for this shape (1 when no rule matches)."""
+    for max_tokens, cluster_size in SM90_CLUSTER_RULES:
+        if num_tokens <= max_tokens:
+            while cluster_size > 1 and _cluster_num_threads(hidden_size, cluster_size) is None:
+                cluster_size //= 2
+            return cluster_size
+    return 1
+def _auto_cluster_size(
+    device: torch.device, hidden_size: int, num_tokens: int, pre_norm_bf16: bool
+) -> int:
+    if pre_norm_bf16:
+        return 1
+    major = torch.cuda.get_device_capability(device)[0]
+    if major >= 10:
+        return _cluster_size_for_shape(hidden_size, num_tokens)
+    if major == 9:
+        return sm90_cluster_size(hidden_size, num_tokens)
+    return 1
 
 
 def norm_residual_launch_config(
@@ -184,12 +204,7 @@ def fused_norm_residual(
 
     auto_cluster = cluster_size is None
     if auto_cluster:
-        supports_clusters = torch.cuda.get_device_capability(branch.device)[0] >= 10
-        cluster_size = (
-            _cluster_size_for_shape(hidden_size, m)
-            if supports_clusters and not pre_norm_bf16
-            else 1
-        )
+        cluster_size = _auto_cluster_size(branch.device, hidden_size, m, pre_norm_bf16)
 
     assert cluster_size is not None
     num_threads, prefetch_weights = _cluster_launch_config(hidden_size, m, cluster_size)
