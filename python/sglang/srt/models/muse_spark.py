@@ -107,6 +107,13 @@ logger = logging.getLogger(__name__)
 # FusedMoE shard ids that expert weight loaders expect per checkpoint projection.
 _EXPERT_SHARD_IDS = {"gate_proj": "w1", "up_proj": "w3", "down_proj": "w2"}
 
+# Prefill batches with at least this many tokens split the replicated pooler and
+# unpooler GEMMs across TP ranks by token shard: every rank multiplies one
+# 1 / world slice of the rows and the slices are all-gathered. Smaller batches
+# keep the replicated GEMM, where the extra collectives cost more than the
+# redundant rows they remove.
+_ROW_PARALLEL_PROJ_MIN_TOKENS = 4096
+
 
 class MuseSpark1xLogitsProcessor(OSSLogitsProcessor):
     """Public logits pipeline with the checkpoint-requested accumulator dtype."""
@@ -553,6 +560,17 @@ class MuseSpark1xMoE(nn.Module):
             reserve_projection_workspace(
                 ca_comm, max(self.expert_hidden_size, self.hidden_size)
             )
+        # Large prefill batches can shard the pooler/unpooler GEMMs across TP ranks
+        # (_row_parallel_proj). Validated on Hopper, where the larger-batch
+        # gemm_ag and SP prefill paths are unavailable.
+        self._row_parallel_proj_eligible = (
+            self.pre_expert_proj is not None
+            and not _is_cpu
+            and self.tp_size > 1
+            and self.moe_tp_size == 1
+            and is_cuda()
+            and get_device_capability()[0] == 9
+        )
         self.pre_expert_norm = MuseSpark1xRMSNorm(
             self.expert_hidden_size,
             eps=config.rms_norm_eps,
@@ -705,16 +723,67 @@ class MuseSpark1xMoE(nn.Module):
                 )
                 ar_workspace.fallback_logged = True
             ar_workspace = None
+        row_parallel = ar_workspace is None and self._use_row_parallel_proj(
+            hidden_states
+        )
         output = self._forward_experts(
             hidden_states,
             router_input,
             ar_workspace=ar_workspace,
+            row_parallel=row_parallel,
         )
-        return self._reduce_and_unpool(output, already_reduced=ar_workspace is not None)
+        return self._reduce_and_unpool(
+            output,
+            already_reduced=ar_workspace is not None,
+            row_parallel=row_parallel,
+        )
+
+    def _use_row_parallel_proj(self, hidden_states: torch.Tensor) -> bool:
+        """Whether this batch shards the replicated pooler/unpooler across TP ranks.
+
+        Depends only on the batch shape and construction-time configuration, so
+        every rank makes the same choice and issues the same collectives.
+        """
+        num_tokens = hidden_states.shape[0]
+        return (
+            self._row_parallel_proj_eligible
+            and hidden_states.dtype == torch.bfloat16
+            and num_tokens >= _ROW_PARALLEL_PROJ_MIN_TOKENS
+            and num_tokens % self.tp_size == 0
+            and not getattr(get_forward(), "sp_active", False)
+        )
+
+    def _row_parallel_proj(
+        self, rows: torch.Tensor, weight: torch.Tensor
+    ) -> torch.Tensor:
+        """Project this rank's token shard and all-gather the full ``[M, N]`` result.
+
+        ``rows`` is this rank's ``[M / world, K]`` slice of an input that every
+        rank holds or reduces identically, so gathering the per-rank outputs in
+        rank order reproduces the replicated ``x @ weight.T``.
+        """
+        tp_group = get_parallel().tp_group
+        local = bf16_gemm_dispatch(rows, weight, None)
+        output = local.new_empty((local.shape[0] * tp_group.world_size, local.shape[1]))
+        tp_group.all_gather_into_tensor(output, local)
+        return output
 
     def _reduce_and_unpool(
-        self, output: torch.Tensor, *, already_reduced: bool = False
+        self,
+        output: torch.Tensor,
+        *,
+        already_reduced: bool = False,
+        row_parallel: bool = False,
     ) -> torch.Tensor:
+        if row_parallel:
+            # Reduce-scatter leaves this rank the summed expert output of its
+            # token shard; unpool that shard only and all-gather the result.
+            tp_group = get_parallel().tp_group
+            local = output.new_empty(
+                (output.shape[0] // tp_group.world_size, output.shape[1])
+            )
+            tp_group.reduce_scatter_tensor(local, output)
+            return self._row_parallel_proj(local, self.post_expert_proj.weight)
         # Expert TP already reduced across ranks, before its post-expert norm.
         if (
             self.tp_size > 1
@@ -774,6 +843,7 @@ class MuseSpark1xMoE(nn.Module):
         router_input: Optional[torch.Tensor] = None,
         *,
         ar_workspace=None,
+        row_parallel: bool = False,
     ) -> torch.Tensor:
         if hidden_states.shape[0] == 0:
             return hidden_states.new_zeros((0, self.expert_hidden_size))
@@ -806,6 +876,13 @@ class MuseSpark1xMoE(nn.Module):
             expert_input = hidden_states
         elif _is_cpu:
             expert_input, _ = self.pre_expert_proj(hidden_states)
+        elif row_parallel:
+            tp_group = get_parallel().tp_group
+            shard = hidden_states.shape[0] // tp_group.world_size
+            expert_input = self._row_parallel_proj(
+                hidden_states.narrow(0, tp_group.rank_in_group * shard, shard),
+                self.pre_expert_proj.weight,
+            )
         else:
             comm = get_parallel().tp_group.ca_comm if self.tp_size > 1 else None
             if (

@@ -14,6 +14,9 @@ as the no-post-norm fallback and reference.
 
 from __future__ import annotations
 
+import logging
+import time
+from functools import lru_cache
 from typing import TYPE_CHECKING, Optional
 
 import torch
@@ -29,13 +32,14 @@ from sglang.kernels.ops.layernorm.muse_spark_rmsnorm_nvfp4_quant import (
 from sglang.kernels.ops.moe.muse_spark_post_expert_finalize_triton import (
     fused_post_expert_norm_weighted_sum,
 )
+from sglang.srt.environ import envs
 from sglang.srt.layers.moe import MoeRunnerBackend, get_moe_runner_backend
 from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
 from sglang.srt.layers.muse_spark.muse_spark_nvfp4_moe import (
     MuseSparkNvFp4FusedMoEMethod,
 )
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
-from sglang.srt.utils.common import get_device_capability, is_cuda
+from sglang.srt.utils.common import get_device_capability, is_cuda, print_warning_once
 
 if TYPE_CHECKING:
     from sglang.srt.layers.communication.muse_spark_finalize_workspace import (
@@ -51,6 +55,197 @@ _NVFP4_PER_TOKEN_SCALE_INV = 1.0 / (448.0 * 6.0)
 
 _MARLIN_SHAPE_ALIGNMENT = 64
 _MARLIN_BLOCK_SIZE_M_CANDIDATES = (8, 16, 32, 48, 64)
+
+# Prefill batches of at least this many tokens expand the local experts' NVFP4
+# weights to BF16 and use DeepGEMM grouped GEMMs. The expansion has a fixed cost
+# per call, so smaller batches stay on Marlin.
+_BF16_GROUPED_GEMM_MIN_TOKENS = 4096
+# Upper bound on the transient BF16 copy of one projection's local expert
+# weights. Larger layouts stay on Marlin: without expert parallelism, 256 local
+# experts of 4096 x 4096 would need 8 GiB, while 32 of them need 1 GiB.
+_BF16_GROUPED_GEMM_MAX_DENSE_BYTES = 2 << 30
+# The start-up self-test compares each grouped GEMM with an FP32 matmul of the
+# same BF16 operands; BF16 output rounding alone gives a relative error of
+# about 2e-3.
+_BF16_GROUPED_GEMM_SELF_TEST_RTOL = 2e-2
+
+logger = logging.getLogger(__name__)
+
+
+class _BF16GroupedGemm:
+    """DeepGEMM grouped GEMMs over BF16 expansions of Marlin NVFP4 experts.
+
+    One instance serves all layers with the same expert shapes in a process.
+    The expanded weights keep Marlin's internal 2**-119 exponent offset, so each
+    GEMM output is rounded to BF16 where the Marlin kernel rounds it, and the
+    per-expert global scales are applied afterwards with the same BF16 multiply
+    Marlin uses. Routes are packed per expert into 128-row aligned segments,
+    the psum layout DeepGEMM reads.
+    """
+
+    def __init__(self, num_experts: int):
+        from deep_gemm import m_grouped_bf16_gemm_nt_contiguous
+
+        from sglang.kernels.ops.moe.ep_moe_kernels import (
+            ep_scatter,
+            fused_moe_dispatch_index,
+        )
+        from sglang.kernels.ops.moe.muse_spark_nvfp4_dequant import dequant_marlin_nvfp4
+        from sglang.kernels.ops.moe.muse_spark_post_expert_finalize_triton import (
+            fused_scaled_silu_and_mul,
+        )
+        from sglang.kernels.ops.moe.triton_pad_expert_counts import pad_expert_counts
+
+        self.num_experts = num_experts
+        # None until the self-test has run, then whether the path is used.
+        self.enabled: Optional[bool] = None
+        self.self_test_errors: list[float] = []
+        self.dequant = dequant_marlin_nvfp4
+        self.activate = fused_scaled_silu_and_mul
+        self._dispatch = fused_moe_dispatch_index
+        self._pad = pad_expert_counts
+        self._scatter = ep_scatter
+        self._gemm = m_grouped_bf16_gemm_nt_contiguous
+
+    def gemm(self, a, b, output, ends):
+        """Write ``a @ b[e].T`` for each expert segment of ``a`` into ``output``."""
+        # A fixed per-expert row hint keeps the kernel choice independent of the
+        # batch, so CUDA graph capture does not trigger shape-dependent JIT.
+        self._gemm(
+            a, b, output, ends, use_psum_layout=True, expected_m_for_psum_layout=128
+        )
+
+    def pack(self, x, ids, expert_start):
+        """Scatter the routed rows of ``x`` into per-expert 128-row segments.
+
+        Returns the packed rows, the local expert of every packed row (-1 for
+        padding), the packed row of every route, and each segment's end, which
+        is its aligned start plus its true route count.
+        """
+        nonempty = min(ids.numel(), self.num_experts)
+        rows = 128 * (nonempty + (ids.numel() - nonempty) // 128)
+        counts, _ = self._dispatch(ids, self.num_experts, 1, expert_start=expert_start)
+        padded = self._pad(counts, 128, rows)
+        packed = torch.empty((rows, x.shape[1]), dtype=x.dtype, device=x.device)
+        placeholder = torch.empty((rows, 1), dtype=torch.float32, device=x.device)
+        ends = torch.empty(self.num_experts, dtype=torch.int32, device=x.device)
+        indices = torch.empty(rows, dtype=torch.int32, device=x.device)
+        src2dst = torch.empty_like(ids)
+        self._scatter(
+            x.contiguous(),
+            None,
+            ids,
+            padded,
+            counts,
+            ends,
+            packed,
+            placeholder,
+            indices,
+            src2dst,
+            expert_alignment=128,
+            expert_start=expert_start,
+        )
+        return packed, indices, src2dst, ends
+
+    def self_test(self, layer) -> bool:
+        """Compile and spot-check the three projection GEMMs once per process.
+
+        Each projection multiplies a fixed-seed random 128-row BF16 input by the
+        last local expert's expanded weights and compares the result with an
+        FP32 matmul of the same operands. The expanded weights carry Marlin's
+        2**-119 offset (magnitudes near 1e-34), which FP32 represents without
+        underflow, so the reference is not rounded to BF16; the error norms are
+        reduced in FP64. Any error or a relative error above the tolerance keeps
+        Marlin.
+        """
+        if self.enabled is not None:
+            return self.enabled
+        started = time.monotonic()
+        device = layer.w13_weight.device
+        width = layer.intermediate_size_per_partition
+        last = self.num_experts - 1
+        generator = torch.Generator(device=device).manual_seed(0)
+        # Every row goes to the last local expert; the other segments are empty.
+        ends = torch.zeros(self.num_experts, dtype=torch.int32, device=device)
+        ends[last] = 128
+        errors = []
+        try:
+            for weight, scales, n_start, n_end in (
+                (layer.w13_weight, layer.w13_weight_scale, 0, width),
+                (layer.w13_weight, layer.w13_weight_scale, width, 2 * width),
+                (layer.w2_weight, layer.w2_weight_scale, 0, layer.hidden_size),
+            ):
+                dense = self.dequant(
+                    weight, scales, n_start=n_start, n_end=n_end, restore_exponent=False
+                )
+                x = torch.randn(
+                    (128, dense.shape[-1]), generator=generator, device=device
+                ).to(torch.bfloat16)
+                y = torch.empty(
+                    (128, n_end - n_start), dtype=torch.bfloat16, device=device
+                )
+                self.gemm(x, dense, y, ends)
+                # Reduce in FP64: squares of values near 1e-34 underflow in FP32.
+                reference = (x.float() @ dense[last].float().T).double()
+                error = (y.double() - reference).norm()
+                if error > 0:
+                    error = error / reference.norm()
+                errors.append(float(error))
+                # Keep one projection's expansion alive at a time.
+                del dense, x, y, reference
+                if not errors[-1] <= _BF16_GROUPED_GEMM_SELF_TEST_RTOL:
+                    raise RuntimeError(
+                        f"relative error {errors[-1]:.3g} exceeds "
+                        f"{_BF16_GROUPED_GEMM_SELF_TEST_RTOL:g}"
+                    )
+            self.enabled = True
+            logger.info(
+                "BF16 grouped MoE enabled for batches of at least %d tokens",
+                _BF16_GROUPED_GEMM_MIN_TOKENS,
+            )
+        except Exception as exc:
+            self.enabled = False
+            logger.warning("BF16 grouped MoE disabled after self-test: %s", exc)
+        logger.debug(
+            "BF16 grouped MoE self-test took %.2fs; relative errors %s",
+            time.monotonic() - started,
+            ", ".join(f"{e:.2e}" for e in errors),
+        )
+        self.self_test_errors = errors
+        return self.enabled
+
+
+@lru_cache(maxsize=None)
+def _get_bf16_grouped_backend(device, num_experts, hidden_size, intermediate_size):
+    """One backend per device and expert shape, or None without DeepGEMM."""
+    try:
+        return _BF16GroupedGemm(num_experts)
+    except Exception as exc:
+        logger.warning("BF16 grouped MoE backend unavailable: %s", exc)
+        return None
+
+
+def _marlin_block_size_m(num_tokens: int, topk: int, num_experts: int) -> int:
+    """Pick Marlin's row-block size from the expected routes per expert.
+
+    ``num_experts`` is the global expert count. Under expert parallelism every
+    rank routes all tokens but runs only its local experts, so a local expert
+    receives ``num_tokens * topk / num_experts`` routes on average; dividing by
+    the local count instead over-sizes the block by the EP factor.
+
+    Marlin multiplies whole blocks: rows past an expert's routes are computed
+    and discarded, while an expert with more routes than one block streams its
+    weights again for every extra block. Expert popularity is skewed, so the
+    block leaves 2x headroom over the mean, and the 8-row block is kept only
+    while the average expert receives less than one route.
+    """
+    routes_per_expert = num_tokens * topk / num_experts
+    if routes_per_expert < 1:
+        return _MARLIN_BLOCK_SIZE_M_CANDIDATES[0]
+    for block_size_m in _MARLIN_BLOCK_SIZE_M_CANDIDATES[1:]:
+        if block_size_m >= 2 * routes_per_expert:
+            return block_size_m
+    return _MARLIN_BLOCK_SIZE_M_CANDIDATES[-1]
 
 
 def _resolve_moe_runner_backend():
@@ -132,6 +327,18 @@ class MuseSpark1xFp4Experts(nn.Module):
         capability = get_device_capability() if is_cuda() else None
         self.use_marlin = self.moe_runner_backend.is_marlin()
         self._sm_major = capability[0] if capability is not None else 0
+        # Large Marlin prefill batches may run as BF16 grouped GEMMs instead
+        # (_BF16GroupedGemm); these conditions are fixed at construction.
+        self._bf16_grouped_eligible = (
+            self.use_marlin
+            and self._sm_major == 9
+            and envs.SGLANG_ENABLE_JIT_DEEPGEMM.get()
+            and hidden_size % 64 == 0
+            and intermediate_size % 64 == 0
+            and num_local_experts * hidden_size * intermediate_size * 2
+            <= _BF16_GROUPED_GEMM_MAX_DENSE_BYTES
+        )
+        self._bf16_grouped_backend: Optional[_BF16GroupedGemm] = None
         if not self.use_marlin and capability is not None and capability < (10, 0):
             raise ValueError(
                 f"--moe-runner-backend {self.moe_runner_backend.value} needs a "
@@ -407,9 +614,7 @@ class MuseSpark1xFp4Experts(nn.Module):
         local_topk_ids = local_topk_ids.contiguous()
         topk_weights = topk_scores.to(torch.float32).contiguous()
 
-        for block_size_m in _MARLIN_BLOCK_SIZE_M_CANDIDATES:
-            if num_tokens * topk / self.num_local_experts / block_size_m < 0.9:
-                break
+        block_size_m = _marlin_block_size_m(num_tokens, topk, self.global_num_experts)
 
         if num_tokens == 1 and topk <= 32 and expert_map is None:
             from sglang.kernels.ops.moe.moe_align_single_token import (
@@ -517,6 +722,117 @@ class MuseSpark1xFp4Experts(nn.Module):
             has_inactive_prefix_count=expert_map is None,
         ).view(num_tokens, topk, size_k), local_topk_ids
 
+    def _bf16_grouped_ready(self) -> bool:
+        """Return whether this layer's shared grouped backend passed its self-test.
+
+        The first call for an expert shape builds the backend and runs its
+        self-test. It happens in the eager warmup before each prefill shape is
+        captured, so a graph captured before any self-test keeps Marlin.
+        """
+        backend = self._bf16_grouped_backend
+        if backend is not None and backend.enabled is not None:
+            return backend.enabled
+        if torch.cuda.is_current_stream_capturing():
+            print_warning_once(
+                "BF16 grouped MoE self-test has not run before CUDA graph "
+                "capture; the captured graph keeps Marlin"
+            )
+            return False
+        if backend is None:
+            backend = _get_bf16_grouped_backend(
+                self.w13_weight.device,
+                self.num_local_experts,
+                self.hidden_size,
+                self.intermediate_size_per_partition,
+            )
+            if backend is None:
+                self._bf16_grouped_eligible = False
+                return False
+            self._bf16_grouped_backend = backend
+        return backend.self_test(self)
+
+    def _bf16_grouped_expert_outputs(self, hidden_states, topk_ids):
+        """Run gate, up and down for the local experts as BF16 grouped GEMMs.
+
+        Mirrors ``_marlin_expert_outputs``: each projection is rounded to BF16
+        with the internal 2**-119 offset still applied, and the global scales
+        are multiplied in afterwards (gate/up in the SwiGLU kernel, down in the
+        finalize), the order Marlin uses. Returns the packed expert outputs, the
+        local expert of every route (-1 for other ranks), every route's packed
+        row, and the down projection's global scales.
+        """
+        backend = self._bf16_grouped_backend
+        ids = topk_ids.to(torch.int32).contiguous()
+        experts = self.num_local_experts
+        width = self.intermediate_size_per_partition
+        hidden = self.hidden_size
+        device = hidden_states.device
+        packed, indices, src2dst, ends = backend.pack(
+            hidden_states, ids, self.local_expert_offset
+        )
+        rows = packed.shape[0]
+        # One projection's expanded weights are alive at a time.
+        dense = torch.empty(
+            (experts, width, hidden), dtype=torch.bfloat16, device=device
+        )
+        gate = torch.empty((rows, width), dtype=torch.bfloat16, device=device)
+        backend.dequant(
+            self.w13_weight,
+            self.w13_weight_scale,
+            n_end=width,
+            out=dense,
+            restore_exponent=False,
+        )
+        backend.gemm(packed, dense, gate, ends)
+        backend.dequant(
+            self.w13_weight,
+            self.w13_weight_scale,
+            n_start=width,
+            out=dense,
+            restore_exponent=False,
+        )
+        up = torch.empty_like(gate)
+        backend.gemm(packed, dense, up, ends)
+        del packed
+        backend.activate(gate, up, indices, self.w13_weight_scale_2.view(-1))
+        del up
+        if hidden != width:
+            del dense
+            dense = torch.empty(
+                (experts, hidden, width), dtype=torch.bfloat16, device=device
+            )
+        backend.dequant(
+            self.w2_weight, self.w2_weight_scale, out=dense, restore_exponent=False
+        )
+        output = torch.empty((rows, hidden), dtype=torch.bfloat16, device=device)
+        backend.gemm(gate, dense, output, ends)
+        del dense, gate, indices, ends
+        local = ids - self.local_expert_offset
+        local = torch.where((local >= 0) & (local < experts), local, -1)
+        return output, local, src2dst, self.w2_weight_scale_2.view(-1)
+
+    def _forward_bf16_grouped(self, hidden_states, topk_scores, topk_ids):
+        """Grouped expert GEMMs plus the same post-expert norm and weighted sum.
+
+        The finalize reads each route's row from the packed output and
+        multiplies it by the down projection's global scale in BF16 before the
+        norm: the same multiply the Marlin kernel applies to its second GEMM's
+        output right after rounding it to BF16.
+        """
+        output, local, rows, gains = self._bf16_grouped_expert_outputs(
+            hidden_states, topk_ids
+        )
+        return fused_post_expert_norm_weighted_sum(
+            output,
+            topk_scores,
+            norm_weight=self._post_expert_norm_weight,
+            eps=self._post_expert_norm_eps,
+            weight_first=self._post_expert_norm_weight_first,
+            slot_expert_ids=local,
+            row_indices=rows,
+            expert_gains=gains,
+        )
+
     def _forward_marlin(
         self,
         hidden_states: torch.Tensor,
@@ -538,11 +854,25 @@ class MuseSpark1xFp4Experts(nn.Module):
             )
         if pre_expert_norm is not None:
             hidden_states = pre_expert_norm(hidden_states)
+        if self._post_expert_norm is not post_expert_norm:
+            self.set_post_expert_norm(post_expert_norm)
+        if (
+            self._bf16_grouped_eligible
+            and hidden_states.shape[0] >= _BF16_GROUPED_GEMM_MIN_TOKENS
+            and hidden_states.dtype == torch.bfloat16
+            and self._post_expert_norm_weight is not None
+            and self._bf16_grouped_ready()
+        ):
+            try:
+                return self._forward_bf16_grouped(hidden_states, topk_scores, topk_ids)
+            except Exception as exc:
+                self._bf16_grouped_backend.enabled = False
+                logger.warning(
+                    "BF16 grouped MoE disabled after a runtime error: %s", exc
+                )
         expert_outputs, local_topk_ids = self._marlin_expert_outputs(
             hidden_states, topk_scores, topk_ids
         )
-        if self._post_expert_norm is not post_expert_norm:
-            self.set_post_expert_norm(post_expert_norm)
         if self._post_expert_norm_weight is not None:
             return fused_post_expert_norm_weighted_sum(
                 expert_outputs,
