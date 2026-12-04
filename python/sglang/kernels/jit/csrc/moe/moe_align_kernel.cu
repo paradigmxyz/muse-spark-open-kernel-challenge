@@ -79,7 +79,7 @@ __global__ void count_and_sort_checked_expert_tokens_kernel(
   }
 }
 
-template <typename scalar_t, bool kWriteInactivePrefixCount, bool kMapInvalidExpertsToSentinel, bool kPadExpertIds>
+template <typename scalar_t, bool kWriteInactivePrefixCount, bool kMapInvalidExpertsToSentinel, bool kPadExpertIds, bool kZeroWorkspace = false>
 __global__ void moe_align_block_size_kernel(
     const scalar_t* __restrict__ topk_ids,
     int32_t* __restrict__ sorted_token_ids,
@@ -92,9 +92,16 @@ __global__ void moe_align_block_size_kernel(
     bool pad_sorted_token_ids,
     const int32_t scan_size,
     int32_t max_num_tokens_padded,
-    int32_t max_num_m_blocks) {
+    int32_t max_num_m_blocks,
+    int32_t* __restrict__ workspace_to_zero,
+    int64_t workspace_numel) {
   // Use a separate thread block to populate sorted_token_ids
   if (blockIdx.x == 1) {
+    if constexpr (kZeroWorkspace) {
+      for (int64_t i = threadIdx.x; i < workspace_numel; i += blockDim.x) {
+        workspace_to_zero[i] = 0;
+      }
+    }
     if (pad_sorted_token_ids) {
       Vec fill_vec;
       fill_vec.x = fill_vec.y = fill_vec.z = fill_vec.w = numel;
@@ -287,7 +294,8 @@ template <
     int32_t fill_threads,
     bool kWriteInactivePrefixCount,
     bool kMapInvalidExpertsToSentinel,
-    bool kPadExpertIds>
+    bool kPadExpertIds,
+    bool kZeroWorkspace = false>
 __global__ void moe_align_block_size_small_batch_expert_kernel(
     const scalar_t* __restrict__ topk_ids,
     int32_t* __restrict__ sorted_token_ids,
@@ -298,7 +306,14 @@ __global__ void moe_align_block_size_small_batch_expert_kernel(
     size_t numel,
     bool pad_sorted_token_ids,
     int32_t max_num_tokens_padded,
-    int32_t max_num_m_blocks) {
+    int32_t max_num_m_blocks,
+    int32_t* __restrict__ workspace_to_zero,
+    int64_t workspace_numel) {
+  if constexpr (kZeroWorkspace) {
+    for (int64_t i = threadIdx.x; i < workspace_numel; i += blockDim.x) {
+      workspace_to_zero[i] = 0;
+    }
+  }
   // Adapted from
   // https://github.com/vllm-project/vllm/pull/29642/files#diff-5647b1413f4ae9aacba904eca8f8a8aee9079321eadff4c10101a2c6962dcc53R226
   // Use an additional group of threads to fill sorted_token_ids.
@@ -403,7 +418,8 @@ template <
     int EXPERTS_PER_THREAD,
     bool kWriteInactivePrefixCount,
     bool kMapInvalidExpertsToSentinel,
-    bool kPadExpertIds>
+    bool kPadExpertIds,
+    bool kZeroWorkspace = false>
 __global__ void moe_align_block_size_kernel_v2(
     const scalar_t* __restrict__ topk_ids,
     int32_t* __restrict__ sorted_token_ids,
@@ -416,9 +432,16 @@ __global__ void moe_align_block_size_kernel_v2(
     int32_t* __restrict__ cumsum,
     bool pad_sorted_token_ids,
     int32_t max_num_tokens_padded,
-    int32_t max_num_m_blocks) {
+    int32_t max_num_m_blocks,
+    int32_t* __restrict__ workspace_to_zero,
+    int64_t workspace_numel) {
   // Use a separate thread block to populate sorted_token_ids
   if (blockIdx.x == 1) {
+    if constexpr (kZeroWorkspace) {
+      for (int64_t i = threadIdx.x; i < workspace_numel; i += blockDim.x) {
+        workspace_to_zero[i] = 0;
+      }
+    }
     if (pad_sorted_token_ids) {
       Vec fill_vec;
       fill_vec.x = fill_vec.y = fill_vec.z = fill_vec.w = numel;
@@ -543,8 +566,8 @@ template <
     bool kMapInvalidExpertsToSentinel = false,
     bool kPadExpertIds = false>
 struct MoeAlignBlockSizeKernel {
-  static void
-  run(tvm::ffi::TensorView topk_ids,
+  static void run(
+      tvm::ffi::TensorView topk_ids,
       int64_t num_experts,
       int64_t block_size,
       tvm::ffi::TensorView sorted_token_ids,
@@ -552,6 +575,39 @@ struct MoeAlignBlockSizeKernel {
       tvm::ffi::TensorView num_tokens_post_pad,
       tvm::ffi::TensorView cumsum_buffer,
       bool pad_sorted_token_ids) {
+    run_impl<false>(topk_ids, num_experts, block_size, sorted_token_ids, expert_ids,
+                    num_tokens_post_pad, cumsum_buffer, pad_sorted_token_ids, nullptr, 0);
+  }
+
+  static void run_with_workspace(
+      tvm::ffi::TensorView topk_ids,
+      int64_t num_experts,
+      int64_t block_size,
+      tvm::ffi::TensorView sorted_token_ids,
+      tvm::ffi::TensorView expert_ids,
+      tvm::ffi::TensorView num_tokens_post_pad,
+      tvm::ffi::TensorView cumsum_buffer,
+      bool pad_sorted_token_ids,
+      tvm::ffi::TensorView workspace_to_zero) {
+    host::TensorMatcher({-1}).with_dtype<int32_t>().with_device(topk_ids.device()).verify(workspace_to_zero);
+    run_impl<true>(topk_ids, num_experts, block_size, sorted_token_ids, expert_ids,
+                   num_tokens_post_pad, cumsum_buffer, pad_sorted_token_ids,
+                   static_cast<int32_t*>(workspace_to_zero.data_ptr()), workspace_to_zero.numel());
+  }
+
+ private:
+  template <bool kZeroWorkspace>
+  static void run_impl(
+      tvm::ffi::TensorView topk_ids,
+      int64_t num_experts,
+      int64_t block_size,
+      tvm::ffi::TensorView sorted_token_ids,
+      tvm::ffi::TensorView expert_ids,
+      tvm::ffi::TensorView num_tokens_post_pad,
+      tvm::ffi::TensorView cumsum_buffer,
+      bool pad_sorted_token_ids,
+      int32_t* workspace_to_zero,
+      int64_t workspace_numel) {
     using namespace host;
 
     auto device = topk_ids.device();
@@ -594,7 +650,8 @@ struct MoeAlignBlockSizeKernel {
           fill_threads,
           kWriteInactivePrefixCount,
           kMapInvalidExpertsToSentinel,
-          kPadExpertIds>;
+          kPadExpertIds,
+          kZeroWorkspace>;
       LaunchKernel(dim3(1), dim3(fill_threads + num_thread), stream, shared_mem_size)(
           kernel,
           topk_ids_ptr,
@@ -606,13 +663,13 @@ struct MoeAlignBlockSizeKernel {
           numel,
           pad_sorted_token_ids,
           (int32_t)max_num_tokens_padded,
-          static_cast<int32_t>(expert_ids.numel()));
+          static_cast<int32_t>(expert_ids.numel()), workspace_to_zero, workspace_numel);
     } else if (num_experts <= 1024) {
       const size_t scan_size = host::round_up_pow2(static_cast<uint32_t>(num_experts));
       const size_t shared_mem_size = (num_experts + (num_experts + 1) + scan_size + WARP_SIZE) * sizeof(int32_t);
 
       auto align_kernel = moe::
-          moe_align_block_size_kernel<scalar_t, kWriteInactivePrefixCount, kMapInvalidExpertsToSentinel, kPadExpertIds>;
+          moe_align_block_size_kernel<scalar_t, kWriteInactivePrefixCount, kMapInvalidExpertsToSentinel, kPadExpertIds, kZeroWorkspace>;
       LaunchKernel(dim3(2), dim3(threads), stream, shared_mem_size)(
           align_kernel,
           topk_ids_ptr,
@@ -626,7 +683,7 @@ struct MoeAlignBlockSizeKernel {
           pad_sorted_token_ids,
           (int32_t)scan_size,
           (int32_t)max_num_tokens_padded,
-          static_cast<int32_t>(expert_ids.numel()));
+          static_cast<int32_t>(expert_ids.numel()), workspace_to_zero, workspace_numel);
 
       const int block_threads = std::min(256, threads);
       const int num_blocks = (numel + block_threads - 1) / block_threads;
@@ -661,7 +718,8 @@ struct MoeAlignBlockSizeKernel {
             EPT,
             kWriteInactivePrefixCount,
             kMapInvalidExpertsToSentinel,
-            kPadExpertIds>;
+            kPadExpertIds,
+            kZeroWorkspace>;
         LaunchKernel(dim3(2), dim3(threads), stream, shared_mem_size)(
             v2_kernel,
             topk_ids_ptr,
@@ -675,7 +733,7 @@ struct MoeAlignBlockSizeKernel {
             cumsum_buffer_ptr,
             pad_sorted_token_ids,
             (int32_t)max_num_tokens_padded,
-            static_cast<int32_t>(expert_ids.numel()));
+            static_cast<int32_t>(expert_ids.numel()), workspace_to_zero, workspace_numel);
       };
 
       if (padded_num_experts <= 2048) {

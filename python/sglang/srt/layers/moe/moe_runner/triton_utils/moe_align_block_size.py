@@ -37,6 +37,7 @@ def moe_align_block_size(
     *,
     return_inactive_prefix_count: bool = False,
     pad_expert_ids: bool = False,
+    workspace_to_zero: torch.Tensor | None = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """
     Aligns the token distribution across experts to be compatible with block
@@ -47,6 +48,10 @@ def moe_align_block_size(
         top-k expert indices for each token.
     - block_size: The block size used in block matrix multiplication.
     - num_experts: The total number of experts.
+    - workspace_to_zero: Optional private contiguous int32 scratch on the input
+        device. Its initialization shares the owned CUDA producer launch;
+        alternative producers clear it separately. It must not alias the
+        routing inputs or outputs, and remains owned by the call or graph.
 
     Returns:
     - sorted_token_ids: A tensor containing the sorted token indices according
@@ -82,11 +87,29 @@ def moe_align_block_size(
             "Padding expert IDs requires CUDA and the invalid-expert bucket"
         )
 
+    if workspace_to_zero is not None:
+        if (
+            workspace_to_zero.dtype != torch.int32
+            or workspace_to_zero.ndim != 1
+            or not workspace_to_zero.is_contiguous()
+            or workspace_to_zero.device != topk_ids.device
+        ):
+            raise ValueError("Alignment scratch must be contiguous int32 on the input device")
     if return_inactive_prefix_count:
         if not _is_cuda or ignore_invalid_expert or num_experts > 8191:
             raise ValueError(
                 "Inactive-prefix counts require CUDA alignment with at most 8191 experts and the +1 bucket convention"
             )
+    # Preserve alternative producers and their metadata contracts. Only the
+    # owned CUDA producer implements the fused initialization.
+    if workspace_to_zero is not None and (
+        not _is_cuda
+        or ignore_invalid_expert
+        or num_experts > 8191
+        or _SGLANG_EXPERIMENTAL_LORA_OPTI
+    ):
+        workspace_to_zero.zero_()
+        workspace_to_zero = None
     # ===== TO BE REFACTORED ====
     if _SGLANG_EXPERIMENTAL_LORA_OPTI and not pad_expert_ids:
         from sglang.srt.lora.trtllm_lora_temp.environ import lora_envs
@@ -150,6 +173,8 @@ def moe_align_block_size(
         and not ignore_invalid_expert
         and not pad_expert_ids
     ):
+        if workspace_to_zero is not None:
+            workspace_to_zero.zero_()
         moe_align_small_numel(
             topk_ids,
             num_experts + 1,
@@ -162,7 +187,11 @@ def moe_align_block_size(
         return sorted_ids, expert_ids, num_tokens_post_pad
 
     # ===== TO BE REFACTORED ====
-    use_jit_align = return_inactive_prefix_count or pad_expert_ids
+    use_jit_align = (
+        return_inactive_prefix_count
+        or pad_expert_ids
+        or workspace_to_zero is not None
+    )
     if _SGLANG_EXPERIMENTAL_LORA_OPTI:
         from sglang.srt.lora.trtllm_lora_temp.environ import lora_envs
 
@@ -185,6 +214,7 @@ def moe_align_block_size(
             True,
             write_inactive_prefix_count=return_inactive_prefix_count,
             pad_expert_ids=pad_expert_ids,
+            workspace_to_zero=workspace_to_zero,
         )
     # ===== END TO BE REFACTORED ====
     else:

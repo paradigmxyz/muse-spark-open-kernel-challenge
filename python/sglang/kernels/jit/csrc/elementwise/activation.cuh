@@ -60,6 +60,7 @@ struct ActivationParams {
   const int32_t* __restrict__ sorted_token_ids;
   const int32_t* __restrict__ num_tokens_post_padded;
   uint32_t num_valid_tokens;
+  const void* __restrict__ expert_global_scales = nullptr;
 };
 
 template <
@@ -70,7 +71,8 @@ template <
     bool kRoundActivation = false,
     bool kReuseInput = false,
     bool kClamp = false,
-    bool kFilterSorted = false>
+    bool kFilterSorted = false,
+    bool kScaleInput = false>
 __global__ void act_and_mul_kernel(const __grid_constant__ ActivationParams params) {
   using namespace device;
   constexpr auto kVecSize = kMaxVecBytes / sizeof(T);
@@ -104,6 +106,15 @@ __global__ void act_and_mul_kernel(const __grid_constant__ ActivationParams para
   for (int i = 0; i < kVecSize; ++i) {
     float gate_f32 = device::cast<fp32_t>(gate[i]);
     float up_f32 = device::cast<fp32_t>(up[i]);
+    if constexpr (kScaleInput) {
+      static_assert(std::is_same_v<T, bf16_t>);
+      const auto expert = params.expert_ids[token_id / params.expert_step];
+      const T scale = static_cast<const T*>(params.expert_global_scales)[expert];
+      // Retain the stock BF16 multiply before converting to activation FP32.
+      // Native BF16 multiply preserves subnormal inputs even with fast math.
+      gate_f32 = device::cast<fp32_t>(__hmul(gate[i], scale));
+      up_f32 = device::cast<fp32_t>(__hmul(up[i], scale));
+    }
     if constexpr (kClamp) {
       static_assert(kAct == ActivationKind::kSiLU);
       gate_f32 = gate_f32 > limit ? limit : gate_f32;
@@ -182,7 +193,7 @@ struct ActivationKernel {
     return nullptr;
   }
 
-  template <bool kRoundActivation = false, bool kReuseInput = false, bool kClamp = false>
+  template <bool kRoundActivation = false, bool kReuseInput = false, bool kClamp = false, bool kScaleInput = false>
   static void launch(
       const tvm::ffi::TensorView& input,
       const tvm::ffi::TensorView& out,
@@ -192,7 +203,8 @@ struct ActivationKernel {
       float clamp_limit = 0.0f,
       const int32_t* sorted_token_ids = nullptr,
       const int32_t* num_tokens_post_padded = nullptr,
-      uint32_t num_valid_tokens = 0) {
+      uint32_t num_valid_tokens = 0,
+      const void* expert_global_scales = nullptr) {
     using namespace host;
 
     auto N = SymbolicSize{"num_tokens"};
@@ -235,8 +247,14 @@ struct ActivationKernel {
         .sorted_token_ids = sorted_token_ids,
         .num_tokens_post_padded = num_tokens_post_padded,
         .num_valid_tokens = num_valid_tokens,
+        .expert_global_scales = expert_global_scales,
     };
-    if constexpr (kClamp) {
+    if constexpr (kScaleInput) {
+      RuntimeCheck(type == "silu" && expert_ids != nullptr && expert_global_scales != nullptr,
+                   "scaled activation requires expert IDs and scales");
+      const auto kernel = act_and_mul_kernel<T, ActivationKind::kSiLU, kUsePDL, true, false, false, false, false, true>;
+      LaunchKernel(num_blocks, kBlockSize, device).enable_pdl(kUsePDL)(kernel, params);
+    } else if constexpr (kClamp) {
       RuntimeCheck(type == "silu" && expert_ids == nullptr, "clamping requires unfiltered SiLU");
       const auto kernel =
           act_and_mul_kernel<T, ActivationKind::kSiLU, kUsePDL, false, kRoundActivation, kReuseInput, true>;
@@ -288,6 +306,29 @@ struct ActivationKernel {
     RuntimeCheck(is_type<int32_t>(expert_ids.dtype()), "expert_ids must have dtype int32");
     RuntimeCheck(expert_step >= 1, "expert_step must be positive");
     launch(input, out, type, static_cast<const int32_t*>(expert_ids.data_ptr()), static_cast<uint32_t>(expert_step));
+  }
+
+  static void run_silu_scaled_filtered(
+      const tvm::ffi::TensorView input,
+      const tvm::ffi::TensorView out,
+      const tvm::ffi::TensorView expert_ids,
+      const tvm::ffi::TensorView global_scales) {
+    using namespace host;
+    static_assert(std::is_same_v<T, bf16_t>);
+    auto rows = SymbolicSize{"scaled_rows"};
+    auto width = SymbolicSize{"scaled_width"};
+    auto id_count = SymbolicSize{"scaled_id_count"};
+    auto expert_count = SymbolicSize{"scaled_expert_count"};
+    auto device = SymbolicDevice{};
+    device.set_options<kDLCUDA>();
+    TensorMatcher({rows, width}).with_dtype<bf16_t>().with_device(device).verify(input);
+    TensorMatcher({id_count}).with_dtype<int32_t>().with_device(device).verify(expert_ids);
+    TensorMatcher({expert_count}).with_dtype<bf16_t>().with_device(device).verify(global_scales);
+    RuntimeCheck(id_count.unwrap() >= rows.unwrap(), "expert_ids must cover every row");
+    RuntimeCheck(expert_count.unwrap() > 0, "global scales must not be empty");
+    launch<false, false, false, true>(
+        input, out, "silu", static_cast<const int32_t*>(expert_ids.data_ptr()), 1,
+        0.0f, nullptr, nullptr, 0, global_scales.data_ptr());
   }
 
   /// \brief Gated activation over the sorted, block-padded MoE layout.

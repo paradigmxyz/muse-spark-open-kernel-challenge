@@ -50,7 +50,8 @@ def activation_module(dtype: torch.dtype, *, fast_math: bool = True) -> Module:
                 "run_unary_activation",
                 f"ActivationKernel<{args}>::run_unary_activation",
             ),
-        ],
+        ] + ([("run_silu_scaled_filtered", f"ActivationKernel<{args}>::run_silu_scaled_filtered")]
+             if dtype == torch.bfloat16 else []),
     )
 
 
@@ -319,3 +320,12 @@ def gelu_tanh_and_mul(
         num_tokens_post_padded=num_tokens_post_padded,
         num_valid_tokens=num_valid_tokens,
     )
+
+
+@register_custom_op(mutates_args=["out"])
+def scaled_silu_and_mul(
+    input: torch.Tensor, out: torch.Tensor, expert_ids: torch.Tensor,
+    global_scales: torch.Tensor,
+) -> None:
+    """Apply the BF16 expert global multiply before stock filtered SiLU."""
+    activation_module(input.dtype).run_silu_scaled_filtered(input, out, expert_ids, global_scales)

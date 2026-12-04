@@ -2366,7 +2366,7 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
         quant_config: NVFP4 Quant Config
     """
 
-    def __init__(self, quant_config: ModelOptFp4Config):
+    def __init__(self, quant_config: ModelOptFp4Config, *, allow_humming_w4a16: bool = False):
         self.quant_config = quant_config
         moe_runner_backend = get_moe_runner_backend()
         self._lora_marlin = moe_runner_backend.is_lora_marlin()
@@ -2379,7 +2379,11 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
             use_marlin_fallback = (8, 0) <= capability < (10, 0)
         else:
             use_marlin_fallback = moe_runner_backend.is_marlin()
-        if not get_platform().is_blackwell and not use_marlin_fallback:
+        if (
+            not get_platform().is_blackwell
+            and not use_marlin_fallback
+            and not (allow_humming_w4a16 and moe_runner_backend.is_humming())
+        ):
             raise ValueError(
                 "Current platform does not support NVFP4"
                 " quantization with the selected MoE backend. Please use "
