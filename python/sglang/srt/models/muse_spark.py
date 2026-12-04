@@ -95,6 +95,7 @@ from sglang.srt.model_executor.forward_context import (
     get_token_to_kv_pool,
 )
 from sglang.srt.model_loader.weight_utils import default_weight_loader
+from sglang.srt.models import muse_spark_okc
 from sglang.srt.runtime_context import get_forward, get_memory, get_parallel
 from sglang.srt.state_capturer.routed_experts import get_global_experts_capturer
 from sglang.srt.utils import add_prefix, is_cpu, use_intel_amx_backend
@@ -252,6 +253,9 @@ class MuseSpark1xRouter(nn.Module):
 
 
 class MuseSpark1xAttention(nn.Module):
+    # Our kernels' per-layer state, set by muse_spark_okc.setup; None runs stock code.
+    _okc = None
+
     def __init__(self, config: MuseSparkTextConfig, layer_idx: int, prefix: str):
         super().__init__()
         self.layer_idx = layer_idx
@@ -409,6 +413,12 @@ class MuseSpark1xAttention(nn.Module):
     ) -> torch.Tensor:
         if hidden_states.shape[0] == 0:
             return hidden_states
+        if self._okc is not None:
+            output = muse_spark_okc.attn_forward(
+                self, positions, hidden_states, forward_batch
+            )
+            if output is not None:
+                return output
         qkv, _ = self.qkv_proj(hidden_states)
         split_sizes = [self.q_size, self.kv_size, self.kv_size]
         if self.use_o_gate:
@@ -463,6 +473,11 @@ class MuseSpark1xMLP(nn.Module):
 
 
 class MuseSpark1xMoE(nn.Module):
+    # Our kernels' per-layer state, set by muse_spark_okc.setup; None runs stock code.
+    _okc = None
+    # This rank's pooler and unpooler row views for EXTEND; None runs the full GEMMs.
+    _okc_split = None
+
     def __init__(
         self,
         config: MuseSparkTextConfig,
@@ -705,15 +720,31 @@ class MuseSpark1xMoE(nn.Module):
                 )
                 ar_workspace.fallback_logged = True
             ar_workspace = None
+        mode = forward_batch.forward_mode if forward_batch is not None else None
+        okc_split = (
+            self._okc_split is not None
+            and mode is not None
+            and mode.is_extend()
+            and not mode.is_target_verify()
+            and not getattr(get_forward(), "sp_active", False)
+        )
         output = self._forward_experts(
             hidden_states,
             router_input,
             ar_workspace=ar_workspace,
+            okc=mode is not None and mode.is_target_verify(),
+            okc_split=okc_split,
         )
-        return self._reduce_and_unpool(output, already_reduced=ar_workspace is not None)
+        return self._reduce_and_unpool(
+            output, already_reduced=ar_workspace is not None, okc_split=okc_split
+        )
 
     def _reduce_and_unpool(
-        self, output: torch.Tensor, *, already_reduced: bool = False
+        self,
+        output: torch.Tensor,
+        *,
+        already_reduced: bool = False,
+        okc_split: bool = False,
     ) -> torch.Tensor:
         # Expert TP already reduced across ranks, before its post-expert norm.
         if (
@@ -735,6 +766,10 @@ class MuseSpark1xMoE(nn.Module):
                 if self._defers_unpool_gather(comm, output.shape[0]):
                     return gemm_local(comm, output, self.post_expert_proj.weight)
                 return gemm_ag(comm, output, self.post_expert_proj.weight)
+            if okc_split:
+                split = muse_spark_okc.unpooler_split(self, output)
+                if split is not None:
+                    return split
             output = bf16_gemm_dispatch(output, self.post_expert_proj.weight, None)
         return output
 
@@ -774,6 +809,8 @@ class MuseSpark1xMoE(nn.Module):
         router_input: Optional[torch.Tensor] = None,
         *,
         ar_workspace=None,
+        okc: bool = False,
+        okc_split: bool = False,
     ) -> torch.Tensor:
         if hidden_states.shape[0] == 0:
             return hidden_states.new_zeros((0, self.expert_hidden_size))
@@ -816,9 +853,15 @@ class MuseSpark1xMoE(nn.Module):
             ):
                 expert_input = gemm_ag(comm, hidden_states, self.pre_expert_proj.weight)
             else:
-                expert_input = bf16_gemm_dispatch(
-                    hidden_states, self.pre_expert_proj.weight, None
-                )
+                expert_input = None
+                if okc and self._okc is not None:
+                    expert_input = muse_spark_okc.pooler(self, hidden_states)
+                elif okc_split:
+                    expert_input = muse_spark_okc.pooler_split(self, hidden_states)
+                if expert_input is None:
+                    expert_input = bf16_gemm_dispatch(
+                        hidden_states, self.pre_expert_proj.weight, None
+                    )
         if prepare_early:
             prepared_input = self.experts.prepare_input(
                 expert_input, self.pre_expert_norm
@@ -829,10 +872,16 @@ class MuseSpark1xMoE(nn.Module):
             else contextlib.nullcontext()
         ):
             router_logits = (
-                self.gate.forward_split2(hidden_states)
-                if use_split2
-                else self.gate(router_input)
+                muse_spark_okc.router_split2(self, hidden_states)
+                if okc and use_split2 and self._okc is not None
+                else None
             )
+            if router_logits is None:
+                router_logits = (
+                    self.gate.forward_split2(hidden_states)
+                    if use_split2
+                    else self.gate(router_input)
+                )
             topk_scores, topk_ids, packed_topk_ids = self._routing_op()(
                 None, router_logits, self.top_k, True, want_packed=True
             )
@@ -1635,6 +1684,7 @@ class MuseSparkTextForCausalLM(nn.Module):
                 and not self.int4_checkpoint
             ):
                 module.experts.prepare_trtllm_weights(module.experts.post_expert_norm)
+        muse_spark_okc.setup(self)
 
 
 __all__ = [
