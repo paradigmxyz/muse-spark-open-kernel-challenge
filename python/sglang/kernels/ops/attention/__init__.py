@@ -558,3 +558,14 @@ register_kernel(
         ),
     )
 )
+# Muse Spark fused decode / verify attention: sm_90a JIT kernel (wgmma, setmaxnreg).
+register_kernel(
+    KernelSpec(
+        op="attention.muse_spark_gated_attention",
+        backend=KernelBackend.JIT,
+        target="sglang.kernels.ops.attention.muse_spark_gated_attention:muse_spark_gated_attention",
+        capabilities=frozenset(
+            {CapabilityRequirement.cuda(min_sm=(9, 0), max_sm=(9, 0))}
+        ),
+    )
+)

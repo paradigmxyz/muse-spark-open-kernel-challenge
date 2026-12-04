@@ -125,6 +125,18 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
     )
 
     def _process_weights_for_marlin(self, layer):
+        from sglang.srt.layers.muse_spark.muse_spark_fp4_moe import (
+            MuseSpark1xFp4Experts,
+        )
+        from sglang.srt.layers.muse_spark.muse_spark_w4a16_experts import (
+            arm_fused_w4a16,
+        )
+
+        # On Hopper with expert parallelism the fused W4A16 kernel can serve the
+        # experts from its own layout (one copy, Marlin is then not prepared); it
+        # arms only if it reproduces the checkpoint math on this layer.
+        if isinstance(layer, MuseSpark1xFp4Experts) and arm_fused_w4a16(layer):
+            return None
         for alias, native in self._MARLIN_PARAM_ALIASES:
             setattr(layer, alias, getattr(layer, native))
         result = super().process_weights_after_loading(layer)
@@ -136,6 +148,11 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
                 del layer._parameters[native]
             elif hasattr(layer, native):
                 delattr(layer, native)
+        # Large batches can run the repacked experts as dense bf16 GEMMs; the layer
+        # arms that path only if it reproduces Marlin on these weights.
+        enable_dense_prefill = getattr(layer, "enable_dense_prefill", None)
+        if enable_dense_prefill is not None:
+            enable_dense_prefill()
         return result
 
     def process_weights_after_loading(self, layer):

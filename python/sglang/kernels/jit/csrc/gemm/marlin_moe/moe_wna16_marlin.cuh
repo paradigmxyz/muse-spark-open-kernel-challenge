@@ -524,7 +524,9 @@ exec_config_t determine_exec_config(
                                                 : sizeof(small_batch_thread_configs) / sizeof(thread_config_t);
 
   int count = 0;
-  constexpr int device_max_reg_size = 255 * 1024;
+  // One SM's register file is 64K 32-bit registers = 256 KB (SM80-SM90). 255 KB rounded a
+  // 128-register, 128-thread one-m-block kernel down from four resident CTAs per SM to three.
+  constexpr int device_max_reg_size = 256 * 1024;
   for (int i = 0; i < thread_configs_size; i++) {
     thread_config_t th_config = thread_configs[i];
 

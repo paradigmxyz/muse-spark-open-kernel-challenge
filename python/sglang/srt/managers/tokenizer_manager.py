@@ -68,6 +68,7 @@ from sglang.srt.elastic_ep.topology import (
     attn_replica_size,
     physical_ep_size_to_dp_size,
 )
+from sglang.srt.entrypoints.openai.parallel_prompt_encode import encode_long_text
 from sglang.srt.environ import envs
 from sglang.srt.layers.joint_schema_head import (
     max_joint_prompt_tokens,
@@ -1065,11 +1066,22 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 input_ids = [self.tokenizer.encode(t) for t in tokenizer_input]
                 token_type_ids = None
             else:
-                encoded = self.tokenizer(tokenizer_input, **tokenizer_kwargs)
-                input_ids = encoded["input_ids"]
-                token_type_ids = (
-                    encoded.get("token_type_ids") if is_cross_encoder else None
+                # A long prompt that arrives as one text (a rendered conversation)
+                # mostly repeats text of earlier requests; only the rest is encoded.
+                cached_ids = (
+                    encode_long_text(self.tokenizer, tokenizer_input[0])
+                    if input_format == InputFormat.SINGLE_STRING
+                    and not tokenizer_kwargs
+                    else None
                 )
+                if cached_ids is not None:
+                    input_ids, token_type_ids = [cached_ids], None
+                else:
+                    encoded = self.tokenizer(tokenizer_input, **tokenizer_kwargs)
+                    input_ids = encoded["input_ids"]
+                    token_type_ids = (
+                        encoded.get("token_type_ids") if is_cross_encoder else None
+                    )
 
         # vLLM's OpenAI embeddings endpoint includes special tokens for
         # encoder models. EmbeddingGemma's restored Gemma tokenizer adds BOS

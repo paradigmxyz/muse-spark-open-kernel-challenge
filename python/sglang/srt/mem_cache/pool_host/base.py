@@ -27,7 +27,10 @@ _is_hip = is_hip()
 # Host RAM to leave free when sizing HiCache pools (OS, other processes).
 HICACHE_HOST_MEMORY_RESERVE_BYTES: int = 10 * (1024**3)
 
-_WRITE_BACK_STAGING_PAGE_CHUNK = 64
+# Pages per staged write-back call. 64 made a 16K-token prefill chunk 256 scheduler-thread iterations per host
+# pool (about 11 ms of launches before the next chunk); 1024 is ZhimaoL's measured setting (OKC serving patch,
+# Apache-2.0): under 1 ms, byte-exact, about 18 MiB of staging per rank.
+_WRITE_BACK_STAGING_PAGE_CHUNK = 1024
 
 
 _host_memory_budget: ContextVar[Optional[int]] = ContextVar(
