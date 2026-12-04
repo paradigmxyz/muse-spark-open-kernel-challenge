@@ -384,6 +384,11 @@ class MuseSpark1xFp4Experts(nn.Module):
         topk_ids: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Project local routes; finalization skips undefined inactive slots."""
+        if getattr(self, "_okc_bank", None) is not None:
+            from sglang.kernels.ops.moe.okc_moe_integration import stock_outputs
+
+            return stock_outputs(self, hidden_states, topk_scores, topk_ids)
+
         from sgl_kernel.scalar_type import scalar_types
 
         from sglang.kernels.ops.activation.activation import silu_and_mul
@@ -536,8 +541,33 @@ class MuseSpark1xFp4Experts(nn.Module):
                 "outputs are mis-scaled per expert. Run this checkpoint on "
                 "SM100+ with --moe-runner-backend flashinfer_trtllm instead."
             )
+        if getattr(self, "_okc_bank", None) is not None and pre_expert_norm is not None:
+            from sglang.kernels.ops.moe.okc_moe import run
+            from sglang.kernels.ops.moe.okc_moe_integration import fused_pre_norm_gain
+
+            gain = fused_pre_norm_gain(
+                self, hidden_states, topk_ids, topk_scores, pre_expert_norm, post_expert_norm
+            )
+            if gain is not None:
+                return run(
+                    hidden_states, topk_ids, topk_scores, self._okc_bank,
+                    self._post_expert_norm_weight, self.local_expert_offset, pre_gain=gain,
+                )
         if pre_expert_norm is not None:
             hidden_states = pre_expert_norm(hidden_states)
+        if self._post_expert_norm is not post_expert_norm:
+            self.set_post_expert_norm(post_expert_norm)
+        if hidden_states.shape[0] == 0:
+            return torch.empty_like(hidden_states)
+        if getattr(self, "_okc_bank", None) is not None:
+            from sglang.kernels.ops.moe.okc_moe import run
+            from sglang.kernels.ops.moe.okc_moe_integration import supported
+
+            if supported(self, hidden_states, topk_ids, topk_scores):
+                return run(
+                    hidden_states, topk_ids, topk_scores, self._okc_bank,
+                    self._post_expert_norm_weight, self.local_expert_offset,
+                )
         expert_outputs, local_topk_ids = self._marlin_expert_outputs(
             hidden_states, topk_scores, topk_ids
         )

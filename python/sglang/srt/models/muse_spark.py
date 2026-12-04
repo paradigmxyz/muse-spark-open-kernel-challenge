@@ -1286,6 +1286,13 @@ class MuseSparkTextForCausalLM(nn.Module):
             config, logit_scale=config.output_multiplier
         )
         self.capture_aux_hidden_states = False
+        if self.nvfp4_checkpoint:
+            from sglang.kernels.ops.moe.okc_moe_status import begin_load
+
+            begin_load(
+                [m for m in self.modules() if isinstance(m, MuseSpark1xFp4Experts)],
+                get_parallel().tp_group.rank_in_group,
+            )
 
     def forward(
         self,
