@@ -221,28 +221,30 @@ class MuseSpark1xRouter(nn.Module):
         self.register_buffer(
             "e_score_correction_bias", torch.zeros(num_experts, dtype=torch.float32)
         )
-        self._split2_hi = None
-        self._split2_lo = None
+        self._split2_weight = None
         self._split2_key = None
 
     @torch.no_grad()
     def _build_split2(self) -> None:
-        w = self.weight.data
-        key = (w.data_ptr(), w.shape, w._version)
+        w = self.weight
+        key = (w.data_ptr(), w.shape, None if torch.is_inference(w) else w._version)
         if self._split2_key == key:
             return
         hi = w.to(torch.bfloat16)
         lo = (w - hi.to(torch.float32)).to(torch.bfloat16)
-        self._split2_hi = hi.t().contiguous()
-        self._split2_lo = lo.t().contiguous()
+        self._split2_weight = torch.cat((hi, lo)).t()
         self._split2_key = key
 
-    def forward_split2(self, hidden_states: torch.Tensor) -> torch.Tensor:
+    def forward_split2(
+        self, hidden_states: torch.Tensor, *, return_halves=False
+    ) -> torch.Tensor:
         self._build_split2()
         x = hidden_states.to(torch.bfloat16)
-        acc = torch.mm(x, self._split2_hi, out_dtype=torch.float32)
-        acc += torch.mm(x, self._split2_lo, out_dtype=torch.float32)
-        return acc
+        halves = torch.mm(x, self._split2_weight, out_dtype=torch.float32)
+        if return_halves:
+            return halves
+        hi, lo = halves.chunk(2, dim=1)
+        return hi + lo
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         # Decode-sized FP32 logits: one CuTe GEMV instead of cuBLAS split-K + reduce.
@@ -367,6 +369,118 @@ class MuseSpark1xAttention(nn.Module):
             else None
         )
 
+    def _hopper_decode(self, qkv, gate, positions, batch):
+        from sglang.srt.layers.attention.flashattention_backend import (
+            FlashAttentionBackend,
+        )
+        from sglang.srt.layers.attention.hybrid_attn_backend import HybridAttnBackend
+        from sglang.srt.mem_cache.memory_pool import KVWriteLoc
+        from sglang.srt.speculative.dflash_info import DFlashVerifyInput
+        from sglang.srt.speculative.ragged_verify import ragged_verify_compact_enabled
+        from sglang.kernels.ops.muse_spark_hopper_decode import (
+            fused_qknorm_rope_kvstore_fp8,
+        )
+
+        mode = batch.forward_mode
+        if mode.is_decode():
+            length = 1
+        elif (
+            mode.is_target_verify()
+            and isinstance(batch.spec_info, DFlashVerifyInput)
+            and batch.spec_info.ragged_verify_layout is None
+            and not ragged_verify_compact_enabled()
+        ):
+            length = batch.spec_info.draft_token_num
+        else:
+            return None
+        if not (1 <= length <= 8 and qkv.shape[0] == batch.batch_size * length):
+            return None
+        backend = get_attn_backend()
+        if isinstance(backend, HybridAttnBackend):
+            backend = backend._select_backend(mode)
+        if not (
+            isinstance(backend, FlashAttentionBackend)
+            and backend.fa_impl_ver == 3
+            and backend.kv_cache_dtype == torch.float8_e4m3fn
+            and backend.kv_cache_dtype_str != "auto"
+            and not backend.use_mla
+            and not backend.fa_skip_kv_cache
+            and backend.topk <= 1
+            and backend._kv_shard_pool is None
+            and not backend.kv_index_translator.is_translating
+            and not backend.is_prefill_aware_swa
+            and not is_cp_active(batch)
+            and batch.dcp_kv_mask is None
+            and not get_memory().enable_unified_memory
+        ):
+            return None
+        meta = backend.forward_metadata
+        if (
+            meta is None
+            or meta.local_attn_metadata is not None
+            or meta.swa_spec_metadata is not None
+        ):
+            return None
+        window = self.attn.sliding_window_size + 1
+        swa = window > 0 and backend.use_sliding_window_kv_pool
+        table = meta.swa_page_table if swa else meta.page_table
+        write = KVWriteLoc.for_layer(batch, self.attn, swa_loc=meta.swa_out_cache_loc)
+        loc = write.swa_loc if swa else write.loc
+        if (
+            table is None
+            or loc is None
+            or table.dtype != torch.int32
+            or loc.shape != (qkv.shape[0],)
+            or table.stride(1) != 1
+            or table.shape[0] < batch.batch_size
+            or not loc.is_contiguous()
+        ):
+            return None
+        k, v = backend.get_paged_mha_kv_cache(self.attn)
+        if not (
+            k.is_contiguous()
+            and v.is_contiguous()
+            and k.dtype == v.dtype == torch.float8_e4m3fn
+        ):
+            return None
+        rope = self.rotary_emb.cos_sin_cache if self.use_rope else None
+        if rope is not None and not (
+            rope.dtype == torch.float32
+            and rope.is_contiguous()
+            and rope.shape[-1] == 64
+            and positions.dtype == torch.int64
+            and positions.is_contiguous()
+        ):
+            return None
+        ks, vs = self.attn.k_scale, self.attn.v_scale
+        if (ks is None) != (vs is None) or (
+            ks is not None
+            and (
+                ks.dtype != torch.float32
+                or vs.dtype != torch.float32
+                or ks.numel() != 1
+                or vs.numel() != 1
+            )
+        ):
+            return None
+        q = fused_qknorm_rope_kvstore_fp8(
+            qkv,
+            k,
+            v,
+            loc.to(torch.int64),
+            num_q_heads=16,
+            num_kv_heads=2,
+            eps=self.norm_eps,
+            positions=positions if self.use_rope else None,
+            cos_sin=rope,
+            k_scale=ks,
+            v_scale=vs,
+            skip_loc=0,
+        )
+        # Let FA3 choose the same reduction order and FP8 rounding as the serving backend.
+        output = self.attn(q, None, None, batch, save_kv_cache=False)
+        return self._fused_o_norm_gate(output, gate)
+
     def _fused_kv_store(
         self, forward_batch: ForwardBatch
     ) -> Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
@@ -416,6 +530,20 @@ class MuseSpark1xAttention(nn.Module):
         else:
             q, k, v = qkv.split(split_sizes, dim=-1)
             o_gate = None
+        if (
+            (self.num_heads, self.num_kv_heads, self.head_dim) == (16, 2, 64)
+            and qkv.is_cuda
+            and qkv.dtype == torch.bfloat16
+            and qkv.is_contiguous()
+            and torch.cuda.get_device_capability(qkv.device) == (9, 0)
+            and (
+                forward_batch.forward_mode.is_decode()
+                or forward_batch.forward_mode.is_target_verify()
+            )
+        ):
+            output = self._hopper_decode(qkv, o_gate, positions, forward_batch)
+            if output is not None:
+                return self.o_proj(output)[0]
         fuse_rope = self._fused_qk_norm is not None and self.rotary_emb is not None
         kv_store = (
             self._fused_kv_store(forward_batch)
@@ -547,7 +675,7 @@ class MuseSpark1xMoE(nn.Module):
             self.pre_expert_proj is not None
             and self.tp_size in (4, 8)
             and torch.cuda.is_available()
-            and torch.cuda.get_device_capability() == (10, 3)
+            and torch.cuda.get_device_capability() in ((9, 0), (10, 3))
         ):
             ca_comm = get_parallel().tp_group.ca_comm
             reserve_projection_workspace(
@@ -705,12 +833,49 @@ class MuseSpark1xMoE(nn.Module):
                 )
                 ar_workspace.fallback_logged = True
             ar_workspace = None
+        hopper_comm = self._hopper_expert_reduce_comm(hidden_states, forward_batch)
         output = self._forward_experts(
             hidden_states,
             router_input,
             ar_workspace=ar_workspace,
+            hopper_reduce_comm=hopper_comm,
         )
-        return self._reduce_and_unpool(output, already_reduced=ar_workspace is not None)
+        return self._reduce_and_unpool(
+            output, already_reduced=ar_workspace is not None or hopper_comm is not None
+        )
+
+    def _hopper_expert_reduce_comm(self, hidden_states, forward_batch):
+        if (
+            not hasattr(self.experts, "_hopper_expert_start")
+            or self.tp_size not in (4, 8)
+            or self.moe_tp_size != 1
+            or forward_batch is None
+            or not (
+                forward_batch.forward_mode.is_decode()
+                or forward_batch.forward_mode.is_target_verify()
+            )
+            or getattr(get_forward(), "sp_active", False)
+            or hidden_states.dtype != torch.bfloat16
+            or not 0 < hidden_states.shape[0] <= 256
+        ):
+            return None
+        from sglang.srt.distributed.device_communicators.custom_all_reduce_v2 import (
+            CustomAllReduceV2,
+        )
+
+        comm = get_parallel().tp_group.ca_comm
+        if (
+            isinstance(comm, CustomAllReduceV2)
+            and not comm.disabled
+            and comm.world_size == self.tp_size
+            and comm.has_multicast
+            and comm.supports_push(
+                nbytes=hidden_states.shape[0] * self.experts.hidden_size * hidden_states.element_size(),
+                num_blocks=2,
+            )
+        ):
+            return comm
+        return None
 
     def _reduce_and_unpool(
         self, output: torch.Tensor, *, already_reduced: bool = False
@@ -774,6 +939,7 @@ class MuseSpark1xMoE(nn.Module):
         router_input: Optional[torch.Tensor] = None,
         *,
         ar_workspace=None,
+        hopper_reduce_comm=None,
     ) -> torch.Tensor:
         if hidden_states.shape[0] == 0:
             return hidden_states.new_zeros((0, self.expert_hidden_size))
@@ -811,7 +977,8 @@ class MuseSpark1xMoE(nn.Module):
             if (
                 self.tp_size in (4, 8)
                 and not sp_active
-                and torch.cuda.get_device_capability(hidden_states.device) == (10, 3)
+                and torch.cuda.get_device_capability(hidden_states.device)
+                in ((9, 0), (10, 3))
                 and gemm_ag_supported(comm, hidden_states, self.pre_expert_proj.weight)
             ):
                 expert_input = gemm_ag(comm, hidden_states, self.pre_expert_proj.weight)
@@ -828,14 +995,43 @@ class MuseSpark1xMoE(nn.Module):
             if use_side_stream
             else contextlib.nullcontext()
         ):
+            fuse_topk = (
+                self.nvfp4_checkpoint
+                and self.experts.use_marlin
+                and not sp_active
+                and self.gate.weight.dtype
+                == self.gate.e_score_correction_bias.dtype
+                == torch.float32
+                and self.num_experts == 256
+                and self.top_k == 8
+                and hidden_states.shape[0] <= 4096
+                and self.experts._sm_major == 9
+            )
             router_logits = (
-                self.gate.forward_split2(hidden_states)
+                self.gate.forward_split2(hidden_states, return_halves=fuse_topk)
                 if use_split2
                 else self.gate(router_input)
             )
-            topk_scores, topk_ids, packed_topk_ids = self._routing_op()(
-                None, router_logits, self.top_k, True, want_packed=True
-            )
+            if fuse_topk:
+                from sglang.kernels.ops.muse_spark_hopper_decode import routing_top8_256
+
+                topk_scores, topk_ids = routing_top8_256(
+                    router_logits,
+                    self.gate.e_score_correction_bias,
+                    sum_hilo=use_split2,
+                    route_scale=self.route_scale,
+                    division_eps=self.route_eps,
+                    router_output_multiplier=(
+                        self.router_multiplier
+                        if self.router_multiplier is not None
+                        else 1.0
+                    ),
+                )
+                packed_topk_ids = None
+            else:
+                topk_scores, topk_ids, packed_topk_ids = self._routing_op()(
+                    None, router_logits, self.top_k, True, want_packed=True
+                )
         if use_side_stream:
             main_stream.wait_stream(side_stream)
         if use_side_stream and not torch.cuda.is_current_stream_capturing():
@@ -871,6 +1067,7 @@ class MuseSpark1xMoE(nn.Module):
                 prepared_input=prepared_input,
                 packed_topk_ids=packed_topk_ids,
                 ar_workspace=ar_workspace,
+                hopper_reduce_comm=hopper_reduce_comm,
             )
         else:
             if self.pre_expert_norm is not None:

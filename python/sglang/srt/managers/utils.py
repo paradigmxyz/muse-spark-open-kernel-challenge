@@ -100,6 +100,8 @@ class GenerationBatchResult:
     # sync path: forward stream -> output processor
     accept_lens: Optional[torch.Tensor] = None
 
+    # Host token IDs, host commit lengths and their copy completion event.
+    early_verify_output: Optional[tuple[torch.Tensor, torch.Tensor, torch.cuda.Event]] = None
     block_accept_lens: Optional[torch.Tensor] = None
 
     cap_lens: Optional[torch.Tensor] = None

@@ -361,7 +361,7 @@ from sglang.srt.utils import (
     suppress_other_loggers,
     triton_load_watch,
 )
-from sglang.srt.utils.common import is_confidential_compute, is_npu
+from sglang.srt.utils.common import async_d2h, is_confidential_compute, is_npu
 from sglang.srt.utils.hf_transformers_utils import (
     get_processor,
     get_tokenizer,
@@ -2070,6 +2070,17 @@ class Scheduler(
             tmp_batch, tmp_result = self.result_queue.popleft()
             self.process_batch_result(tmp_batch, tmp_result)
 
+        # Readiness is local to a rank. Only use it to change scheduling order
+        # when no peer can make a different batch decision.
+        drain_ready_decode = (
+            is_cuda()
+            and self.spec_algorithm.is_dflash()
+            and self.tp_size == 1
+            and get_parallel().pp_size == 1
+            and get_parallel().moe_dp_size == 1
+            and not self.require_mlp_sync
+            and self.disaggregation_mode == DisaggregationMode.NULL
+        )
         while True:
             if self.gracefully_exit:
                 break
@@ -2079,6 +2090,18 @@ class Scheduler(
             if self._engine_paused:
                 self._record_scheduler_state_for_paused_engine()
                 continue
+
+            processed_last_batch = False
+            if drain_ready_decode and self.result_queue:
+                previous, result = self.result_queue[0]
+                if (
+                    previous.forward_mode.is_decode()
+                    and previous.batch_size() == 1
+                    and result.copy_done is not None
+                    and result.copy_done.query()
+                ):
+                    pop_and_process()
+                    processed_last_batch = True
 
             # Get the next batch to run
             plan = self.get_next_batch_to_run(
@@ -2093,7 +2116,7 @@ class Scheduler(
 
             # If we do not need to overlap the current batch with the last batch,
             # we can process the last batch immediately.
-            if disable_overlap_for_batch:
+            if disable_overlap_for_batch and not processed_last_batch:
                 pop_and_process()
                 # Opportunistic flush at the disable_overlap sync boundary:
                 # forward_stream is idle (prev forward drained, next not launched),
@@ -2116,7 +2139,7 @@ class Scheduler(
 
             # Process the last batch
             if self.last_batch:
-                if not disable_overlap_for_batch:
+                if not disable_overlap_for_batch and not processed_last_batch:
                     pop_and_process()
             elif batch is None:
                 # When the server is idle, do self-check and re-init some states
@@ -4659,7 +4682,10 @@ class Scheduler(
                 # Self-gates on batch.spec_info.future_indices; non-spec_v2
                 # no-ops (ForwardBatch.init_new lazily computes the sum).
                 gpu_only_lens = (
-                    _is_hip
+                    (
+                        _is_hip
+                        or (is_cuda() and batch.spec_algorithm.is_dflash() and batch.forward_mode.is_decode())
+                    )
                     and self._confidence_budget_prepare is None
                     and not getattr(self.future_map, "needs_cpu_seq_lens", True)
                 )
@@ -4699,6 +4725,15 @@ class Scheduler(
                                 fwd_kwargs["grammar_barrier"] = (
                                     self._advance_pending_grammar
                                 )
+
+                        if (
+                            batch.spec_algorithm.is_dflash()
+                            and is_cuda()
+                            and not self.enable_async_d2h_copy
+                            and batch.forward_mode.is_decode()
+                            and batch.beam_tail is None
+                        ):
+                            fwd_kwargs["read_verify_packet"] = self._read_verify_packet
 
                         # FIXME: pp is not compatible with overlap
                         batch_result = self.model_worker.forward_batch_generation(
@@ -5015,6 +5050,12 @@ class Scheduler(
             return_hidden_states=batch.return_hidden_states,
         )
 
+    def _read_verify_packet(self, packet: torch.Tensor):
+        self.copy_stream.wait_stream(self.forward_stream)
+        with self.copy_stream_ctx:
+            host = async_d2h(packet)
+            return host, self.copy_stream.record_event()
+
     def _copy_result_to_cpu(
         self, batch_result: GenerationBatchResult, batch: ScheduleBatch
     ) -> None:
@@ -5024,6 +5065,27 @@ class Scheduler(
         for. Under Confidential Computing the copy would block this thread until
         the forward is done, so the worker issues it from its own thread instead.
         """
+        early = batch_result.early_verify_output
+        if early is not None:
+            # The forward relay above consumed the original device views.
+            batch_result.next_token_ids, batch_result.accept_lens, ready = early
+            batch_result.early_verify_output = None
+            logits = batch_result.logits_output
+            if (
+                not batch.return_logprob
+                and not batch.return_hidden_states
+                and logits.sampling_mask_output is None
+                and logits.auxiliary_device_output is None
+                and batch_result.routed_experts_output is None
+                and batch_result.indexer_topk_output is None
+                and batch_result.expert_distribution_metrics is None
+                and batch_result.cap_lens is None
+                and batch_result.block_accept_lens is None
+            ):
+                batch_result.copy_done = ready
+                return
+            # Extras may have later producers. Their normal copy below uses
+            # the same stream, after the token DMA, and records a joint fence.
         copy_fn = partial(
             batch_result.copy_to_cpu,
             return_logprob=batch.return_logprob,
@@ -5076,17 +5138,16 @@ class Scheduler(
         batch: ScheduleBatch,
         result: Union[GenerationBatchResult, EmbeddingBatchResult],
     ):
-        # Flush async trace ops here: in overlap mode this CPU work runs while
-        # the next batch's GPU forward is in flight, giving free overlap.
         flush_trace_batch(batch.reqs)
-        snapshot = self.publish_load_snapshot(force=batch.forward_mode.is_extend())
-        # Router-facing gauge on the dedicated PUB socket, reusing the
-        # snapshot above rather than walking the queues again.
-        self.load_publisher.publish_load_stat(
-            self.load_inquirer.get_loads,
-            force=batch.forward_mode.is_extend(),
-            snapshot=snapshot,
+        # On DFlash decode, let the processor send verified tokens before
+        # publishing load telemetry. This preserves batch order across ranks.
+        send_decode_first = (
+            self.enable_overlap
+            and batch.forward_mode.is_decode()
+            and batch.spec_algorithm.is_dflash()
         )
+        if not send_decode_first:
+            self._publish_batch_result_load(batch)
 
         if batch.forward_mode.is_decode():
             self.batch_result_processor.process_batch_result_decode(batch, result)
@@ -5102,6 +5163,9 @@ class Scheduler(
         elif batch.forward_mode.is_idle():
             self.batch_result_processor.process_batch_result_idle(batch, result)
 
+        if send_decode_first:
+            self._publish_batch_result_load(batch)
+
         # Submit this batch's queued host backups before the next scheduler step.
         self.tree_cache.flush_pending_backups()
 
@@ -5116,6 +5180,15 @@ class Scheduler(
         self._maybe_clear_mm_inputs(batch)
         self.maybe_send_health_check_signal()
         self.metrics_reporter.update_device_timer()
+
+    def _publish_batch_result_load(self, batch: ScheduleBatch) -> None:
+        force = batch.forward_mode.is_extend()
+        snapshot = self.publish_load_snapshot(force=force)
+        self.load_publisher.publish_load_stat(
+            self.load_inquirer.get_loads,
+            force=force,
+            snapshot=snapshot,
+        )
 
     def _record_step_counters(
         self, batch: ScheduleBatch, result: GenerationBatchResult

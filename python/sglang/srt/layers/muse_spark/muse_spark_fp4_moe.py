@@ -644,7 +644,42 @@ class MuseSpark1xFp4Experts(nn.Module):
         ] = None,
         *,
         ar_workspace: FinalizePushWorkspace | None = None,
+        hopper_reduce_comm=None,
     ) -> torch.Tensor:
+        if hasattr(self, "_hopper_expert_start"):
+            from sglang.kernels.ops.muse_spark_hopper_decode import (
+                hopper_expert_forward,
+                rmsnorm_4096_bf16,
+            )
+
+            if self._post_expert_norm is not post_expert_norm:
+                self.set_post_expert_norm(post_expert_norm)
+            if pre_expert_norm is not None:
+                weight = self._pre_norm_weight(pre_expert_norm)
+                hidden_states = (
+                    rmsnorm_4096_bf16(hidden_states, weight, pre_expert_norm.eps)
+                    if weight is not None
+                    else pre_expert_norm(hidden_states)
+                )
+            bank = {
+                "w13": self.gate_up_proj,
+                "sf13": self.gate_up_proj_weight_scale,
+                "gs13": self.gate_up_proj_weight_scale_2,
+                "w2": self.down_proj,
+                "sf2": self.down_proj_weight_scale,
+                "gs2": self.down_proj_weight_scale_2,
+                "num_sms": self._hopper_sms,
+            }
+            return hopper_expert_forward(
+                hidden_states,
+                bank,
+                self._hopper_expert_start,
+                topk_scores,
+                topk_ids,
+                self._post_expert_norm_weight,
+                self._post_expert_norm_eps,
+                reduce_comm=hopper_reduce_comm,
+            )
         if self.use_marlin:
             return self._forward_marlin(
                 hidden_states,

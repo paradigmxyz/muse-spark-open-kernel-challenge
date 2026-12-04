@@ -609,9 +609,8 @@ class DFlashWorkerV2(BaseSpecWorker):
         self._accept_bonus_buffer_cap: int = 0
         self._accept_bonus_buffer_slot: int = 0
         self._accept_len_buf: Optional[torch.Tensor] = None
-        self._commit_lens_bufs: List[torch.Tensor] = []
+        self._verify_packet_bufs: List[torch.Tensor] = []
         self._bonus_id_bufs: List[torch.Tensor] = []
-        self._out_tokens_bufs: List[torch.Tensor] = []
         self._new_seq_lens_bufs: List[torch.Tensor] = []
         self._target_logits_processor = self._defer_target_verify_gather()
 
@@ -2147,16 +2146,15 @@ class DFlashWorkerV2(BaseSpecWorker):
         device = self.device
         block_size = int(self.block_size)
         self._accept_len_buf = torch.empty((new_cap,), dtype=torch.int32, device=device)
-        self._commit_lens_bufs = [
-            torch.empty((new_cap,), dtype=torch.int32, device=device) for _ in range(2)
+        # Both device outputs are consumed separately, but verified tokens and
+        # commit lengths can be delivered to the host with one contiguous DMA.
+        self._verify_packet_bufs = [
+            torch.empty(new_cap * (8 * block_size + 4), dtype=torch.uint8, device=device)
+            for _ in range(2)
         ]
         # int64 keeps the downstream .to(torch.int64) a no-op.
         self._bonus_id_bufs = [
             torch.empty((new_cap,), dtype=torch.int64, device=device) for _ in range(2)
-        ]
-        self._out_tokens_bufs = [
-            torch.empty((new_cap, block_size), dtype=torch.int64, device=device)
-            for _ in range(2)
         ]
         self._new_seq_lens_bufs = [
             torch.empty((new_cap,), dtype=torch.int64, device=device) for _ in range(2)
@@ -2171,17 +2169,21 @@ class DFlashWorkerV2(BaseSpecWorker):
         torch.Tensor,
         torch.Tensor,
         torch.Tensor,
+        torch.Tensor,
     ]:
         self._ensure_accept_bonus_buffers(bs)
         assert self._accept_len_buf is not None
         slot = self._accept_bonus_buffer_slot
         self._accept_bonus_buffer_slot = (slot + 1) % 2
+        token_bytes = bs * int(self.block_size) * 8
+        packet = self._verify_packet_bufs[slot][: token_bytes + bs * 4]
         return (
             self._accept_len_buf[:bs],
-            self._commit_lens_bufs[slot][:bs],
+            packet[token_bytes:].view(torch.int32),
             self._bonus_id_bufs[slot][:bs],
-            self._out_tokens_bufs[slot][:bs],
+            packet[:token_bytes].view(torch.int64).view(bs, int(self.block_size)),
             self._new_seq_lens_bufs[slot][:bs],
+            packet,
         )
 
     def _accept_block(
@@ -2196,6 +2198,7 @@ class DFlashWorkerV2(BaseSpecWorker):
         target_predict: Optional[torch.Tensor] = None,
     ):
         new_seq_lens = None
+        packet = None
         if self._selector_sample is not None:
             selector_candidate_ids, selector_q_rows = self._selector_sample
             accept_len, bonus = self._selector_sampling_accept(
@@ -2235,6 +2238,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                         bonus,
                         out_tokens,
                         new_seq_lens,
+                        packet,
                     ) = self._next_accept_bonus_buffers(bs)
                     _compute_dflash_accept_bonus_triton_unchecked(
                         candidates=candidates,
@@ -2247,6 +2251,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                         new_seq_lens_out=new_seq_lens,
                     )
                 except Exception as e:
+                    packet = None
                     self._use_triton_accept_bonus = False
                     logger.warning(
                         "DFLASH Triton accept/bonus failed; falling back to eager path: %s",
@@ -2282,7 +2287,7 @@ class DFlashWorkerV2(BaseSpecWorker):
             # accept_len; recompute it from the forced commit_lens.
             new_seq_lens = None
 
-        return accept_len, commit_lens, bonus, out_tokens, new_seq_lens
+        return accept_len, commit_lens, bonus, out_tokens, new_seq_lens, packet
 
     def _validate_phase1_sampling_support(self, batch: ScheduleBatch) -> None:
         sampling_info = batch.sampling_info
@@ -2339,6 +2344,7 @@ class DFlashWorkerV2(BaseSpecWorker):
         on_publish=None,
         grammar_barrier=None,
         pp_proxy_tensors=None,
+        read_verify_packet=None,
     ) -> GenerationBatchResult:
         self._validate_phase1_sampling_support(batch)
 
@@ -2510,6 +2516,7 @@ class DFlashWorkerV2(BaseSpecWorker):
         assert self._draft_seq_lens_cpu_buf is not None
 
         block_ids = self._draft_block_ids_buf[:bs]
+        draft_tokens = self._draft_block_tokens_buf[:bs]
         prefix_lens = batch.seq_lens
         positions_2d = self._draft_block_positions_buf[:bs]
         verify_out_cache_loc_2d = self._draft_verify_out_cache_loc_buf[:bs]
@@ -2524,6 +2531,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                     positions_out=positions_2d,
                     cache_loc_out=verify_out_cache_loc_2d,
                     mask_token_id=int(self._mask_token_id),
+                    verify_tokens_out=draft_tokens,
                 )
             except Exception as e:
                 self._use_triton_prepare_block = False
@@ -2625,7 +2633,11 @@ class DFlashWorkerV2(BaseSpecWorker):
                 # Host bound = committed prefix + one verify block.
                 seq_lens_cpu.copy_(batch.seq_lens_cpu)
                 seq_lens_cpu.add_(block_size)
-                draft_seq_lens_sum = int(seq_lens_cpu.sum())
+                draft_seq_lens_sum = (
+                    int(seq_lens_cpu.sum())
+                    if batch.seq_lens_sum is None
+                    else int(batch.seq_lens_sum) + bs * block_size
+                )
             elif draft_input.nxt_kv_lens_cpu is not None:
                 # GPU-only backend: reserved is a safe over-estimate.
                 seq_lens_cpu.copy_(draft_input.nxt_kv_lens_cpu)
@@ -2807,8 +2819,8 @@ class DFlashWorkerV2(BaseSpecWorker):
                     lm_head=lm_head,
                 ).view(bs, int(self.block_size) - 1)
 
-        draft_tokens = self._draft_block_tokens_buf[:bs]
-        draft_tokens[:, 0].copy_(block_ids[:, 0])
+        if not self._use_triton_prepare_block:
+            draft_tokens[:, 0].copy_(block_ids[:, 0])
         draft_tokens[:, 1:].copy_(draft_next)
 
         # Must stay ahead of the target verify launch below.
@@ -2817,6 +2829,9 @@ class DFlashWorkerV2(BaseSpecWorker):
         )
 
         # --- 2) Target verify.
+        # Resolve the draft write slots before the target runner can publish
+        # its shared-read event. Translation can read the allocator mapping.
+        cache_loc = self._draft_write_ids(kv_loc_plan)
         # TARGET_VERIFY uses standard causal masking; custom masks are unnecessary here.
         custom_mask = None
 
@@ -2842,7 +2857,11 @@ class DFlashWorkerV2(BaseSpecWorker):
             # Verify host bound = committed prefix + one verify block (matches draft).
             verify_host_seq_lens = seq_lens_cpu_backup + block_size
             batch.seq_lens_cpu = verify_host_seq_lens
-            batch.seq_lens_sum = int(verify_host_seq_lens.sum())
+            batch.seq_lens_sum = (
+                int(verify_host_seq_lens.sum())
+                if seq_lens_sum_backup is None
+                else int(seq_lens_sum_backup) + bs * block_size
+            )
         elif draft_input.nxt_kv_lens_cpu is not None:
             batch.seq_lens_cpu = draft_input.nxt_kv_lens_cpu
             batch.seq_lens_sum = int(draft_input.nxt_kv_lens_sum)
@@ -2925,6 +2944,7 @@ class DFlashWorkerV2(BaseSpecWorker):
             bonus,
             out_tokens,
             new_seq_lens,
+            packet,
         ) = self._accept_block(
             candidates=candidates,
             next_token_logits=logits_output.next_token_logits,
@@ -2934,6 +2954,16 @@ class DFlashWorkerV2(BaseSpecWorker):
             bs=bs,
             target_predict=target_predict,
         )
+
+        early_verify_output = None
+        if read_verify_packet is not None and packet is not None and not SIMULATE_ACC_LEN:
+            host, ready = read_verify_packet(packet)
+            token_bytes = out_tokens.numel() * out_tokens.element_size()
+            early_verify_output = (
+                host[:token_bytes].view(torch.int64),
+                host[token_bytes:].view(torch.int32),
+                ready,
+            )
 
         sampling_mask_capture = SpeculativeSamplingMaskCapture.from_logits(
             sampling_info,
@@ -2982,7 +3012,14 @@ class DFlashWorkerV2(BaseSpecWorker):
 
         # Consume in this step: every decode graph size shares one aux output,
         # which the next target forward overwrites (resolve_aux_hidden_states_width).
-        cache_loc = self._draft_write_ids(kv_loc_plan)
+        if batch.enable_overlap and is_cuda():
+            runner = self.target_worker.model_runner
+            if runner.shared_read_done_event is None:
+                # The append uses explicit slots. The scheduler can start its
+                # shared metadata writes while the draft KV append runs.
+                runner.shared_read_done_event = (
+                    torch.cuda.current_stream().record_event()
+                )
         self._append_target_hidden_to_draft_kv_by_loc(
             target_hidden=hidden.reshape(-1, hidden.shape[-1]),
             cache_loc=cache_loc,
@@ -3003,6 +3040,7 @@ class DFlashWorkerV2(BaseSpecWorker):
             logits_output=logits_output,
             next_token_ids=out_tokens.reshape(-1),
             accept_lens=commit_lens,
+            early_verify_output=early_verify_output,
             can_run_cuda_graph=can_run_cuda_graph,
             next_draft_input=next_draft_input,
             speculative_num_draft_tokens=int(self.block_size),
