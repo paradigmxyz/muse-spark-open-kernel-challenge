@@ -32,6 +32,8 @@ if TYPE_CHECKING:
 
 SMALL_PROJECTION_MAX_TOKENS = 8
 MAX_TOKENS = 512
+# Hopper (H100/H200, NVLS multicast) and GB300 run the column split above 8 tokens.
+SPLIT_ARCHS = ((9, 0), (10, 3))
 _VEC = 8
 
 
@@ -72,7 +74,7 @@ def gemm_ag_supported(
             or (
                 comm.world_size in (4, 8)
                 and n in (4096, 8192)
-                and torch.cuda.get_device_capability(x.device) == (10, 3)
+                and torch.cuda.get_device_capability(x.device) in SPLIT_ARCHS
             )
         )
         and weight.shape[1] == k

@@ -2068,6 +2068,23 @@ class FlashAttentionBackend(AttentionBackend):
             return o, extend_lse
         return o
 
+    def forward_muse_gated_verify(
+        self,
+        layer: RadixAttention,
+        qkv: torch.Tensor,
+        positions: torch.Tensor,
+        cos_sin_cache: Optional[torch.Tensor],
+        eps: float,
+        forward_batch: ForwardBatch,
+    ) -> Optional[torch.Tensor]:
+        """Model hook: Muse Spark's fused verify attention over this backend's metadata.
+        Returns None when unsupported; the caller then runs its stock path."""
+        from sglang.kernels.ops.attention.muse_gated_verify import forward_fa3
+
+        return forward_fa3(
+            self, layer, qkv, positions, cos_sin_cache, eps, forward_batch
+        )
+
     def forward_decode(
         self,
         q: torch.Tensor,

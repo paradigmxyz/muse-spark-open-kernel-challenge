@@ -118,3 +118,11 @@ for _op, _target, _backends in (
             )
         )
 del _op, _target, _backends, _bk
+register_kernel(
+    KernelSpec(
+        op="layernorm.muse_spark_rms_norm_pdl",
+        backend=KernelBackend.JIT,
+        target="sglang.kernels.ops.layernorm.muse_spark_rms_norm_pdl:rms_norm_pdl",
+        capabilities=frozenset({CapabilityRequirement.cuda(min_sm=(9, 0))}),
+    )
+)

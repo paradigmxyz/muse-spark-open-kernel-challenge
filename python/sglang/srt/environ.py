@@ -1567,6 +1567,13 @@ class Envs:
     SGLANG_OPT_FUSED_KDA_VERIFY = EnvBool(False)
     # A/B: keep the DFLASH draft greedy head eager (not folded in-graph).
     SGLANG_DFLASH_EAGER_DRAFT_SAMPLER = EnvBool(False)
+    # DFLASH greedy steps (CUDA, no PD disaggregation) also try prompt-lookup drafts
+    # from the request's own tokens.
+    SGLANG_DFLASH_PROMPT_LOOKUP = EnvBool(True)
+    # Suffix-match length plus the DFlash drafts agreeing with the lookup continuation
+    # needed to take the lookup draft. Lower values let short coincidental matches
+    # replace DFlash drafts that would have been accepted.
+    SGLANG_DFLASH_PROMPT_LOOKUP_MIN_MATCH = EnvInt(8)
     SGLANG_ENABLE_LILICORR_SAMPLING = EnvBool(False)
     SGLANG_LILICORR_REQUIRE_SAMPLING = EnvBool(False)
     SGLANG_RAGGED_VERIFY_MODE = EnvStr("static")
@@ -1579,7 +1586,12 @@ class Envs:
     # it under live traffic isolates where ranks actually diverge. Comma
     # separated presets ("all", "rng", "init", "off"), or SpecTpSyncSite slugs
     # and numbers, each negatable with a leading "-": "all,-dspark-plan,-dspark-draft".
-    SGLANG_SPEC_TP_SYNC = EnvStr("all")
+    # Default drops the greedy-accept broadcast: target_predict is an argmax over
+    # all-gathered values, already identical on every rank.
+    SGLANG_SPEC_TP_SYNC = EnvStr("all,-dflash-accept-greedy")
+    # True keeps DFLASH's old default: no mixed chunked prefill, so every
+    # prefill pauses decoding.
+    SGLANG_DFLASH_DISABLE_MIXED_CHUNK = EnvBool(False)
     # Kill-switch for the draft-extend cuda graph. Draft extend then always runs
     # eager. Escape hatch for setups where the capture's memory pool costs more
     # than the graph saves (e.g. DeepEP MoE workspace captured at full dispatch
@@ -2026,6 +2038,26 @@ class Envs:
     SGLANG_ENABLE_MUSE_SPARK_FINALIZE_AR = EnvBool(True)
     # Fuse the unpooler all-gather into the FFN-boundary norm-residual kernel.
     SGLANG_ENABLE_MUSE_SPARK_AG_NORM_FUSION = EnvBool(True)
+    # Router hi/lo GEMMs on two side streams with the hi+lo add in the routing
+    # kernel, and the PDL pre-expert norm. Outputs are bitwise identical when off.
+    SGLANG_MUSE_GLUE_PDL = EnvBool(True)
+    # Hopper: BF16 skinny GEMMs (T <= 16) for qkv/o/pooler/unpooler instead of cuBLAS.
+    SGLANG_MUSE_SKINNY_DENSE = EnvBool(True)
+    # Also the DFlash drafter's MLP gate_up and qkv GEMMs (needs SGLANG_MUSE_SKINNY_DENSE).
+    SGLANG_MUSE_SKINNY_DRAFTER = EnvBool(True)
+    # Small batches (T <= 8): the skinny GEMMs and the verify attention split launch
+    # with PDL. Same arithmetic, so outputs are bitwise identical when off.
+    SGLANG_MUSE_SPARK_SMALL_BATCH_PDL = EnvBool(True)
+    # MoE calls with T <= this many tokens run the fused small-batch W4A16 kernel
+    # (its tables allow <= 32), larger T the grouped wgmma kernels. Above 16 the
+    # fused kernel is slower on the EP rank with the most routed tokens.
+    SGLANG_MUSE_GV_MAX_TOKENS = EnvInt(16)
+    # Hopper: the FP32 router GEMM at 2 <= T <= 8 as one kernel, bitwise equal to stock's TF32 cuBLAS.
+    SGLANG_MUSE_ROUTER_BITWISE = EnvBool(True)
+    # Hopper: the NVFP4 x BF16 routed-expert backend; off keeps Marlin for every layer.
+    SGLANG_MUSE_SPARK_W4A16_MOE = EnvBool(True)
+    # Its fused prefill expert kernel; off lets the grouped W4 kernels serve large prefills.
+    SGLANG_MUSE_SPARK_PF_MOE = EnvBool(True)
     SGLANG_USE_CUSTOM_ROUTER_SUM = EnvBoolWithAlias(
         False, deprecated_name="SGLANG_USE_TRITON_ROUTER_SUM"
     )
