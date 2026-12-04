@@ -59,6 +59,7 @@ from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
 from sglang.srt.speculative.dflash_dp import gather_draft_embedding
 from sglang.srt.speculative.dflash_info import DFlashVerifyInput
 from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
+from sglang.srt.speculative.dflash_prompt_lookup import DFlashPromptLookup
 from sglang.srt.speculative.dflash_utils import (
     _get_or_create_chain_verify_buffers,
     apply_dflash_simulated_acceptance,
@@ -585,6 +586,11 @@ class DFlashWorkerV2(BaseSpecWorker):
             draft_token_num=int(self.block_size), device=self.device
         )
         self._draft_greedy_gathered_max_buf: Optional[torch.Tensor] = None
+        # Built on first use: the req_to_token pool is sized after the workers.
+        self._prompt_lookup_enabled = (
+            envs.SGLANG_DFLASH_PROMPT_LOOKUP.get() and is_cuda()
+        )
+        self._prompt_lookup_state: Optional[DFlashPromptLookup] = None
         self._draft_greedy_gathered_ids_buf: Optional[torch.Tensor] = None
         self._draft_greedy_gather_cap: int = 0
         self._draft_greedy_local_max_buf: Optional[torch.Tensor] = None
@@ -2333,6 +2339,18 @@ class DFlashWorkerV2(BaseSpecWorker):
     ) -> DFlashDraftInputV2:
         return make_draft_input_v2(bonus_tokens=bonus_tokens, new_seq_lens=new_seq_lens)
 
+    @property
+    def _prompt_lookup(self) -> Optional[DFlashPromptLookup]:
+        if self._prompt_lookup_state is None and self._prompt_lookup_enabled:
+            pool_size, width = self.model_runner.req_to_token_pool.req_to_token.shape
+            if not DFlashPromptLookup.fits(int(pool_size), int(width)):
+                self._prompt_lookup_enabled = False
+                return None
+            self._prompt_lookup_state = DFlashPromptLookup(
+                pool_size=int(pool_size), width=int(width), device=self.device
+            )
+        return self._prompt_lookup_state
+
     def forward_batch_generation(
         self,
         batch: ScheduleBatch,
@@ -2414,6 +2432,12 @@ class DFlashWorkerV2(BaseSpecWorker):
 
             # Avoid copying large hidden-state buffers to CPU in overlap scheduling.
             logits_output.hidden_states = None
+
+            if self._prompt_lookup is not None:
+                self._prompt_lookup.record_prefill(
+                    batch.reqs,
+                    [p + e for p, e in zip(batch.prefix_lens, batch.extend_lens)],
+                )
 
             batch_output.next_draft_input = self._make_next_draft_input_prefill(
                 bonus_tokens=next_token_ids,
@@ -2673,6 +2697,26 @@ class DFlashWorkerV2(BaseSpecWorker):
         )
         draft_plan.bind(forward_batch, draft_translator)
 
+        use_prompt_lookup = (
+            self._prompt_lookup is not None
+            and _is_all_greedy(batch.sampling_info)
+            and not batch.has_grammar
+        )
+        if use_prompt_lookup:
+            # Host upper bound on the anchor positions; the search skips the rest.
+            if batch.seq_lens_cpu is not None:
+                lookup_max_len = int(batch.seq_lens_cpu.max()) + 2 * block_size
+            elif draft_input.nxt_kv_lens_cpu is not None:
+                lookup_max_len = int(draft_input.nxt_kv_lens_cpu.max())
+            else:
+                lookup_max_len = int(self._prompt_lookup.history.shape[1])
+            self._prompt_lookup.propose(
+                req_pool_indices=batch.req_pool_indices,
+                seq_lens=prefix_lens,
+                anchors=draft_input.bonus_tokens.view(-1),
+                max_seq_len=lookup_max_len,
+            )
+
         if self.selector is not None or self.lilicorr is not None:
             self._selector_sample = None
             if self._draft_sampler is not None:
@@ -2810,6 +2854,13 @@ class DFlashWorkerV2(BaseSpecWorker):
         draft_tokens = self._draft_block_tokens_buf[:bs]
         draft_tokens[:, 0].copy_(block_ids[:, 0])
         draft_tokens[:, 1:].copy_(draft_next)
+        if self._prompt_lookup is not None:
+            self._prompt_lookup.apply(
+                req_pool_indices=batch.req_pool_indices,
+                seq_lens=prefix_lens,
+                draft_tokens=draft_tokens,
+                enable=use_prompt_lookup,
+            )
 
         # Must stay ahead of the target verify launch below.
         grammar_tree = (

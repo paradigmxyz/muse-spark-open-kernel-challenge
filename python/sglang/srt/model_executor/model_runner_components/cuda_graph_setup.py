@@ -41,6 +41,9 @@ from sglang.srt.model_executor.runner import (
     get_batch_sizes_to_capture,
     set_global_graph_memory_pool,
 )
+from sglang.srt.model_executor.runner.prefill_cuda_graph_runner import (
+    get_prefill_num_tokens_to_capture,
+)
 from sglang.srt.model_loader.utils import resolve_language_model
 from sglang.srt.platforms import current_platform
 from sglang.srt.platforms.interface import require_out_of_tree_impl
@@ -593,18 +596,20 @@ def capture_prefill_graph(
     # each row can contain at most context_length tokens. Their product is
     # therefore the largest aggregate-token bucket capture can represent.
     max_capture_tokens = max_capture_requests * context_length
-    capture_num_tokens = sorted(
+    capture_num_tokens = [
         num_tokens
-        for num_tokens in prefill_config.bs
+        for num_tokens in get_prefill_num_tokens_to_capture(prefill_config.bs)
         if num_tokens <= max_capture_tokens
-    )
-    # Resolve the context- and request-capacity-bounded buckets once before
-    # constructing the runner so every backend consumes the same config.
+    ]
+    # Align and bound buckets before constructing the runner, including the
+    # LayerNorm SP threshold. Thresholded SP captures only non-SP sizes on every
+    # backend; an empty set falls back to eager without allocating graph buffers.
     prefill_config.bs = capture_num_tokens
     if not capture_num_tokens:
         logger.warning(
             "Disable prefill CUDA graph capture because no configured "
-            "capture size fits backend=%s with max_capture_tokens=%s "
+            "capture size fits the alignment/SP limits and backend=%s "
+            "with max_capture_tokens=%s "
             "(max_capture_requests=%s, context_length=%s, request-pool size=%s).",
             prefill_backend,
             max_capture_tokens,
@@ -612,7 +617,7 @@ def capture_prefill_graph(
             context_length,
             model_runner.req_to_token_pool.size,
         )
-        return eager_runner
+        return result(eager_runner)
 
     # Collect attention layers and moe layers from the model. Keep a VLM
     # wrapper that exposes ``language_model`` unchanged: assigning it to

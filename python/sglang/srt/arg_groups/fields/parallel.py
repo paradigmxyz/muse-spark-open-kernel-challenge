@@ -246,9 +246,9 @@ class Parallel(msgspec.Struct):
         "all-reduce becomes reduce-scatter + all-gather, so LayerNorm runs on "
         "sequence-sharded activations with no extra communication volume. "
         "Prefill only; supports Qwen3 dense and Muse Spark ModelOpt NVFP4 with "
-        "TP4/EP4 or TP8/EP8 with FlashInfer A2A or MegaMoE. "
-        "Muse Spark requires the FlashInfer TRT-LLM MoE runner and "
-        "NVLink/NVSwitch.",
+        "TP4/EP4 or TP8/EP8: FlashInfer TRT-LLM with FlashInfer A2A or MegaMoE, "
+        "or Marlin with --moe-a2a-backend none (eager prefill). "
+        "Muse Spark requires NVLink/NVSwitch.",
     ] = False
     enable_megamoe_for_layernorm_sp: A[
         bool,
@@ -259,6 +259,13 @@ class Parallel(msgspec.Struct):
         "and NVLink/NVSwitch. "
         "No FlashInfer A2A backend is required when enabled.",
     ] = False
+    layernorm_sp_min_tokens: A[
+        int,
+        "Minimum aggregate prefill tokens for LayerNorm sequence parallelism. "
+        "Smaller batches retain replicated activations. Zero preserves SP for "
+        "all prefills; a positive threshold disables prefill CUDA graphs so "
+        "capture-bucket padding cannot change the selected token layout.",
+    ] = 0
     disable_attn_tp_gather: A[
         bool,
         "Disable scheduler-side attn_tp_gather (the upstream SP path "

@@ -1,19 +1,25 @@
-// Fused MuseSpark MoE routing: normalize -> bias -> iterative top-k -> renormalize.
+// Fused MuseSpark MoE routing: sigmoid -> bias -> top-k -> renormalize.
 //
 // Drop-in replacement for the Triton `fused_muse_spark_routing_kernel_topk8`
-// (python/sglang/kernels/ops/moe/muse_spark_routing.py). One warp owns one token
-// row; the whole row lives in registers (kExpertsPerLane per lane), each lane
-// sorts its slice once, and each of the kTopK rounds pops one head.
+// (python/sglang/kernels/ops/moe/muse_spark_routing.py). One warp
+// owns one token row. Each lane holds kExpertsPerLane contiguous experts as
+// order-preserving u32 keys and sorts them once; every top-k round then only
+// reduces the 32 lane heads with integer redux (max key, then the lowest lane
+// holding it) and pops the winner. Adapted from the MuseSpark mode of
+// `moe_route_warp` (#47641).
 //
-// Bit-exactness with Triton is a hard requirement (the emitted expert ids must
-// match, so every float op must round identically). The float helpers below
-// reproduce the exact PTX Triton emits for `tl.sigmoid` / `tl.exp` / `/`.
+// Bit-exact with the Triton kernel (same expert ids, same fp32 weights): the
+// float helpers below reproduce the PTX Triton emits for `tl.sigmoid` and `/`,
+// the weights are summed in selection order with `route_scale / (sum + eps)`
+// applied once, and exact ties go to the lowest expert id (tl.argmax). Only NaN
+// handling differs: a NaN key ranks last.
 
 #pragma once
 
 #include <sgl_kernel/tensor.h>
 #include <sgl_kernel/utils.h>
 
+#include <sgl_kernel/algorithm.cuh>
 #include <sgl_kernel/type.cuh>
 #include <sgl_kernel/utils.cuh>
 #include <sgl_kernel/warp.cuh>
@@ -27,7 +33,6 @@ namespace sglang {
 
 namespace muse_spark {
 
-inline constexpr float kNegInf = -__builtin_huge_valf();
 // fp32(log2(e)) == 0x3FB8AA3B, the constant Triton folds into tl.exp.
 inline constexpr float kLog2e = 1.4426950408889634f;
 
@@ -50,26 +55,19 @@ SGL_DEVICE float triton_sigmoid(float x) {
   return div_full(1.0f, ex2_approx((0.0f - x) * kLog2e) + 1.0f);
 }
 
-SGL_DEVICE float triton_exp(float x) {
-  return ex2_approx(x * kLog2e);
+// Larger value -> larger key. NaN is floored and -0 canonicalized before.
+SGL_DEVICE uint32_t order_key(float x) {
+  const auto u = __float_as_uint(x);
+  return u ^ (static_cast<uint32_t>(static_cast<int32_t>(u) >> 31) | 0x80000000u);
 }
 
-// kExpertsPerLane must be a multiple of 4 (128-bit row loads) and covers
-// kExpertsPerLane * 32 experts. Lane `l` holds expert v*128 + l*4 + j at
-// register slot v*4 + j, monotone in the slot -- both the stable sort and the
-// group-ballot tie-break rely on that to reproduce tl.argmax.
-template <int kTopK_, int kExpertsPerLane_, int kNormMode_, int kWarpsPerBlock_>
-struct RoutingTrait {
-  static constexpr int kTopK = kTopK_;
-  static constexpr int kExpertsPerLane = kExpertsPerLane_;
-  static constexpr int kVecsPerLane = kExpertsPerLane_ / 4;
-  static constexpr int kNormMode = kNormMode_;  // 0 = sigmoid, 1 = softmax
-  static constexpr int kWarpsPerBlock = kWarpsPerBlock_;
-  static constexpr int kMaxExperts = kExpertsPerLane_ * 32;
+// Below every real key (the smallest, -inf's, is 0x007fffff).
+inline constexpr uint32_t kKeyTaken = 0;
 
-  static_assert(kExpertsPerLane_ % 4 == 0);
-  static_assert(kTopK_ >= 1 && kTopK_ <= 32);
-};
+// Lane row pitch in words: an odd number of 16 B units when L is a multiple of 8.
+constexpr uint32_t smem_pitch(uint32_t L) {
+  return L % 8 == 0 ? L + 4 : L;
+}
 
 struct RoutingParams {
   const float* __restrict__ gating_output;
@@ -80,7 +78,6 @@ struct RoutingParams {
   const int32_t* __restrict__ local_expert_mapping;  // nullptr => identity
   const int32_t* __restrict__ num_valid_tokens;      // nullptr => all rows real
   int num_tokens;
-  int num_experts;
   int64_t stride_gm;
   int64_t stride_wm;
   int64_t stride_im;
@@ -99,20 +96,27 @@ SGL_DEVICE int32_t pack_id_weight(int32_t expert_id, float weight) {
   return (expert_id << 16) | static_cast<int32_t>(bits);
 }
 
-template <typename Trait, bool kUsePDL>
+template <int kTopK, int kExpertsPerLane, int kWarpsPerBlock, bool kUsePDL>
 __global__ void routing_kernel(const RoutingParams __grid_constant__ params) {
   using namespace device;
-  constexpr int kEPL = Trait::kExpertsPerLane;
-  constexpr int kTopK = Trait::kTopK;
-  constexpr int kGroupExperts = 4 * kWarpThreads;
+  constexpr uint32_t L = kExpertsPerLane;
+  constexpr uint32_t K = kTopK;
+  constexpr uint32_t M = L < K ? L : K;  // pops one lane can take
+  constexpr uint32_t kPitch = smem_pitch(L);
+  static_assert(L % 4 == 0 && L <= 16, "128-bit loads; the row must fit in registers");
+  static_assert(K >= 1 && K <= kWarpThreads);
 
-  const int lane = threadIdx.x % kWarpThreads;
-  const int token = blockIdx.x * Trait::kWarpsPerBlock + static_cast<int>(threadIdx.x / kWarpThreads);
+  __shared__ float s_score[kWarpsPerBlock][kWarpThreads * kPitch];  // unbiased sigmoid
+  __shared__ uint32_t s_key[kWarpsPerBlock][kWarpThreads * kPitch];  // unsorted keys
+
+  const uint32_t lane = threadIdx.x % kWarpThreads;
+  const uint32_t warp_id = threadIdx.x / kWarpThreads;
+  const int token = blockIdx.x * kWarpsPerBlock + static_cast<int>(warp_id);
   if (token >= params.num_tokens) return;
 
   // Read before the PDL wait: num_valid_tokens comes from an earlier kernel.
   if (params.num_valid_tokens != nullptr && token >= *params.num_valid_tokens) {
-    if (lane < kTopK) {
+    if (lane < K) {
       params.topk_ids[token * params.stride_im + lane] = -1;
       // The Triton op emits the id sentinel with a zero weight half.
       if (params.packed_topk_ids != nullptr) {
@@ -124,145 +128,87 @@ __global__ void routing_kernel(const RoutingParams __grid_constant__ params) {
 
   PDLWaitPrimary<kUsePDL>();
 
-  const float* __restrict__ row = params.gating_output + static_cast<int64_t>(token) * params.stride_gm;
-  float score[kEPL];
-  int expert[kEPL];
-
+  const auto row = reinterpret_cast<const float4*>(
+      params.gating_output + static_cast<int64_t>(token) * params.stride_gm + lane * L);
+  const auto bias = reinterpret_cast<const float4*>(params.bias + lane * L);
+  float4 g[L / 4];
+  float4 b[L / 4];
 #pragma unroll
-  for (int v = 0; v < Trait::kVecsPerLane; ++v) {
-    const int base = v * kGroupExperts + lane * 4;
-    float4 g = make_float4(kNegInf, kNegInf, kNegInf, kNegInf);
-    if (base < params.num_experts) g = *reinterpret_cast<const float4*>(row + base);
-    score[v * 4 + 0] = g.x;
-    score[v * 4 + 1] = g.y;
-    score[v * 4 + 2] = g.z;
-    score[v * 4 + 3] = g.w;
-#pragma unroll
-    for (int j = 0; j < 4; ++j)
-      expert[v * 4 + j] = base + j;
-  }
-
-#pragma unroll
-  for (int s = 0; s < kEPL; ++s)
-    score[s] *= params.router_output_multiplier;
-
-  if constexpr (Trait::kNormMode == 0) {
-#pragma unroll
-    for (int s = 0; s < kEPL; ++s)
-      score[s] = triton_sigmoid(score[s]);
-  } else {
-    float lane_max = kNegInf;
-#pragma unroll
-    for (int s = 0; s < kEPL; ++s)
-      if (expert[s] < params.num_experts && score[s] > lane_max) lane_max = score[s];
-    const float row_max = warp::reduce_max(lane_max);
-    float lane_sum = 0.0f;
-#pragma unroll
-    for (int s = 0; s < kEPL; ++s) {
-      score[s] = (expert[s] < params.num_experts) ? triton_exp(score[s] - row_max) : 0.0f;
-      lane_sum += score[s];
-    }
-    const float row_sum = warp::reduce_sum(lane_sum);
-#pragma unroll
-    for (int s = 0; s < kEPL; ++s)
-      score[s] = div_full(score[s], row_sum);
-  }
-
-  float biased[kEPL];
-#pragma unroll
-  for (int v = 0; v < Trait::kVecsPerLane; ++v) {
-    const int base = v * kGroupExperts + lane * 4;
-    float4 b = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-    if (base < params.num_experts) b = *reinterpret_cast<const float4*>(params.bias + base);
-    biased[v * 4 + 0] = b.x;
-    biased[v * 4 + 1] = b.y;
-    biased[v * 4 + 2] = b.z;
-    biased[v * 4 + 3] = b.w;
+  for (uint32_t v = 0; v < L / 4; ++v) {
+    g[v] = row[v];
+    b[v] = bias[v];
   }
 
   PDLTriggerSecondary<kUsePDL>();
 
-  float key[kEPL];
+  uint32_t key[L];
 #pragma unroll
-  for (int s = 0; s < kEPL; ++s) {
-    if (expert[s] < params.num_experts) {
-      key[s] = biased[s] + score[s];
-    } else {
-      score[s] = 0.0f;
-      key[s] = kNegInf;
+  for (uint32_t v = 0; v < L / 4; ++v) {
+    const float gv[4] = {g[v].x, g[v].y, g[v].z, g[v].w};
+    const float bv[4] = {b[v].x, b[v].y, b[v].z, b[v].w};
+#pragma unroll
+    for (uint32_t i = 0; i < 4; ++i) {
+      const uint32_t j = v * 4 + i;
+      const float score = triton_sigmoid(gv[i] * params.router_output_multiplier);
+      float biased = bv[i] + score;
+      // NaN ranks last; + 0 turns -0 into +0.
+      biased = (biased == biased) ? biased + 0.0f : -1e30f;
+      key[j] = order_key(biased);
+      s_score[warp_id][lane * kPitch + j] = score;
+      s_key[warp_id][lane * kPitch + j] = key[j];
     }
   }
 
-  // Must be a stable sort: equal keys keep their slot order and slots are
-  // monotone in expert id, which is tl.argmax's lowest-index-wins tie-break.
+  // Lane k records round k's (key, lane, earlier pops of the same key from that
+  // lane) and looks the expert up after the loop.
+  merge_sort(key);
+  uint32_t my_key = 0, my_lane = 0, my_run = 0;
+  uint32_t prev_key = 0, prev_lane = kWarpThreads, run = 0;
 #pragma unroll
-  for (int r = 0; r < kEPL; ++r) {
+  for (uint32_t k = 0; k < K; ++k) {
+    const uint32_t m = warp::reduce_max(key[0]);
+    const uint32_t winner = warp::reduce_min(key[0] == m ? lane : kWarpThreads);
+    const bool pop = lane == winner;
 #pragma unroll
-    for (int i = r % 2; i + 1 < kEPL; i += 2) {
-      const bool swap = key[i + 1] > key[i];
-      const float k0 = swap ? key[i + 1] : key[i];
-      const float k1 = swap ? key[i] : key[i + 1];
-      const int e0 = swap ? expert[i + 1] : expert[i];
-      const int e1 = swap ? expert[i] : expert[i + 1];
-      const float s0 = swap ? score[i + 1] : score[i];
-      const float s1 = swap ? score[i] : score[i + 1];
-      key[i] = k0;
-      key[i + 1] = k1;
-      expert[i] = e0;
-      expert[i + 1] = e1;
-      score[i] = s0;
-      score[i + 1] = s1;
+    for (uint32_t i = 0; i + 1 < M; ++i) {
+      key[i] = pop ? key[i + 1] : key[i];
     }
+    key[M - 1] = pop ? kKeyTaken : key[M - 1];
+    run = (m == prev_key && winner == prev_lane) ? run + 1 : 0;
+    prev_key = m;
+    prev_lane = winner;
+    my_key = (lane == k) ? m : my_key;
+    my_lane = (lane == k) ? winner : my_lane;
+    my_run = (lane == k) ? run : my_run;
   }
 
-  float score_sum = 0.0f;
-  int out_id = 0;
+  __syncwarp();
+  int32_t out_id = 0;
   float out_score = 0.0f;
-
+  if (lane < K) {
+    uint32_t hits = 0;
 #pragma unroll
-  for (int k = 0; k < kTopK; ++k) {
-    const float round_max = warp::reduce_max(key[0]);
-    const bool is_head = key[0] == round_max;
-
-    // Lowest expert id among the tied heads: within one kGroupExperts-wide
-    // group the id is monotone in the lane, so the lowest set bit of the lowest
-    // non-empty group's ballot owns the round.
-    unsigned owners = 0;
-#pragma unroll
-    for (int g = Trait::kVecsPerLane - 1; g >= 0; --g) {
-      const unsigned m = __ballot_sync(warp::kFullMask, is_head && expert[0] / kGroupExperts == g);
-      owners = (m != 0u) ? m : owners;
+    for (uint32_t j = 0; j < L; ++j) {
+      hits |= (s_key[warp_id][my_lane * kPitch + j] == my_key ? 1u : 0u) << j;
     }
-    const int owner = __ffs(owners) - 1;
-    const int winner = __shfl_sync(warp::kFullMask, expert[0], owner);
-    const float selected = __shfl_sync(warp::kFullMask, score[0], owner);
-
-    // Tapered pop: after round k a lane can be popped at most kTopK-1-k more
-    // times, so slots past that can never surface and need not be maintained.
-    const bool pop = expert[0] == winner;
-#pragma unroll
-    for (int s = 0; s + 1 < kEPL; ++s)
-      if (s + k <= kTopK - 2) {
-        key[s] = pop ? key[s + 1] : key[s];
-        expert[s] = pop ? expert[s + 1] : expert[s];
-        score[s] = pop ? score[s + 1] : score[s];
-      }
-    // Only reachable when kTopK > kEPL: a lane popped kEPL times is exhausted
-    // and must stop winning rounds.
-    if (kEPL - 1 + k <= kTopK - 2) key[kEPL - 1] = pop ? kNegInf : key[kEPL - 1];
-
-    score_sum += selected;
-    if (lane == k) {
-      out_id = winner;
-      out_score = selected;
+    // Equal keys of one lane pop in id order.
+    for (uint32_t r = 0; r < my_run; ++r) {
+      hits &= hits - 1;
     }
+    const uint32_t j = __ffs(hits) - 1;
+    out_id = static_cast<int32_t>(my_lane * L + j);
+    out_score = s_score[warp_id][my_lane * kPitch + j];
   }
 
-  score_sum += params.division_eps;
-  const float inv_sum_scaled = div_full(params.route_scale, score_sum);
-  if (lane < kTopK) {
-    const int32_t id =
-        (params.local_expert_mapping != nullptr) ? params.local_expert_mapping[out_id] : static_cast<int32_t>(out_id);
+  // Unbiased scores summed in selection order; `route_scale / (sum + eps)` once.
+  float score_sum = __shfl_sync(warp::kFullMask, out_score, 0);
+#pragma unroll
+  for (uint32_t k = 1; k < K; ++k) {
+    score_sum += __shfl_sync(warp::kFullMask, out_score, k);
+  }
+  const float inv_sum_scaled = div_full(params.route_scale, score_sum + params.division_eps);
+  if (lane < K) {
+    const int32_t id = (params.local_expert_mapping != nullptr) ? params.local_expert_mapping[out_id] : out_id;
     const float weight = out_score * inv_sum_scaled;
     params.topk_ids[token * params.stride_im + lane] = id;
     params.topk_weights[token * params.stride_wm + lane] = weight;
@@ -274,7 +220,7 @@ __global__ void routing_kernel(const RoutingParams __grid_constant__ params) {
 
 }  // namespace muse_spark
 
-template <int kTopK, int kExpertsPerLane, int kNormMode, int kWarpsPerBlock, bool kUsePDL>
+template <int kTopK, int kExpertsPerLane, int kWarpsPerBlock, bool kUsePDL>
 void fused_muse_spark_routing(
     tvm::ffi::TensorView gating_output,                        // [T, E] fp32
     tvm::ffi::TensorView bias,                                 // [E] fp32
@@ -287,7 +233,6 @@ void fused_muse_spark_routing(
     double route_scale,
     double division_eps) {
   using namespace host;
-  using Trait = muse_spark::RoutingTrait<kTopK, kExpertsPerLane, kNormMode, kWarpsPerBlock>;
 
   SymbolicSize T{"num_tokens"};
   SymbolicSize E{"num_experts"};
@@ -305,9 +250,9 @@ void fused_muse_spark_routing(
   const DLDevice device = device_.unwrap();
 
   RuntimeCheck(static_cast<int>(K.unwrap()) == kTopK, "topk mismatch: got ", K.unwrap(), ", compiled for ", kTopK);
-  RuntimeCheck(num_experts <= Trait::kMaxExperts, "num_experts ", num_experts, " exceeds ", Trait::kMaxExperts);
-  // 128-bit row loads: rows must stay 16B aligned and whole vectors in-bounds.
-  RuntimeCheck(num_experts % 4 == 0, "num_experts must be a multiple of 4, got ", num_experts);
+  RuntimeCheck(
+      num_experts == kExpertsPerLane * 32, "num_experts ", num_experts, " needs ", kExpertsPerLane * 32, " (32 lanes)");
+  // 128-bit row loads: rows must stay 16B aligned.
   RuntimeCheck(gating_output.stride(0) % 4 == 0, "gating_output row stride must be a multiple of 4");
   RuntimeCheck(gating_output.stride(1) == 1 && bias.stride(0) == 1, "gating_output / bias must be row-contiguous");
   RuntimeCheck(topk_weights.stride(1) == 1 && topk_ids.stride(1) == 1, "topk outputs must be row-contiguous");
@@ -321,7 +266,6 @@ void fused_muse_spark_routing(
       .local_expert_mapping = nullptr,
       .num_valid_tokens = nullptr,
       .num_tokens = num_tokens,
-      .num_experts = num_experts,
       .stride_gm = gating_output.stride(0),
       .stride_wm = topk_weights.stride(0),
       .stride_im = topk_ids.stride(0),
@@ -353,7 +297,7 @@ void fused_muse_spark_routing(
 
   const dim3 grid(static_cast<unsigned>((num_tokens + kWarpsPerBlock - 1) / kWarpsPerBlock));
   LaunchKernel(grid, kWarpsPerBlock * device::kWarpThreads, device, 0)
-      .enable_pdl(kUsePDL)(muse_spark::routing_kernel<Trait, kUsePDL>, params);
+      .enable_pdl(kUsePDL)(muse_spark::routing_kernel<kTopK, kExpertsPerLane, kWarpsPerBlock, kUsePDL>, params);
 }
 
 }  // namespace sglang

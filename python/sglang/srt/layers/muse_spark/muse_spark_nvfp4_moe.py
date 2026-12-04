@@ -2,15 +2,19 @@
 
 from __future__ import annotations
 
+import logging
 from typing import cast
 
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.layers.quantization.modelopt_quant import (
     ModelOptNvFp4FusedMoEMethod,
     _compute_gemm1_alphas,
 )
 from sglang.srt.layers.utils import copy_or_rebind_param
+
+logger = logging.getLogger(__name__)
 
 
 def _align_fp4_moe_weights_for_flashinfer_trtllm(layer) -> None:
@@ -124,18 +128,70 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
         ("w2_weight_scale_2", "down_proj_weight_scale_2"),
     )
 
-    def _process_weights_for_marlin(self, layer):
-        for alias, native in self._MARLIN_PARAM_ALIASES:
-            setattr(layer, alias, getattr(layer, native))
-        result = super().process_weights_after_loading(layer)
-        # Marlin repacks into freshly allocated parameters. Drop the native
-        # names so the unpacked originals are freed instead of being kept
-        # alive at full size alongside the repacked copies.
+    def _drop_native_expert_params(self, layer) -> None:
+        # The experts were repacked into freshly allocated tensors. Drop the
+        # native names so the unpacked originals are freed instead of being
+        # kept alive at full size alongside the repacked copies.
         for _, native in self._MARLIN_PARAM_ALIASES:
             if native in layer._parameters:
                 del layer._parameters[native]
             elif hasattr(layer, native):
                 delattr(layer, native)
+
+    def _process_weights_for_fused_moe(self, layer) -> bool:
+        """Repack the experts for the fused Hopper W4A16 MoE kernel.
+
+        Returns ``False``, leaving the native parameters untouched for Marlin,
+        when the layer's shapes or block scales do not fit the kernel. Deciding
+        here keeps exactly one expert layout resident per layer.
+        """
+        from sglang.kernels.ops.moe.muse_spark_moe_w4a16_wgs import (
+            moe_w4a16_wgs_supported,
+            pack_moe_w4a16_bank,
+        )
+
+        if not envs.SGLANG_MUSE_SPARK_FUSED_MOE.get() or not moe_w4a16_wgs_supported(
+            layer.gate_up_proj.device,
+            hidden_size=layer.hidden_size,
+            intermediate_size=layer.intermediate_size_per_partition,
+            num_local_experts=layer.num_local_experts,
+            top_k=layer.top_k,
+            group_size=self.quant_config.group_size,
+            is_gated=layer.moe_runner_config.is_gated,
+        ):
+            return False
+        # Earlier layers' native tensors are back in the allocator's cache by now.
+        # A bank tensor carved out of one of those blocks would pin the rest of it
+        # for the life of the server (it is too small for anything else here), so
+        # return them to the driver first.
+        torch.cuda.empty_cache()
+        bank = pack_moe_w4a16_bank(
+            w13=layer.gate_up_proj.data,
+            w13_scale=layer.gate_up_proj_weight_scale.data,
+            w13_scale_2=layer.gate_up_proj_weight_scale_2.data,
+            w2=layer.down_proj.data,
+            w2_scale=layer.down_proj_weight_scale.data,
+            w2_scale_2=layer.down_proj_weight_scale_2.data,
+            local_expert_offset=layer.local_expert_offset,
+        )
+        if bank is None:
+            logger.info(
+                "Muse NVFP4 experts at offset %d have block scales outside the "
+                "fused MoE kernel's range; this layer keeps Marlin.",
+                layer.local_expert_offset,
+            )
+            return False
+        layer.moe_w4a16_bank = bank
+        self._drop_native_expert_params(layer)
+        return True
+
+    def _process_weights_for_marlin(self, layer):
+        if self._process_weights_for_fused_moe(layer):
+            return None
+        for alias, native in self._MARLIN_PARAM_ALIASES:
+            setattr(layer, alias, getattr(layer, native))
+        result = super().process_weights_after_loading(layer)
+        self._drop_native_expert_params(layer)
         return result
 
     def process_weights_after_loading(self, layer):
