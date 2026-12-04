@@ -194,6 +194,7 @@ def sp_fused_matmul_eligible(linear) -> bool:
     if (
         not (_HAS_TORCH_SYMM_MEM_FUSED or getattr(linear, "_sp_use_cutlass", False))
         or linear.bias is not None
+        or getattr(linear, "_okc_sp_unfused", False)
     ):
         return False
     from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
@@ -230,13 +231,9 @@ def column_parallel_g_matmul(
                 workspace=sp_collective_gemm_workspace,
             )[:num_tokens]
         group_name = get_parallel().tp_group.device_group.group_name
-        _, mm_outputs = torch.ops.symm_mem.fused_all_gather_matmul(
-            input_parallel.contiguous(),
-            [linear.weight.t()],
-            gather_dim=0,
-            group_name=group_name,
-        )
-        return mm_outputs[0][:num_tokens]
+        from sglang.srt.layers import okc_comm
+
+        return okc_comm.ag_matmul(input_parallel.contiguous(), linear.weight, group_name)[:num_tokens]
     gathered = sp_exit_gather(input_parallel, num_tokens=num_tokens)
     return linear.quant_method.apply(linear, gathered, bias)
 

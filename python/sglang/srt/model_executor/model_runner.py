@@ -1849,6 +1849,9 @@ class ModelRunner:
             else contextlib.nullcontext()
         )
 
+        from sglang.srt.layers import okc_eplb
+
+        okc_eplb.step(self, forward_batch)  # EP load balancing: counts, then one placement update between forwards
         with (
             canary_ctx,
             step_span_ctx,

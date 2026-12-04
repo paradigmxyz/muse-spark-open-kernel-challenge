@@ -1696,7 +1696,51 @@ class FlashAttentionBackend(AttentionBackend):
                 cu_seqlens_k = metadata.encoder_cu_seqlens_k
                 window_size = (-1, -1)
 
-            if cp_active:
+            okc_res = None
+            if (
+                forward_batch.forward_mode.is_target_verify()
+                and not is_swa_layer
+                and not use_local_attn
+                and not use_cascade_attn
+                and not return_lse
+                and causal
+                and not layer.logit_cap
+                and not cp_active
+                and not self.fa_skip_kv_cache
+                and self.fa_impl_ver == 3
+            ):
+                from sglang.srt.layers.attention import okc_fa3w
+
+                q3 = q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim)
+                if okc_fa3w.applies(q3, key_cache, kwargs):
+                    try:
+                        okc_res = okc_fa3w.attention(
+                            flash_attn_with_kvcache,
+                            q3,
+                            key_cache,
+                            value_cache,
+                            kwargs,
+                            out=_fa_out,
+                            page_table=page_table,
+                            cache_seqlens=cache_seqlens,
+                            cu_seqlens_q=cu_seqlens_q,
+                            cu_seqlens_k_new=cu_seqlens_k,
+                            max_seqlen_q=max_seqlen_q,
+                            softmax_scale=layer.scaling,
+                            causal=True,
+                            window_size=(-1, -1),
+                            num_splits=self.num_splits,
+                            ver=self.fa_impl_ver,
+                        )
+                    except Exception as e:  # stock FA3 from here on
+                        import logging
+
+                        okc_fa3w.ENABLED = False
+                        okc_res = None
+                        logging.getLogger(__name__).warning("okc_fa3w: off (%r)", e)
+            if okc_res is not None:
+                result = okc_res
+            elif cp_active:
 
                 def _fa_cp_attn(
                     q_chunk, cu_seqlens_q_cp, cache_seqlens_cp, max_seqlen_q_cp

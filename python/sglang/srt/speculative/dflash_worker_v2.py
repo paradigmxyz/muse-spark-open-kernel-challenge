@@ -2184,6 +2184,32 @@ class DFlashWorkerV2(BaseSpecWorker):
             self._new_seq_lens_bufs[slot][:bs],
         )
 
+    def _okc_ngram_for(self, batch):
+        """Current-request lookup for this decode step, or None when it must not run."""
+        from sglang.srt.speculative.okc_suffix_draft import NGRAM_ENABLED, SuffixDrafter
+
+        drafter = getattr(self, "_okc_ngram", None)
+        sampling = batch.sampling_info
+        eligible = (
+            NGRAM_ENABLED and bool(batch.reqs)
+            and not getattr(self, "_okc_ngram_off", False)
+            and not getattr(batch, "has_grammar", False)
+            and not getattr(sampling, "has_custom_logit_processor", False)
+            and getattr(self, "_selector_sample", None) is None
+            and _is_all_greedy(sampling)
+        )
+        if not eligible:
+            if drafter is not None and not getattr(self, "_okc_ngram_off", False):
+                drafter.forget_requests(batch.reqs)
+            return None
+        if drafter is None:
+            req_to_token = self.model_runner.req_to_token_pool.req_to_token
+            drafter = self._okc_ngram = SuffixDrafter(
+                num_slots=req_to_token.shape[0], max_len=req_to_token.shape[1],
+                block_size=int(self.block_size), device=self.device,
+            )
+        return drafter
+
     def _accept_block(
         self,
         *,
@@ -2811,6 +2837,21 @@ class DFlashWorkerV2(BaseSpecWorker):
         draft_tokens[:, 0].copy_(block_ids[:, 0])
         draft_tokens[:, 1:].copy_(draft_next)
 
+        # Prompt-lookup drafting: rows whose recent tokens occurred earlier in their own
+        # conversation take the continuation as their draft (greedy batches only; verify
+        # decides acceptance, so outputs are unchanged).
+        okc_ngram = self._okc_ngram_for(batch)
+        if okc_ngram is not None:
+            try:
+                okc_ngram.init_requests(batch.reqs)
+                okc_ngram.write_anchor(batch.req_pool_indices, prefix_lens, block_ids[:, 0])
+                okc_ngram.propose(
+                    batch.req_pool_indices, prefix_lens, draft_tokens, okc_ngram.width_hint(batch.reqs)
+                )
+            except Exception:  # plain DFlash from here on
+                self._okc_ngram_off = True
+                okc_ngram = None
+
         # Must stay ahead of the target verify launch below.
         grammar_tree = (
             GrammarTree.from_linear_chain(draft_tokens) if batch.has_grammar else None
@@ -2934,6 +2975,11 @@ class DFlashWorkerV2(BaseSpecWorker):
             bs=bs,
             target_predict=target_predict,
         )
+        if okc_ngram is not None:
+            try:
+                okc_ngram.append_committed(batch.req_pool_indices, prefix_lens, out_tokens, commit_lens)
+            except Exception:
+                self._okc_ngram_off = True
 
         sampling_mask_capture = SpeculativeSamplingMaskCapture.from_logits(
             sampling_info,

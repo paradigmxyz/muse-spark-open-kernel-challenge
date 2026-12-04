@@ -538,6 +538,21 @@ class MuseSpark1xFp4Experts(nn.Module):
             )
         if pre_expert_norm is not None:
             hidden_states = pre_expert_norm(hidden_states)
+        okc_wgs = getattr(self, "_okc_wgs", None)
+        if okc_wgs is not None:  # Marlin's copy was released: this path serves every batch size
+            from sglang.srt.layers import okc_moe_hy
+
+            if self._post_expert_norm is not post_expert_norm:
+                self.set_post_expert_norm(post_expert_norm)
+            if self._post_expert_norm_weight is None or not self._post_expert_norm_weight_first:
+                raise RuntimeError("okc_moe_pf needs the weight-first post-expert norm")
+            # The kernels apply (1 + w); _post_expert_norm_weight already holds w + 1 (zero-centered gamma), so
+            # hand them w + 1 - 1, which is exact in BF16 and reproduces the effective weight bit for bit.
+            okc_nw = getattr(self, "_okc_norm_w", None)
+            if okc_nw is None or okc_nw[0] is not self._post_expert_norm_weight:
+                okc_w = self._post_expert_norm_weight
+                okc_nw = self._okc_norm_w = (okc_w, (okc_w.float() - 1.0).to(torch.bfloat16))
+            return okc_moe_hy.run(okc_wgs, hidden_states, topk_ids, topk_scores, okc_nw[1])
         expert_outputs, local_topk_ids = self._marlin_expert_outputs(
             hidden_states, topk_scores, topk_ids
         )

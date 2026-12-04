@@ -127,7 +127,47 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
     def _process_weights_for_marlin(self, layer):
         for alias, native in self._MARLIN_PARAM_ALIASES:
             setattr(layer, alias, getattr(layer, native))
+        okc_gs = (
+            layer.gate_up_proj_weight_scale_2.data[:, 0].float().clone(),
+            layer.down_proj_weight_scale_2.data.float().reshape(-1).clone(),
+        )
+        layer._okc_wgs = None
+        try:  # every batch size on okc_moe_hy, built from the checkpoint tensors (stock Marlin on failure)
+            from sglang.srt.layers import okc_moe_hy
+
+            okc_wgs_lo = okc_moe_hy.block_start(getattr(layer, "_expert_map", None), layer.gate_up_proj.device)
+            if okc_moe_hy.SERVE_ENABLED and okc_wgs_lo is not None:
+                okc_args = (
+                    layer.gate_up_proj.data,
+                    layer.gate_up_proj_weight_scale.data,
+                    okc_gs[0],
+                    layer.down_proj.data,
+                    layer.down_proj_weight_scale.data,
+                    okc_gs[1],
+                )
+                # The layout build's multi-GB temporaries must not share allocator segments with the weights
+                # kept for serving, or the freed space stays reserved after loading: release the cache around it.
+                torch.cuda.empty_cache()
+                okc_st = okc_moe_hy.build(*okc_args, okc_wgs_lo)
+                okc_err = okc_moe_hy.selftest(okc_st, *okc_args)
+                if not okc_err < 3e-2:  # layout / convention mismatch: keep Marlin for this layer
+                    raise RuntimeError(f"self-test failed: rel L2 {okc_err:.3e}")
+                layer._okc_wgs = okc_st
+        except Exception as e:
+            import logging
+
+            layer._okc_wgs = None
+            logging.getLogger(__name__).warning("okc_moe_pf: off (%r)", e)
         result = super().process_weights_after_loading(layer)
+        if layer._okc_wgs is not None:  # Marlin's copy is never read: release it
+            for okc_name in ("w13_weight", "w2_weight", "w13_weight_scale", "w2_weight_scale"):
+                okc_t = getattr(layer, okc_name, None)
+                if isinstance(okc_t, torch.Tensor):
+                    okc_t.data = okc_t.data.new_empty(0)
+        from sglang.srt.layers import okc_eplb
+
+        okc_eplb.register(layer._okc_wgs)  # every NVFP4 MoE layer, in load order, hy state or None
+        torch.cuda.empty_cache()  # return the released copy and the build's temporaries to the device
         # Marlin repacks into freshly allocated parameters. Drop the native
         # names so the unpacked originals are freed instead of being kept
         # alive at full size alongside the repacked copies.
