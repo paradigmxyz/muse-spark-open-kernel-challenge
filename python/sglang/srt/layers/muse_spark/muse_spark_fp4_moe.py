@@ -51,6 +51,18 @@ _NVFP4_PER_TOKEN_SCALE_INV = 1.0 / (448.0 * 6.0)
 
 _MARLIN_SHAPE_ALIGNMENT = 64
 _MARLIN_BLOCK_SIZE_M_CANDIDATES = (8, 16, 32, 48, 64)
+# Token counts where experts with many local routes get their own plan of
+# larger blocks, so each streams its weights fewer times than in small blocks.
+# Tuned on H200 for 64-256 tokens; other token counts use a single plan.
+_MARLIN_HOT_PLAN_TOKENS = (64, 256)
+_MARLIN_HOT_BLOCK_SIZE_M = 32
+
+
+def _marlin_block_size_m(routes_per_expert: float) -> int:
+    for block_size_m in _MARLIN_BLOCK_SIZE_M_CANDIDATES:
+        if routes_per_expert / block_size_m < 0.9:
+            return block_size_m
+    return _MARLIN_BLOCK_SIZE_M_CANDIDATES[-1]
 
 
 def _resolve_moe_runner_backend():
@@ -388,11 +400,6 @@ class MuseSpark1xFp4Experts(nn.Module):
 
         from sglang.kernels.ops.activation.activation import silu_and_mul
         from sglang.kernels.ops.moe.moe_wna16_marlin import moe_wna16_marlin_gemm
-        from sglang.srt.layers.moe.fused_moe_triton import moe_align_block_size
-        from sglang.srt.layers.moe.token_dispatcher.standard import (
-            _map_topk_ids_to_local_experts,
-        )
-        from sglang.srt.layers.quantization.marlin_utils import marlin_make_workspace
 
         hidden_states = hidden_states.contiguous()
         num_tokens, size_k = hidden_states.shape
@@ -403,40 +410,38 @@ class MuseSpark1xFp4Experts(nn.Module):
 
         local_topk_ids = topk_ids.to(torch.int32)
         if expert_map is not None:
-            local_topk_ids = _map_topk_ids_to_local_experts(local_topk_ids, expert_map)
+            # The Muse router gives every slot a global expert id (never -1),
+            # so one gather maps them to local ids, or -1 for other ranks.
+            local_topk_ids = expert_map.index_select(
+                0, local_topk_ids.reshape(-1)
+            ).view(local_topk_ids.shape)
         local_topk_ids = local_topk_ids.contiguous()
         topk_weights = topk_scores.to(torch.float32).contiguous()
 
-        for block_size_m in _MARLIN_BLOCK_SIZE_M_CANDIDATES:
-            if num_tokens * topk / self.num_local_experts / block_size_m < 0.9:
-                break
-
+        # Expected routes per expert on this rank: under expert parallelism
+        # only num_local_experts / global_num_experts of the routes land here.
+        block_size_m = _marlin_block_size_m(num_tokens * topk / self.global_num_experts)
         if num_tokens == 1 and topk <= 32 and expert_map is None:
             from sglang.kernels.ops.moe.moe_align_single_token import (
                 moe_align_single_token,
             )
 
-            sorted_token_ids, expert_ids, num_tokens_post_padded = (
-                moe_align_single_token(
-                    local_topk_ids, block_size_m, return_inactive_prefix_count=True
+            plans = [
+                (
+                    block_size_m,
+                    *moe_align_single_token(
+                        local_topk_ids, block_size_m, return_inactive_prefix_count=True
+                    ),
                 )
-            )
+            ]
         else:
-            align_num_experts = (
-                self.global_num_experts
-                if expert_map is not None
-                else self.num_local_experts
-            )
-            sorted_token_ids, expert_ids, num_tokens_post_padded = moe_align_block_size(
-                local_topk_ids,
-                block_size_m,
-                align_num_experts,
-                return_inactive_prefix_count=expert_map is None,
-            )
+            plans = self._marlin_route_plans(local_topk_ids, block_size_m)
 
-        # Both aligners emit ascending block IDs with inactive blocks first;
+        # Every plan emits ascending block IDs with inactive blocks first;
         # no expert remapping occurs after this ordering is established.
-        workspace = marlin_make_workspace(hidden_states.device, max_blocks_per_sm=4)
+        # The zeroed lock workspace of prepare_moe_nvfp4_layer_for_marlin: every
+        # Marlin launch leaves its locks at zero, and a layer's calls run in order.
+        workspace = self.workspace
         cache2 = torch.empty(
             (num_tokens * topk, size_n),
             device=hidden_states.device,
@@ -450,72 +455,114 @@ class MuseSpark1xFp4Experts(nn.Module):
         cache1 = cache13[: num_tokens * topk * gemm1_n].view(-1, gemm1_n)
         cache3 = cache13[: num_tokens * topk * size_k].view(-1, size_k)
 
-        cache1 = moe_wna16_marlin_gemm(
-            hidden_states,
-            cache1,
-            self.w13_weight,
-            None,
-            self.w13_weight_scale,
-            self.w13_weight_scale_2,
-            None,
-            None,
-            None,
-            workspace,
-            sorted_token_ids,
-            expert_ids,
-            num_tokens_post_padded,
-            topk_weights,
-            moe_block_size=block_size_m,
-            top_k=topk,
-            mul_topk_weights=False,
-            is_ep=expert_map is not None,
-            b_q_type=scalar_types.float4_e2m1f,
-            size_m=num_tokens,
-            size_n=gemm1_n,
-            size_k=size_k,
-            is_k_full=True,
-            use_atomic_add=False,
-            use_fp32_reduce=True,
-            is_zp_float=False,
-            expert_ids_are_sorted=True,
-            has_inactive_prefix_count=expert_map is None,
-        )
+        # Plans cover disjoint routes, so they write disjoint output rows.
+        for plan_bm, sorted_token_ids, expert_ids, padded_count in plans:
+            moe_wna16_marlin_gemm(
+                hidden_states,
+                cache1,
+                self.w13_weight,
+                None,
+                self.w13_weight_scale,
+                self.w13_weight_scale_2,
+                None,
+                None,
+                None,
+                workspace,
+                sorted_token_ids,
+                expert_ids,
+                padded_count,
+                topk_weights,
+                moe_block_size=plan_bm,
+                top_k=topk,
+                mul_topk_weights=False,
+                is_ep=False,
+                b_q_type=scalar_types.float4_e2m1f,
+                size_m=num_tokens,
+                size_n=gemm1_n,
+                size_k=size_k,
+                is_k_full=True,
+                use_atomic_add=False,
+                use_fp32_reduce=True,
+                is_zp_float=False,
+                expert_ids_are_sorted=True,
+                has_inactive_prefix_count=True,
+            )
         silu_and_mul(
             cache1.view(-1, gemm1_n),
             cache2,
             expert_ids=local_topk_ids.view(-1),
             expert_step=1,
         )
-        return moe_wna16_marlin_gemm(
-            cache2,
-            cache3,
-            self.w2_weight,
-            None,
-            self.w2_weight_scale,
-            self.w2_weight_scale_2,
-            None,
-            None,
-            None,
-            workspace,
-            sorted_token_ids,
-            expert_ids,
-            num_tokens_post_padded,
-            topk_weights,
-            moe_block_size=block_size_m,
-            top_k=1,
-            mul_topk_weights=False,
-            is_ep=expert_map is not None,
-            b_q_type=scalar_types.float4_e2m1f,
-            size_m=num_tokens * topk,
-            size_n=size_k,
-            size_k=size_n,
-            is_k_full=True,
-            use_atomic_add=False,
-            use_fp32_reduce=True,
-            is_zp_float=False,
-            expert_ids_are_sorted=True,
-            has_inactive_prefix_count=expert_map is None,
-        ).view(num_tokens, topk, size_k), local_topk_ids
+        for plan_bm, sorted_token_ids, expert_ids, padded_count in plans:
+            moe_wna16_marlin_gemm(
+                cache2,
+                cache3,
+                self.w2_weight,
+                None,
+                self.w2_weight_scale,
+                self.w2_weight_scale_2,
+                None,
+                None,
+                None,
+                workspace,
+                sorted_token_ids,
+                expert_ids,
+                padded_count,
+                topk_weights,
+                moe_block_size=plan_bm,
+                top_k=1,
+                mul_topk_weights=False,
+                is_ep=False,
+                b_q_type=scalar_types.float4_e2m1f,
+                size_m=num_tokens * topk,
+                size_n=size_k,
+                size_k=size_n,
+                is_k_full=True,
+                use_atomic_add=False,
+                use_fp32_reduce=True,
+                is_zp_float=False,
+                expert_ids_are_sorted=True,
+                has_inactive_prefix_count=True,
+            )
+        return cache3.view(num_tokens, topk, size_k), local_topk_ids
+
+    def _marlin_route_plans(
+        self, local_topk_ids: torch.Tensor, block_size_m: int
+    ) -> list[tuple[int, torch.Tensor, torch.Tensor, torch.Tensor]]:
+        """Block tables over the local bank: one plan, or a cold and a hot plan.
+
+        The bank holds only this rank's experts, and routes owned by other
+        ranks (-1) fill the aligner's inactive bucket, which comes first. So
+        expert parallelism uses the sorted local plan as well.
+        """
+        from sglang.srt.layers.moe.fused_moe_triton import moe_align_block_size
+
+        def align(ids: torch.Tensor, plan_block_size_m: int):
+            return (
+                plan_block_size_m,
+                *moe_align_block_size(
+                    ids,
+                    plan_block_size_m,
+                    self.num_local_experts,
+                    return_inactive_prefix_count=True,
+                ),
+            )
+
+        min_tokens, max_tokens = _MARLIN_HOT_PLAN_TOKENS
+        if not min_tokens <= local_topk_ids.shape[0] <= max_tokens:
+            return [align(local_topk_ids, block_size_m)]
+        flat = local_topk_ids.view(-1)
+        routes = torch.zeros(
+            self.num_local_experts + 1, dtype=torch.int32, device=flat.device
+        )
+        routes.scatter_add_(0, (flat + 1).long(), torch.ones_like(flat))
+        # An expert is hot once its local routes overflow one cold block.
+        hot_expert = routes[1:] > block_size_m
+        hot = (local_topk_ids >= 0) & hot_expert[local_topk_ids.clamp_min(0)]
+        return [
+            align(torch.where(hot, -1, local_topk_ids), block_size_m),
+            align(torch.where(hot, local_topk_ids, -1), _MARLIN_HOT_BLOCK_SIZE_M),
+        ]
 
     def _forward_marlin(
         self,
