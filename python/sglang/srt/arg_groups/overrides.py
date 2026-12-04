@@ -24,6 +24,7 @@ from __future__ import annotations
 import json
 import logging
 import math
+import os
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from sglang.srt.arg_groups import model_override_base
@@ -325,6 +326,30 @@ def _muse_spark_overrides(server_args: Any, hf_config: Any) -> dict:
             "Enable the data-parallel mm encoder for Muse Spark under attention DP"
         )
         overrides["mm_enable_dp_encoder"] = True
+    # Multi-turn serving mixes 80K-token first turns with ~750-token later
+    # turns; shortest-prefill-first lets the short ones ride inside the 16K
+    # chunk instead of queueing behind a long prefill. It needs the radix
+    # cache and is incompatible with priority scheduling. Set
+    # SGLANG_MUSE_SPARK_SHORTEST_PREFILL=0 to keep fcfs (A/B runs).
+    if (
+        cfg.schedule_policy == "fcfs"
+        and not cfg.enable_priority_scheduling
+        and not cfg.disable_radix_cache
+        and os.environ.get("SGLANG_MUSE_SPARK_SHORTEST_PREFILL", "1") != "0"
+    ):
+        logger.info("Use shortest-prefill-first scheduling by default for Muse Spark")
+        overrides["schedule_policy"] = "shortest-prefill-first"
+    # 46 of the 62 layers use a 2,048-token sliding window, and their
+    # out-of-window KV is freed as requests run, so the sliding pool only has to
+    # hold each running request's window, the prefill chunks in flight and the
+    # radix-cached prefix tails. The 0.8 fallback gives it ~70% of KV memory
+    # and leaves the full-attention pool short of 32 long conversations; a
+    # smaller ratio moves that memory to the full pool (same total bytes).
+    # Empty = the stock fallback.
+    swa_ratio = os.environ.get("SGLANG_MUSE_SPARK_SWA_FULL_TOKENS_RATIO", "0.2")
+    if swa_ratio and cfg.swa_full_tokens_ratio is None:
+        logger.info("Use swa_full_tokens_ratio=%s for Muse Spark", swa_ratio)
+        overrides["swa_full_tokens_ratio"] = float(swa_ratio)
     return overrides
 
 

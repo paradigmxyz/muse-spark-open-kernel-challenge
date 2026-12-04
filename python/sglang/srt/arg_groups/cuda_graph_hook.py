@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from typing import Any, Optional
 
 from sglang.srt.arg_groups.overrides import (
@@ -523,6 +524,10 @@ def generate_decode_cuda_graph_batch_sizes(server_args: Any, max_bs: int):
             + list(range(72, 257, 8))
             + list(range(272, max_bs + 1, 16))
         )
+        # Every verify row is real work (bs x draft tokens), so padding batch 9
+        # to 10 costs 11%. Capture every size up to this bound (0: stock list).
+        dense = int(os.environ.get("SGLANG_SPEC_CUDA_GRAPH_DENSE_BS", "32"))
+        capture_bs = sorted(set(capture_bs) | set(range(1, dense + 1)))
 
     capture_bs = [bs for bs in capture_bs if bs <= max_bs]
 

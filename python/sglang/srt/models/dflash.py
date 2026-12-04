@@ -668,6 +668,47 @@ class DFlashDecoderLayer(nn.Module):
         return hidden_states, residual
 
 
+class _MuseTPSplitFC(nn.Module):
+    """Bias-free fc split by output rows across TP ranks, all-gathered back.
+
+    Each rank keeps out/tp rows of the checkpoint's full [out, in] weight and the
+    output is all-gathered on the last dim, so every rank still sees the full
+    [N, out] projection. Same values per output element (each row's dot product
+    stays on one rank); only the bytes each rank streams per call drop by tp.
+    The drafter's outputs only steer acceptance: verification keeps the target's
+    tokens exact either way.
+    """
+
+    def __init__(self, in_features: int, out_features: int, tp_rank: int, tp_size: int):
+        super().__init__()
+        self.in_features = int(in_features)
+        self.out_features = int(out_features)
+        self.tp_rank, self.tp_size = int(tp_rank), int(tp_size)
+        rows = self.out_features // self.tp_size
+        self.weight = nn.Parameter(torch.empty(rows, self.in_features), requires_grad=False)
+        self.weight.muse_full_shape = (self.out_features, self.in_features)
+        set_weight_attrs(self.weight, {"weight_loader": self._load})
+
+    def _load(self, param: nn.Parameter, loaded: torch.Tensor) -> None:
+        rows = param.shape[0]
+        param.data.copy_(loaded.narrow(0, self.tp_rank * rows, rows))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return tensor_model_parallel_all_gather(F.linear(x, self.weight), dim=-1)
+
+
+def _muse_fc_split_tp() -> int:
+    """TP size to split the DFlash2 fc over, or 1 to keep it replicated."""
+    import os
+
+    if os.environ.get("SGLANG_MUSE_DFLASH_FC_SPLIT", "1").lower() in ("0", "off", "false"):
+        return 1
+    try:
+        return int(get_parallel().tp_size)
+    except Exception:
+        return 1
+
+
 class DFlashDraftModel(nn.Module):
     """SGLang DFlash draft model with an optional Nemotron embedding.
 
@@ -683,6 +724,8 @@ class DFlashDraftModel(nn.Module):
     supports_fused_context_kv = True
     # Layer prefixes and a quant_config-aware `fc`, for quantized checkpoints.
     supports_quantization = False
+    # Split the (replicated, ~670 MB on Muse) fc across TP ranks; DFlash2 only.
+    split_fc_tp = False
 
     def __init__(self, config, quant_config=None, prefix: str = "") -> None:
         super().__init__()
@@ -769,9 +812,18 @@ class DFlashDraftModel(nn.Module):
                 prefix=fc_prefix,
             )
         else:
-            self.fc = nn.Linear(
-                self.num_context_features * hidden_size, hidden_size, bias=False
-            )
+            fc_tp = _muse_fc_split_tp() if self.split_fc_tp else 1
+            if fc_tp > 1 and hidden_size % fc_tp == 0:
+                self.fc = _MuseTPSplitFC(
+                    self.num_context_features * hidden_size,
+                    hidden_size,
+                    tp_rank=int(get_parallel().tp_rank),
+                    tp_size=fc_tp,
+                )
+            else:
+                self.fc = nn.Linear(
+                    self.num_context_features * hidden_size, hidden_size, bias=False
+                )
         self.hidden_norm = norm_cls(hidden_size, eps=rms_norm_eps)
 
         # The model loader calls load_weights() before set_block_size(). Build
@@ -961,7 +1013,9 @@ class DFlashDraftModel(nn.Module):
                             and tuple(loaded_weight.shape) == tuple(param.shape)
                         )
                     else:
-                        expected_shape = tuple(param.shape)
+                        expected_shape = tuple(
+                            getattr(param, "muse_full_shape", None) or param.shape
+                        )
                         loaded_shape = tuple(loaded_weight.shape)
                         shape_matches = loaded_shape == expected_shape
                     if not shape_matches:
@@ -1264,6 +1318,8 @@ class CandidateSelector(nn.Module):
 class DFlash2DraftModel(DFlashDraftModel):
     """DFlash backbone + candidate selector. Reuses the DFLASH speculative worker."""
 
+    split_fc_tp = True
+
     def __init__(self, config, quant_config=None, prefix: str = "") -> None:
         super().__init__(config=config, quant_config=quant_config, prefix=prefix)
         draft_config = self.draft_config
@@ -1308,6 +1364,8 @@ class MiniMaxDFlash2DraftModel(DFlash2DraftModel):
 
 class MuseGlimmerAssistantModel(DFlashDraftModel):
     """Alias for checkpoints declaring architectures=["MuseGlimmerAssistantModel"]."""
+
+    split_fc_tp = True
 
 
 class DFlash2BeamDraftModel(DFlash2DraftModel):

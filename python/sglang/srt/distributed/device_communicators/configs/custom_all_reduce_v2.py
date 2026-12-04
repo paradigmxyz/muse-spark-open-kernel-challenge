@@ -9,6 +9,7 @@ arch and world size.
 from functools import cache
 from typing import NamedTuple, Optional
 
+import os
 import torch
 
 KB, MB = 1024, 1024 * 1024
@@ -264,11 +265,17 @@ def _sm107_configs(num_sm: int) -> dict[int, AllReduceConfig]:
 # SM90 (Hopper, H100/H200). Tuned on H200.
 @cache
 def _sm90_configs(num_sm: int) -> dict[int, AllReduceConfig]:
+    # A/B knobs for TP8 decode, stock by default: push grid (0 = SM count) and
+    # the smallest graph-mode multicast size (256 would catch the c4 expert
+    # reduction).
+    push_blocks = int(os.environ.get("SGLANG_CUSTOM_AR_SM90_PUSH_BLOCKS", "0")) or num_sm
+    mc_min_tp8 = int(os.environ.get("SGLANG_CUSTOM_AR_SM90_TP8_MC_MIN_KB", "512")) * KB
+
     def config(world_size: int, *, graph: tuple, eager: tuple) -> AllReduceConfig:
         return AllReduceConfig(
             graph=_pack_heuristic(*graph),
             eager=_pack_heuristic(*eager),
-            num_push_blocks=num_sm,
+            num_push_blocks=push_blocks,
             num_pull_blocks=64,
             num_mc_blocks=None if world_size < 4 else 128 // world_size,
         )
@@ -306,7 +313,7 @@ def _sm90_configs(num_sm: int) -> dict[int, AllReduceConfig]:
         ),
         8: config(
             8,
-            graph=(128.0 * KB, 128.0 * KB, 32.00 * MB, Range(512 * KB, 128 * MB)),
+            graph=(128.0 * KB, 128.0 * KB, 32.00 * MB, Range(mc_min_tp8, 128 * MB)),
             eager=(128.0 * KB, 128.0 * KB, 128.0 * MB, Range(0, 128 * MB)),
         ),
     }
