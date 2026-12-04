@@ -26,6 +26,10 @@ from sglang.kernels.ops.layernorm.muse_spark_rmsnorm_nvfp4_quant import (
     fused_norm_fp4_quant,
     fused_norm_fp4_quant_static,
 )
+from sglang.kernels.ops.moe.moe_align_local_experts import (
+    moe_align_local_experts,
+    moe_align_local_experts_supported,
+)
 from sglang.kernels.ops.moe.muse_spark_post_expert_finalize_triton import (
     fused_post_expert_norm_weighted_sum,
 )
@@ -51,6 +55,13 @@ _NVFP4_PER_TOKEN_SCALE_INV = 1.0 / (448.0 * 6.0)
 
 _MARLIN_SHAPE_ALIGNMENT = 64
 _MARLIN_BLOCK_SIZE_M_CANDIDATES = (8, 16, 32, 48, 64)
+# Local alignment tiles, measured on H200 at decode and speculative-verify
+# batch sizes: 8-row tiles up to 32 tokens; above that, 16-row tiles for
+# experts with at most 16 routes and 32-row tiles for busier ones.
+_MARLIN_LOCAL_SMALL_BATCH_TOKENS = 32
+_MARLIN_LOCAL_SMALL_BATCH_TILES = (8,)
+_MARLIN_LOCAL_MIXED_TILES = (16, 32)
+_MARLIN_LOCAL_MIXED_SPLIT = 16
 
 
 def _resolve_moe_runner_backend():
@@ -388,7 +399,6 @@ class MuseSpark1xFp4Experts(nn.Module):
 
         from sglang.kernels.ops.activation.activation import silu_and_mul
         from sglang.kernels.ops.moe.moe_wna16_marlin import moe_wna16_marlin_gemm
-        from sglang.srt.layers.moe.fused_moe_triton import moe_align_block_size
         from sglang.srt.layers.moe.token_dispatcher.standard import (
             _map_topk_ids_to_local_experts,
         )
@@ -401,14 +411,139 @@ class MuseSpark1xFp4Experts(nn.Module):
         gemm1_n = 2 * size_n
         expert_map = self._expert_map
 
-        local_topk_ids = topk_ids.to(torch.int32)
-        if expert_map is not None:
-            local_topk_ids = _map_topk_ids_to_local_experts(local_topk_ids, expert_map)
-        local_topk_ids = local_topk_ids.contiguous()
         topk_weights = topk_scores.to(torch.float32).contiguous()
 
+        groups = self._marlin_route_groups(topk_ids)
+        if groups is not None:
+            local_topk_ids, groups = groups
+        else:
+            local_topk_ids = topk_ids.to(torch.int32)
+            if expert_map is not None:
+                local_topk_ids = _map_topk_ids_to_local_experts(
+                    local_topk_ids, expert_map
+                )
+            local_topk_ids = local_topk_ids.contiguous()
+            groups = [self._marlin_global_alignment(local_topk_ids, num_tokens)]
+
+        # Both aligners emit ascending block IDs with inactive blocks first;
+        # no expert remapping occurs after this ordering is established.
+        workspace = marlin_make_workspace(hidden_states.device, max_blocks_per_sm=4)
+        cache2 = torch.empty(
+            (num_tokens * topk, size_n),
+            device=hidden_states.device,
+            dtype=hidden_states.dtype,
+        )
+        cache13 = torch.empty(
+            (num_tokens * topk * max(gemm1_n, size_k),),
+            device=hidden_states.device,
+            dtype=hidden_states.dtype,
+        )
+        cache1 = cache13[: num_tokens * topk * gemm1_n].view(-1, gemm1_n)
+        cache3 = cache13[: num_tokens * topk * size_k].view(-1, size_k)
+
+        common = dict(
+            mul_topk_weights=False,
+            is_ep=expert_map is not None,
+            b_q_type=scalar_types.float4_e2m1f,
+            is_k_full=True,
+            use_atomic_add=False,
+            use_fp32_reduce=True,
+            is_zp_float=False,
+            expert_ids_are_sorted=True,
+            has_inactive_prefix_count=expert_map is None,
+        )
+        # Tile groups cover disjoint rows, so each GEMM runs once per group.
+        for sorted_token_ids, expert_ids, num_tokens_post_padded, block_m in groups:
+            moe_wna16_marlin_gemm(
+                hidden_states,
+                cache1,
+                self.w13_weight,
+                None,
+                self.w13_weight_scale,
+                self.w13_weight_scale_2,
+                None,
+                None,
+                None,
+                workspace,
+                sorted_token_ids,
+                expert_ids,
+                num_tokens_post_padded,
+                topk_weights,
+                moe_block_size=block_m,
+                top_k=topk,
+                size_m=num_tokens,
+                size_n=gemm1_n,
+                size_k=size_k,
+                **common,
+            )
+        silu_and_mul(
+            cache1.view(-1, gemm1_n),
+            cache2,
+            expert_ids=local_topk_ids.view(-1),
+            expert_step=1,
+        )
+        for sorted_token_ids, expert_ids, num_tokens_post_padded, block_m in groups:
+            moe_wna16_marlin_gemm(
+                cache2,
+                cache3,
+                self.w2_weight,
+                None,
+                self.w2_weight_scale,
+                self.w2_weight_scale_2,
+                None,
+                None,
+                None,
+                workspace,
+                sorted_token_ids,
+                expert_ids,
+                num_tokens_post_padded,
+                topk_weights,
+                moe_block_size=block_m,
+                top_k=1,
+                size_m=num_tokens * topk,
+                size_n=size_k,
+                size_k=size_n,
+                **common,
+            )
+        return cache3.view(num_tokens, topk, size_k), local_topk_ids
+
+    def _marlin_route_groups(self, topk_ids: torch.Tensor):
+        """Local-expert alignment under EP: remote routes get no GEMM blocks.
+
+        Returns ``(local_topk_ids, groups)`` or None when the global aligner
+        must be used (no EP, or a batch too large for the local aligner).
+        """
+        if self._expert_map is None:
+            return None
+        num_tokens, topk = topk_ids.shape
+        if not moe_align_local_experts_supported(
+            num_routes=num_tokens * topk, num_local_experts=self.num_local_experts
+        ):
+            return None
+        if num_tokens <= _MARLIN_LOCAL_SMALL_BATCH_TOKENS:
+            block_sizes, split = _MARLIN_LOCAL_SMALL_BATCH_TILES, None
+        else:
+            block_sizes, split = _MARLIN_LOCAL_MIXED_TILES, _MARLIN_LOCAL_MIXED_SPLIT
+        return moe_align_local_experts(
+            topk_ids,
+            local_expert_offset=self.local_expert_offset,
+            num_local_experts=self.num_local_experts,
+            block_sizes=block_sizes,
+            split_threshold=split,
+        )
+
+    def _marlin_global_alignment(
+        self, local_topk_ids: torch.Tensor, num_tokens: int
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, int]:
+        from sglang.srt.layers.moe.fused_moe_triton import moe_align_block_size
+
+        topk = local_topk_ids.shape[1]
+        expert_map = self._expert_map
+        # Under EP every rank routes every token, so a local expert sees about
+        # num_tokens * topk / global_num_experts routes, not / num_local_experts.
+        routes_per_expert = num_tokens * topk / self.global_num_experts
         for block_size_m in _MARLIN_BLOCK_SIZE_M_CANDIDATES:
-            if num_tokens * topk / self.num_local_experts / block_size_m < 0.9:
+            if routes_per_expert / block_size_m < 0.9:
                 break
 
         if num_tokens == 1 and topk <= 32 and expert_map is None:
@@ -433,89 +568,7 @@ class MuseSpark1xFp4Experts(nn.Module):
                 align_num_experts,
                 return_inactive_prefix_count=expert_map is None,
             )
-
-        # Both aligners emit ascending block IDs with inactive blocks first;
-        # no expert remapping occurs after this ordering is established.
-        workspace = marlin_make_workspace(hidden_states.device, max_blocks_per_sm=4)
-        cache2 = torch.empty(
-            (num_tokens * topk, size_n),
-            device=hidden_states.device,
-            dtype=hidden_states.dtype,
-        )
-        cache13 = torch.empty(
-            (num_tokens * topk * max(gemm1_n, size_k),),
-            device=hidden_states.device,
-            dtype=hidden_states.dtype,
-        )
-        cache1 = cache13[: num_tokens * topk * gemm1_n].view(-1, gemm1_n)
-        cache3 = cache13[: num_tokens * topk * size_k].view(-1, size_k)
-
-        cache1 = moe_wna16_marlin_gemm(
-            hidden_states,
-            cache1,
-            self.w13_weight,
-            None,
-            self.w13_weight_scale,
-            self.w13_weight_scale_2,
-            None,
-            None,
-            None,
-            workspace,
-            sorted_token_ids,
-            expert_ids,
-            num_tokens_post_padded,
-            topk_weights,
-            moe_block_size=block_size_m,
-            top_k=topk,
-            mul_topk_weights=False,
-            is_ep=expert_map is not None,
-            b_q_type=scalar_types.float4_e2m1f,
-            size_m=num_tokens,
-            size_n=gemm1_n,
-            size_k=size_k,
-            is_k_full=True,
-            use_atomic_add=False,
-            use_fp32_reduce=True,
-            is_zp_float=False,
-            expert_ids_are_sorted=True,
-            has_inactive_prefix_count=expert_map is None,
-        )
-        silu_and_mul(
-            cache1.view(-1, gemm1_n),
-            cache2,
-            expert_ids=local_topk_ids.view(-1),
-            expert_step=1,
-        )
-        return moe_wna16_marlin_gemm(
-            cache2,
-            cache3,
-            self.w2_weight,
-            None,
-            self.w2_weight_scale,
-            self.w2_weight_scale_2,
-            None,
-            None,
-            None,
-            workspace,
-            sorted_token_ids,
-            expert_ids,
-            num_tokens_post_padded,
-            topk_weights,
-            moe_block_size=block_size_m,
-            top_k=1,
-            mul_topk_weights=False,
-            is_ep=expert_map is not None,
-            b_q_type=scalar_types.float4_e2m1f,
-            size_m=num_tokens * topk,
-            size_n=size_k,
-            size_k=size_n,
-            is_k_full=True,
-            use_atomic_add=False,
-            use_fp32_reduce=True,
-            is_zp_float=False,
-            expert_ids_are_sorted=True,
-            has_inactive_prefix_count=expert_map is None,
-        ).view(num_tokens, topk, size_k), local_topk_ids
+        return sorted_token_ids, expert_ids, num_tokens_post_padded, block_size_m
 
     def _forward_marlin(
         self,
