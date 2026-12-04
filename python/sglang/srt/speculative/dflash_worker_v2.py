@@ -606,6 +606,7 @@ class DFlashWorkerV2(BaseSpecWorker):
         # gather's implicit nonzero D2H + lengths.max().item()); keep it only
         # for platforms without GPU triton.
         self._use_triton_compact_rebuild = supports_gpu_triton
+        self._prompt_lookup = None  # built on first use; see dflash_prompt_lookup.py
         self._accept_bonus_buffer_cap: int = 0
         self._accept_bonus_buffer_slot: int = 0
         self._accept_len_buf: Optional[torch.Tensor] = None
@@ -1089,6 +1090,19 @@ class DFlashWorkerV2(BaseSpecWorker):
             )
             self._use_fused_kv_materialize = False
             self._fused_kv_helper = None
+
+    def _prompt_lookup_state(self):
+        if self._prompt_lookup is None:
+            from sglang.srt.speculative.dflash_prompt_lookup import make_state
+
+            pool = self.model_runner.req_to_token_pool.req_to_token
+            self._prompt_lookup = make_state(
+                num_slots=int(pool.shape[0]),
+                max_len=int(pool.shape[1]),
+                device=pool.device,
+                block_size=int(self.block_size),
+            )
+        return self._prompt_lookup
 
     def _ensure_draft_block_buffers(self, bs: int) -> None:
         cap = (
@@ -2351,6 +2365,12 @@ class DFlashWorkerV2(BaseSpecWorker):
                 capture_hidden_mode=CaptureHiddenMode.FULL,
                 return_kv_loc_plan=True,
             )
+            if not batch.forward_mode.is_idle():
+                self._prompt_lookup_state().fill_from_reqs(
+                    batch.reqs,
+                    batch.req_pool_indices_cpu,
+                    self.model_runner.req_to_token_pool.req_generation,
+                )
             kv_loc_plan, batch_output.kv_loc_plan = batch_output.kv_loc_plan, None
 
             logits_output, next_token_ids = (
@@ -2810,6 +2830,14 @@ class DFlashWorkerV2(BaseSpecWorker):
         draft_tokens = self._draft_block_tokens_buf[:bs]
         draft_tokens[:, 0].copy_(block_ids[:, 0])
         draft_tokens[:, 1:].copy_(draft_next)
+        self._prompt_lookup_state().step(
+            batch.req_pool_indices,
+            draft_tokens,
+            do_fill=not batch.has_grammar and _is_all_greedy(batch.sampling_info),
+            prefix_lens=prefix_lens,
+            selector=self._selector_sample is not None,
+        )
+        self._tp_sync.sync(SpecTpSyncSite.DFLASH_PROPOSAL, draft_tokens)
 
         # Must stay ahead of the target verify launch below.
         grammar_tree = (
@@ -2947,6 +2975,10 @@ class DFlashWorkerV2(BaseSpecWorker):
                 out_tokens=out_tokens,
                 commit_lens=commit_lens,
             )
+
+        self._prompt_lookup_state().accepted(
+            batch.req_pool_indices, out_tokens, accept_len
+        )
 
         if batch.return_logprob:
             compute_spec_logprobs(
