@@ -73,6 +73,8 @@ struct RoutingTrait {
 
 struct RoutingParams {
   const float* __restrict__ gating_output;
+  // Second logit half with gating_output's strides; nullptr => absent.
+  const float* __restrict__ gating_lo;
   const float* __restrict__ bias;
   float* __restrict__ topk_weights;
   int32_t* __restrict__ topk_ids;
@@ -99,7 +101,7 @@ SGL_DEVICE int32_t pack_id_weight(int32_t expert_id, float weight) {
   return (expert_id << 16) | static_cast<int32_t>(bits);
 }
 
-template <typename Trait, bool kUsePDL>
+template <typename Trait, bool kUsePDL, bool kHasLo>
 __global__ void routing_kernel(const RoutingParams __grid_constant__ params) {
   using namespace device;
   constexpr int kEPL = Trait::kExpertsPerLane;
@@ -124,7 +126,8 @@ __global__ void routing_kernel(const RoutingParams __grid_constant__ params) {
 
   PDLWaitPrimary<kUsePDL>();
 
-  const float* __restrict__ row = params.gating_output + static_cast<int64_t>(token) * params.stride_gm;
+  const int64_t row_offset = static_cast<int64_t>(token) * params.stride_gm;
+  const float* __restrict__ row = params.gating_output + row_offset;
   float score[kEPL];
   int expert[kEPL];
 
@@ -132,7 +135,13 @@ __global__ void routing_kernel(const RoutingParams __grid_constant__ params) {
   for (int v = 0; v < Trait::kVecsPerLane; ++v) {
     const int base = v * kGroupExperts + lane * 4;
     float4 g = make_float4(kNegInf, kNegInf, kNegInf, kNegInf);
-    if (base < params.num_experts) g = *reinterpret_cast<const float4*>(row + base);
+    if (base < params.num_experts) {
+      g = *reinterpret_cast<const float4*>(row + base);
+      if constexpr (kHasLo) {
+        const float4 lo = *reinterpret_cast<const float4*>(params.gating_lo + row_offset + base);
+        g = make_float4(g.x + lo.x, g.y + lo.y, g.z + lo.z, g.w + lo.w);
+      }
+    }
     score[v * 4 + 0] = g.x;
     score[v * 4 + 1] = g.y;
     score[v * 4 + 2] = g.z;
@@ -274,9 +283,10 @@ __global__ void routing_kernel(const RoutingParams __grid_constant__ params) {
 
 }  // namespace muse_spark
 
-template <int kTopK, int kExpertsPerLane, int kNormMode, int kWarpsPerBlock, bool kUsePDL>
+template <int kTopK, int kExpertsPerLane, int kNormMode, int kWarpsPerBlock, bool kUsePDL, bool kHasLo>
 void fused_muse_spark_routing(
     tvm::ffi::TensorView gating_output,                        // [T, E] fp32
+    tvm::ffi::Optional<tvm::ffi::TensorView> gating_lo,        // [T, E] fp32, added
     tvm::ffi::TensorView bias,                                 // [E] fp32
     tvm::ffi::TensorView topk_weights,                         // [T, K] fp32 (out)
     tvm::ffi::TensorView topk_ids,                             // [T, K] int32 (out)
@@ -295,7 +305,14 @@ void fused_muse_spark_routing(
   SymbolicDevice device_;
   device_.set_options<kDLCUDA>();
 
-  TensorMatcher({T, E}).with_dtype<fp32_t>().with_device(device_).verify(gating_output);
+  SymbolicSize row_stride{"gating_row_stride"};
+  RuntimeCheck(gating_lo.has_value() == kHasLo, "gating_lo specialization mismatch");
+  TensorMatcher({T, E}).with_strides({row_stride, 1}).with_dtype<fp32_t>().with_device(device_).verify(gating_output);
+  if (gating_lo.has_value()) {
+    TensorMatcher({T, E}).with_strides({row_stride, 1}).with_dtype<fp32_t>().with_device(device_).verify(gating_lo.value());
+    RuntimeCheck(
+        reinterpret_cast<uintptr_t>(gating_lo.value().data_ptr()) % 16 == 0, "gating_lo must be 16B aligned");
+  }
   TensorMatcher({E}).with_dtype<fp32_t>().with_device(device_).verify(bias);
   TensorMatcher({T, K}).with_dtype<fp32_t>().with_device(device_).verify(topk_weights);
   TensorMatcher({T, K}).with_dtype<int32_t>().with_device(device_).verify(topk_ids);
@@ -307,6 +324,7 @@ void fused_muse_spark_routing(
   RuntimeCheck(static_cast<int>(K.unwrap()) == kTopK, "topk mismatch: got ", K.unwrap(), ", compiled for ", kTopK);
   RuntimeCheck(num_experts <= Trait::kMaxExperts, "num_experts ", num_experts, " exceeds ", Trait::kMaxExperts);
   // 128-bit row loads: rows must stay 16B aligned and whole vectors in-bounds.
+  RuntimeCheck(reinterpret_cast<uintptr_t>(gating_output.data_ptr()) % 16 == 0, "gating_output must be 16B aligned");
   RuntimeCheck(num_experts % 4 == 0, "num_experts must be a multiple of 4, got ", num_experts);
   RuntimeCheck(gating_output.stride(0) % 4 == 0, "gating_output row stride must be a multiple of 4");
   RuntimeCheck(gating_output.stride(1) == 1 && bias.stride(0) == 1, "gating_output / bias must be row-contiguous");
@@ -314,6 +332,7 @@ void fused_muse_spark_routing(
 
   muse_spark::RoutingParams params{
       .gating_output = static_cast<const float*>(gating_output.data_ptr()),
+      .gating_lo = gating_lo.has_value() ? static_cast<const float*>(gating_lo.value().data_ptr()) : nullptr,
       .bias = static_cast<const float*>(bias.data_ptr()),
       .topk_weights = static_cast<float*>(topk_weights.data_ptr()),
       .topk_ids = static_cast<int32_t*>(topk_ids.data_ptr()),
@@ -353,7 +372,7 @@ void fused_muse_spark_routing(
 
   const dim3 grid(static_cast<unsigned>((num_tokens + kWarpsPerBlock - 1) / kWarpsPerBlock));
   LaunchKernel(grid, kWarpsPerBlock * device::kWarpThreads, device, 0)
-      .enable_pdl(kUsePDL)(muse_spark::routing_kernel<Trait, kUsePDL>, params);
+      .enable_pdl(kUsePDL)(muse_spark::routing_kernel<Trait, kUsePDL, kHasLo>, params);
 }
 
 }  // namespace sglang

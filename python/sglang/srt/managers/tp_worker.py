@@ -548,6 +548,11 @@ class TpModelWorker(BaseTpWorker):
         self.model_runner.hisparse_coordinator = coordinator
 
     def get_worker_info(self):
+        from sglang.srt.layers.muse_spark.expert_balancing_status import (
+            report_balancing,
+        )
+
+        report_balancing(self.model_runner.model, get_parallel().moe_ep_group)
         # The runner already reports logical DCP capacity.
         kv_capacity = (
             self.model_runner.effective_logical_max_total_num_tokens

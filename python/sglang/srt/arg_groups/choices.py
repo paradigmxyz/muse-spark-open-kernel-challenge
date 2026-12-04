@@ -153,6 +153,7 @@ MOE_RUNNER_BACKEND_CHOICES = [
     "lora_cutedsl",
     "lora_triton",
     "lora_marlin",
+    "nvfp4_w4a16",  # NVFP4 W4A16 on Hopper (SM90); Marlin elsewhere
     "hpc_ops",  # HPC-Ops (https://github.com/Tencent/hpc-ops), FP8 MoE on Hopper (SM90) only
     "megamoe",
     "intel_xpu",

@@ -48,6 +48,7 @@ class KernelBackend(str, Enum):
     KDA = "KDA"  # Kernel Design Agents generated implementation
     CAKE = "cake"  # Cake-generated implementation, distributed by FlashInfer
     PLUGIN = "plugin"  # out-of-tree kernel library (plugin_kernels)
+    CUBLASLT = "cublaslt"  # image-provided NVIDIA library, readable algorithm configs
     FLASHINFER = "flashinfer"
     DEEPGEMM = "deepgemm"
     AITER = "aiter"  # AMD aiter library (device=HIP)

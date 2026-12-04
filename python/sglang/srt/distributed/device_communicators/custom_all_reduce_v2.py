@@ -262,6 +262,119 @@ class CustomAllReduceV2:
         # Deliberately preserve self.config: capacity is not an AR crossover.
         self._init_workspace()
 
+    def reserve_tuned_pull_capacity(self) -> None:
+        """Grow the pull plane to the tuned table's own size, which the default cap clips.
+
+        Same calling contract as ``reserve_push_capacity``. Extend only captured
+        dispatch: eager calls keep their original thresholds. Warm BF16 before
+        capture, because an eager large-call warm-up can still select NCCL.
+        """
+        forced = _FORCE_PULL_SIZE_KB is not None or _FORCE_PUSH_SIZE_KB is not None
+        if self.disabled or not self.pull_enabled or forced:
+            return
+        tuned = get_all_reduce_config(self.world_size)
+        if tuned.max_pull_bytes <= self.max_pull_size:
+            return
+        if (
+            self._capture_started
+            or self._graph_mode_allowed
+            or self._graph_counter
+            or self._graph_inputs
+            or torch.cuda.is_current_stream_capturing()
+        ):
+            raise RuntimeError("Reserve pull capacity before CUDA graph capture")
+        torch.cuda.synchronize(self.device)
+        dist.barrier(group=self.group)
+        self.max_pull_size = _ceil_align(tuned.max_pull_bytes, _ALIGN_BYTES)
+        self.max_size = max(self.max_pull_size, self.max_push_size)
+        self.config = tuned.clip(
+            max_push_bytes=self.max_push_size,
+            max_pull_bytes=self.max_pull_size,
+            world_size=self.world_size,
+        )._replace(
+            eager=self.config.eager,
+            num_pull_blocks=self.config.num_pull_blocks,
+            num_push_blocks=self.config.num_push_blocks,
+        )
+        self._init_workspace()
+        get_all_reduce_module(torch.bfloat16, self.world_size)
+
+    def prepare_owned_row_pull(self) -> None:
+        """Resolve the residual-free BF16 kernel before any graph captures it."""
+        from sglang.kernels.ops.communication.sp_collective import (
+            get_reduce_scatter_pull_kernel,
+        )
+
+        kernel = None
+        if (
+            self.world_size == 8
+            and torch.cuda.get_device_capability(self.device) == (9, 0)
+            and self._is_graph_mode_supported
+            and self.pull_enabled
+            and self.has_multicast
+            and self.config.num_mc_blocks
+            and self.max_pull_size >= 64 * MB
+            and self.override_algo is None
+        ):
+            try:
+                kernel = get_reduce_scatter_pull_kernel(self.world_size)
+            except Exception:
+                logger.warning("Could not warm owned-row pull", exc_info=True)
+        # Every worker must enter the same collective, even after a local JIT failure.
+        ready = torch.tensor(int(kernel is not None), dtype=torch.int32, device="cpu")
+        dist.all_reduce(ready, op=dist.ReduceOp.MIN, group=self.group)
+        self._owned_row_kernel = kernel if ready.item() else None
+        if self.rank == 0:
+            logger.info(
+                "Prefill owned-row pull admitted: %s",
+                self._owned_row_kernel is not None,
+            )
+
+    def matches_owned_row_reduction(self, group, partial: torch.Tensor) -> bool:
+        """Preserve the collective that would reduce these expert rows on this stream."""
+        if group.ca_comm is not self or self.disabled or self.override_algo is not None:
+            return False
+        if not self._can_use_graph() or group._can_use_flashinfer_allreduce(partial):
+            return False
+        if group._resolve_outplace_all_reduce_method(partial) != "ca":
+            return False
+        config = self._pick_config(partial.nbytes, can_use_graph=True)
+        return (
+            config is not None
+            and config.algo == AllReduceAlgo.TWO_SHOT_PULL
+            and config.use_multicast
+        )
+
+    def try_owned_row_pull(self, partial: torch.Tensor) -> Optional[torch.Tensor]:
+        """Stage on the TP stream, then reduce just the contiguous rows this rank owns."""
+        if (
+            self._owned_row_kernel is None
+            or partial.dtype != torch.bfloat16
+            or partial.device != self.device
+            or partial.ndim != 2
+            or partial.shape[0] % self.world_size
+            or partial.shape[1] % 8
+            or partial.nbytes > self.max_pull_size
+        ):
+            return None
+        staged = self._owned_row_storage[: partial.nbytes].view(torch.bfloat16)
+        staged.view_as(partial).copy_(partial)
+        shard = partial.new_empty(
+            (partial.shape[0] // self.world_size, partial.shape[1])
+        )
+        # The kernel's closing multicast barrier releases the shared pull plane.
+        self._owned_row_kernel(
+            self.obj,
+            staged,
+            shard.view(-1),
+            None,
+            False,
+            self._owned_row_mc,
+            min(self.config.num_pull_blocks, self.config.num_mc_blocks),
+            256,
+        )
+        return shard
+
     def _init_workspace(self) -> None:
         """Slice one symmetric-memory allocation into every shared buffer.
 
@@ -270,6 +383,7 @@ class CustomAllReduceV2:
         rendezvous and a single multicast base to offset from. The push
         counter is rank-local, so it lives in a plain CUDA tensor.
         """
+        self._owned_row_kernel = None
         cfg = self.config
         push_num_slots = 2 * self.world_size  # 2 phases x world_size peers
         push_bytes = push_num_slots * self.max_push_size
@@ -334,6 +448,8 @@ class CustomAllReduceV2:
         if not self.has_multicast or not self.pull_enabled:
             self.config = self.config._replace(num_mc_blocks=None)
 
+        self._owned_row_storage = slabs[self.rank][pull_offset:sem_offset]
+        self._owned_row_mc = mc_at(pull_offset)
         self.obj = Communicator(push=push_plane, pull=pull_plane)
         if self.config.num_mc_blocks is not None:
             self.obj.set_pull_multicast_blocks(self.config.num_mc_blocks)
@@ -565,6 +681,7 @@ class CustomAllReduceV2:
         if not self.disabled and hasattr(self, "obj"):
             self._ipc_manager.destroy()
             dist.barrier(group=self.group)
+            self._owned_row_kernel = self._owned_row_storage = None
             del self.obj  # drop the pointer holder before the workspace tensors
         if hasattr(self, "_vmm_graph_input_manager"):
             self._vmm_graph_input_manager.close()

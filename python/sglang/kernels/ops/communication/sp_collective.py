@@ -162,6 +162,11 @@ def _jit_module(world_size: int) -> Module:
     )
 
 
+def get_reduce_scatter_pull_kernel(world_size: int):
+    """Load the pull specialization for callers that own a communicator."""
+    return _jit_module(world_size).reduce_scatter_pull
+
+
 _COMM_MAP: dict[int, Communicator] = {}
 
 

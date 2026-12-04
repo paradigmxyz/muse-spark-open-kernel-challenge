@@ -136,6 +136,7 @@ _run_direct_dense = None
 _warp_splitk_tactic = None
 _run_warp_splitk_dense = None
 _enable_bf16_splitk_gemm = False
+_cublaslt_fixed_gemm = None
 
 # GB300 TP16 tactics measured under CUDA graph replay with PDL and cold weights.
 # Unlisted shapes, including M=64, retain the existing TGV/cuBLAS path.
@@ -372,7 +373,38 @@ def initialize_bf16_gemm_config() -> None:
         _run_warp_splitk_dense = run_warp_splitk_dense
         _enable_bf16_splitk_gemm = True
 
+    global _cublaslt_fixed_gemm
+    _cublaslt_fixed_gemm = None
+    if (
+        backend.is_auto()
+        and _is_cuda
+        and envs.SGLANG_ENABLE_MUSE_SPARK_CUBLASLT_FIXED_GEMM.get()
+        and torch.cuda.get_device_capability() == (9, 0)
+        and not get_exec().deterministic.enable_deterministic_inference
+    ):
+        from sglang.kernels.ops.gemm.cublaslt_fixed import fixed_gemm
+
+        _cublaslt_fixed_gemm = fixed_gemm
+
     _BF16_GEMM_BACKEND = backend
+
+
+def _try_fixed_gemm(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    bias: Optional[torch.Tensor],
+    *,
+    out_dtype: Optional[torch.dtype] = None,
+) -> Optional[torch.Tensor]:
+    # SM90 shapes with a tuned cuBLASLt config; None keeps the stock GEMM.
+    if (
+        _cublaslt_fixed_gemm is None
+        or bias is not None
+        or x.dim() != 2
+        or torch.compiler.is_compiling()
+    ):
+        return None
+    return _cublaslt_fixed_gemm(x, weight, out_dtype=out_dtype or x.dtype)
 
 
 def _bf16_gemm_dispatch_fake(

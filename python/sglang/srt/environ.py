@@ -1283,6 +1283,14 @@ class Envs:
     SGLANG_ENABLE_FLUX3_PRIMS_TS_AUTOTUNE = EnvBool(False)
     SGLANG_OPT_FLUX3_PRIMS_TS_TUNING_BUCKETS = EnvTuple(tuple())
     SGLANG_USE_SAGE_ATTENTION_IMPL = EnvStr("")
+    # SM90 FA3 target verify: plan KV splits once per step and window type.
+    SGLANG_ENABLE_MUSE_SPARK_FA3_VERIFY_METADATA = EnvBoolWithAlias(
+        False, deprecated_name="SGLANG_ENABLE_FA3_VERIFY_SCHEDULER_METADATA"
+    )
+    # SM90 FA3 FP8 KV: target verify also fuses Q/K/V casts with the KV write.
+    SGLANG_ENABLE_MUSE_SPARK_FA3_FP8_KV_WRITE = EnvBoolWithAlias(
+        False, deprecated_name="SGLANG_ENABLE_FA3_VERIFY_FUSED_FP8_KV_WRITE"
+    )
 
     # ===================================================================
     # Triton and Torch compilation
@@ -1565,6 +1573,9 @@ class Envs:
     SGLANG_OPT_FLASHINFER_DRAFT_HOST_INDPTR = EnvBool(False)
     SGLANG_OPT_FLASHINFER_VERIFY_HOST_PLAN = EnvBool(False)
     SGLANG_OPT_FUSED_KDA_VERIFY = EnvBool(False)
+    # Shard large BF16 context projections; small rows retain stock arithmetic.
+    SGLANG_ENABLE_DFLASH_PREFILL_FC_SHARDING = EnvBool(False)
+
     # A/B: keep the DFLASH draft greedy head eager (not folded in-graph).
     SGLANG_DFLASH_EAGER_DRAFT_SAMPLER = EnvBool(False)
     SGLANG_ENABLE_LILICORR_SAMPLING = EnvBool(False)
@@ -2024,6 +2035,26 @@ class Envs:
     # Muse Spark
     # ===================================================================
     SGLANG_ENABLE_MUSE_SPARK_FINALIZE_AR = EnvBool(True)
+    # Keep Muse Spark's routed experts on stock Marlin on SM90, where marlin and
+    # auto otherwise select the nvfp4_w4a16 MoE backend.
+    SGLANG_FORCE_MUSE_SPARK_MARLIN_MOE = EnvBool(False)
+    # Keep other models' host-staging, startup and greedy synchronization paths.
+    SGLANG_ENABLE_MUSE_SPARK_HICACHE_STAGING_GROWTH = EnvBool(False)
+    SGLANG_ENABLE_MUSE_SPARK_STARTUP_JIT_WARMUP = EnvBool(False)
+    SGLANG_ENABLE_MUSE_SPARK_SKIP_GATHERED_GREEDY_SYNC = EnvBool(False)
+    # SM90: measured shape buckets on the image's matching cuBLASLt version.
+    SGLANG_ENABLE_MUSE_SPARK_CUBLASLT_FIXED_GEMM = EnvBoolWithAlias(
+        False, deprecated_name="SGLANG_ENABLE_CUBLASLT_FIXED_GEMM"
+    )
+    # Shard pooler/unpooler rows; keep routing, norms and stock reduction intact.
+    SGLANG_ENABLE_MUSE_SPARK_PREFILL_PROJECTION_SHARDING = EnvBool(False)
+    # SM90: extend captured BF16 prefill custom-AR to its tuned size; eager stays stock.
+    SGLANG_ENABLE_MUSE_SPARK_PREFILL_CUSTOM_AR = EnvBool(False)
+    SGLANG_ENABLE_MUSE_SPARK_PREFILL_NVLS_UNPOOL = EnvBool(False)
+    # Transient whole-tile wide-prefill borrowing and route-ordered finalize.
+    SGLANG_ENABLE_MUSE_SPARK_PREFILL_BORROW = EnvBoolWithAlias(
+        False, deprecated_name="SGLANG_MUSE_SPARK_PREFILL_BORROW"
+    )
     # Fuse the unpooler all-gather into the FFN-boundary norm-residual kernel.
     SGLANG_ENABLE_MUSE_SPARK_AG_NORM_FUSION = EnvBool(True)
     SGLANG_USE_CUSTOM_ROUTER_SUM = EnvBoolWithAlias(

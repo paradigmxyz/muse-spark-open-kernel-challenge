@@ -54,6 +54,7 @@ from sglang.kernels.ops.attention.kv_indices import (
 )
 from sglang.srt.configs.model_config import is_qwen4_exp
 from sglang.srt.distributed.parallel_state import graph_capture
+from sglang.srt.environ import envs
 from sglang.srt.layers.attention.base_attn_backend import SharedReadEnds
 from sglang.srt.layers.attention.dsa.utils import is_dsa_enable_prefill_cp
 from sglang.srt.layers.cp.bcg import supports_prefill_cp_bcg
@@ -1684,10 +1685,66 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         with self.model_context():
             self._capture()
 
+    def _warmup_replay_io(self) -> None:
+        if (
+            not envs.SGLANG_ENABLE_MUSE_SPARK_STARTUP_JIT_WARMUP.get()
+            or not is_cuda()
+            or torch.cuda.get_device_capability(self.device) != (9, 0)
+        ):
+            return
+        from sglang.kernels.ops.memory.common import write_req_to_token_pool_triton
+
+        # Capture reads the static slots directly. Serving first copies live
+        # inputs, whose sliced pointers need not have Triton's 16-byte alignment.
+        # Tuple scalars in small_copy also specialize as 1, divisible by 16,
+        # or other, even with do_not_specialize on their enclosing parameter.
+        for rows in (1, 2, 16):
+            if rows > self.max_num_tokens:
+                continue
+            batch, _ = self.capture_prepare(rows)
+            if not self.model_runner.model_config.model_is_mrope:
+                batch.mrope_positions = None
+            names = ("input_ids", "positions", "out_cache_loc")
+            sources = [
+                torch.zeros(
+                    rows + 1, dtype=getattr(batch, name).dtype, device=self.device
+                )
+                for name in names
+            ]
+            for alignment in range(1 << len(names)):
+                for i, (name, source) in enumerate(zip(names, sources)):
+                    offset = (alignment >> i) & 1
+                    setattr(batch, name, source[offset : offset + rows])
+                self.buffer_registry.fill_from(
+                    batch,
+                    raw_bs=batch.batch_size,
+                    padded_bs=batch.batch_size,
+                    raw_num_tokens=rows,
+                    padded_num_tokens=rows,
+                )
+
+        # The allocator's index vector can also be a slice. Zero lengths warm
+        # both pointer specializations without writing any request-pool entry.
+        zero = torch.zeros(1, dtype=torch.int64, device=self.device)
+        pointers = torch.zeros(1, dtype=torch.uint64, device=self.device)
+        table = self.model_runner.req_to_token_pool.req_to_token
+        for offset in (0, 1):
+            write_req_to_token_pool_triton[(1,)](
+                table,
+                zero,
+                pointers,
+                zero,
+                zero,
+                zero,
+                sources[-1][offset : offset + rows],
+                table.shape[1],
+            )
+
     def _capture(self) -> None:
         # Warm up + autotune kernels once before capture (run-once across the
         # decode + prefill runners; see BaseRunner.warmup).
         self.warmup()
+        self._warmup_replay_io()
         dp_flags = get_flags().dp
         dp_flags.capturing_prefill_graph = True
         try:

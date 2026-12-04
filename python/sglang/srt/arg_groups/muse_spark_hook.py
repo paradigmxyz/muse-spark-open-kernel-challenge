@@ -22,6 +22,17 @@ MUSE_SPARK_ENV_DEFAULTS = (
     (envs.SGLANG_ENABLE_GRAPH_POOL_PRECARVE, True),
     (envs.SGLANG_ENABLE_POST_CAPTURE_KV_SIZING, True),
     (envs.SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS, False),
+    # Other model families keep stock startup and attention paths.
+    (envs.SGLANG_ENABLE_MUSE_SPARK_HICACHE_STAGING_GROWTH, True),
+    (envs.SGLANG_ENABLE_MUSE_SPARK_STARTUP_JIT_WARMUP, True),
+    (envs.SGLANG_ENABLE_MUSE_SPARK_SKIP_GATHERED_GREEDY_SYNC, True),
+    (envs.SGLANG_ENABLE_MUSE_SPARK_CUBLASLT_FIXED_GEMM, True),
+    (envs.SGLANG_ENABLE_MUSE_SPARK_PREFILL_BORROW, True),
+    (envs.SGLANG_ENABLE_MUSE_SPARK_FA3_VERIFY_METADATA, True),
+    (envs.SGLANG_ENABLE_MUSE_SPARK_FA3_FP8_KV_WRITE, True),
+    (envs.SGLANG_ENABLE_MUSE_SPARK_PREFILL_PROJECTION_SHARDING, True),
+    (envs.SGLANG_ENABLE_MUSE_SPARK_PREFILL_CUSTOM_AR, True),
+    (envs.SGLANG_ENABLE_MUSE_SPARK_PREFILL_NVLS_UNPOOL, True),
 )
 
 
@@ -52,6 +63,7 @@ def apply_muse_spark_env_defaults(server_args: Any) -> None:
 
     applied = []
     for field, value in MUSE_SPARK_ENV_DEFAULTS:
+        field.get()  # Resolve deprecated aliases before choosing a default.
         if not field.is_set():
             field.set(value)
             applied.append(f"{field.name}={value}")

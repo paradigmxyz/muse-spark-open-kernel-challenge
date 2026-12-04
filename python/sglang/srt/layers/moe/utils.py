@@ -160,12 +160,13 @@ class _MoeRunnerBackendPredicates:
         return self.value == MoeRunnerBackend.CUTLASS.value
 
     def is_marlin(self):
-        # experimental_sgl_marlin shares the marlin weight repack, quant-method
-        # selection, and base fused path; divergent sites (the LoRA MoE dispatch)
-        # check is_experimental_sgl_marlin() first.
+        # experimental_sgl_marlin and nvfp4_w4a16 share the marlin weight repack,
+        # quant-method selection, and base fused path; divergent sites (the LoRA
+        # MoE dispatch, the fused func) check their own predicate first.
         return self.value in (
             MoeRunnerBackend.MARLIN.value,
             MoeRunnerBackend.EXPERIMENTAL_SGL_MARLIN.value,
+            MoeRunnerBackend.NVFP4_W4A16.value,
         )
 
     def is_experimental_sgl_marlin(self):
@@ -180,6 +181,9 @@ class _MoeRunnerBackendPredicates:
 
     def is_lora_marlin(self):
         return self.value == MoeRunnerBackend.LORA_MARLIN.value
+
+    def is_nvfp4_w4a16(self):
+        return self.value == MoeRunnerBackend.NVFP4_W4A16.value
 
     def is_humming(self):
         return self.value == MoeRunnerBackend.HUMMING.value
@@ -211,6 +215,7 @@ class MoeRunnerBackend(_MoeRunnerBackendPredicates, Enum):
     LORA_CUTEDSL = "lora_cutedsl"
     LORA_TRITON = "lora_triton"
     LORA_MARLIN = "lora_marlin"
+    NVFP4_W4A16 = "nvfp4_w4a16"
     AITER = "aiter"
     HPC_OPS = "hpc_ops"
     INTEL_XPU = "intel_xpu"

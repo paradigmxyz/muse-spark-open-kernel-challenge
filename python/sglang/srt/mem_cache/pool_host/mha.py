@@ -28,6 +28,7 @@ from sglang.kernels.ops.kvcache.hicache import (
 from sglang.kernels.ops.kvcache.hicache import (
     transfer_hicache_one_layer_mla as jit_transfer_hicache_one_layer_mla,
 )
+from sglang.srt.environ import envs
 from sglang.srt.mem_cache.device_pool_info import (
     KVScaleLayout,
     MHABufferInfo,
@@ -93,12 +94,36 @@ if _is_npu:
 logger = logging.getLogger(__name__)
 
 
+def _mha_write_back_page_chunk(buffer_info, layer_num, page_size):
+    page_chunk = _WRITE_BACK_STAGING_PAGE_CHUNK
+    if (
+        _is_cuda
+        and envs.SGLANG_ENABLE_MUSE_SPARK_HICACHE_STAGING_GROWTH.get()
+        and buffer_info.scales is None
+        # Plain FP8 pools expose their lossless uint8 backing to host assembly.
+        and buffer_info.dtype in (torch.bfloat16, torch.uint8)
+        and torch.cuda.get_device_capability(buffer_info.device) == (9, 0)
+    ):
+        # Amortize staged submissions for small pages, bounding both K and V.
+        # Reserve growth before post-capture KV sizing; late allocation stays at 64 pages.
+        page_bytes = (
+            page_size
+            * layer_num
+            * buffer_info.head_num
+            * (buffer_info.head_dim + buffer_info.v_head_dim)
+            * buffer_info.dtype.itemsize
+        )
+        # Measured 1024-page batches amortize submissions; 16 MiB bounds K/V scratch growth.
+        page_chunk = max(page_chunk, min(1024, (16 << 20) // page_bytes))
+    return page_chunk
+
+
 def prepare_mha_write_back_staging(
     buffer_info: MHABufferInfo,
     *,
     layer_num: int,
     page_size: int,
-    page_capacity: int = _WRITE_BACK_STAGING_PAGE_CHUNK,
+    page_capacity: int | None = None,
     staging: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor] | None:
     if not (_is_cuda or _is_hip) or layer_num == 0:
@@ -111,7 +136,10 @@ def prepare_mha_write_back_staging(
         for dim in (buffer_info.head_dim, buffer_info.v_head_dim)
     ):
         return None
-    token_capacity = min(page_capacity, _WRITE_BACK_STAGING_PAGE_CHUNK) * page_size
+    page_chunk = _mha_write_back_page_chunk(buffer_info, layer_num, page_size)
+    if page_capacity is not None:
+        page_chunk = min(page_capacity, page_chunk)
+    token_capacity = page_chunk * page_size
     shapes = tuple(
         (token_capacity, layer_num, head_num, dim)
         for dim in (buffer_info.head_dim, buffer_info.v_head_dim)
@@ -372,7 +400,14 @@ class MHATokenToKVPoolHost(HostKVCache):
             or not current_platform.capabilities.hicache_device_kernels
         ):
             return
-        page_capacity = min(self.page_num, _WRITE_BACK_STAGING_PAGE_CHUNK)
+        page_capacity = self.page_num
+        if write_back_staging is None:
+            page_capacity = min(page_capacity, _WRITE_BACK_STAGING_PAGE_CHUNK)
+        else:
+            # Bind the startup reservation without growing it after KV sizing.
+            page_capacity = min(
+                page_capacity, write_back_staging[0].shape[0] // self.page_size
+            )
         staging = prepare_mha_write_back_staging(
             buffer_info,
             layer_num=self.layer_num,
