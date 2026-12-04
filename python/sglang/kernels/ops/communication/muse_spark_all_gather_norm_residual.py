@@ -12,9 +12,12 @@ from sglang.kernels.jit.utils import (
     load_jit,
     make_cpp_args,
 )
+from sglang.kernels.ops.communication.muse_spark_all_gather import sm90_projection_slice
 from sglang.kernels.ops.layernorm.muse_spark_norm_residual_jit import (
+    _cluster_launch_config,
     norm_residual_launch_config,
 )
+from sglang.srt.layers.muse_spark import sm90_fast_paths as fast_paths
 
 if TYPE_CHECKING:
     from tvm_ffi.module import Module
@@ -29,6 +32,13 @@ _VEC = 8
 @cache_once
 def _supports_clusters() -> bool:
     return torch.cuda.get_device_capability()[0] >= 10
+
+
+def _launch_config(hidden_size: int, num_tokens: int) -> tuple[int, int, bool]:
+    if _supports_clusters():
+        return norm_residual_launch_config(hidden_size=hidden_size, num_tokens=num_tokens)
+    # SM90: the one-CTA row kernel with the threads its unfused boundary uses.
+    return (1, *_cluster_launch_config(hidden_size, num_tokens, 1))
 
 
 @cache_once
@@ -61,6 +71,14 @@ def _jit_module(
     )
 
 
+def prepare_all_gather_norm_residual(
+    hidden_size: int, world_size: int, post_norm_is_input_scale: bool, has_post_weight: bool, has_gate: bool
+) -> None:
+    """Compile at load time the modules every token count can select (the launch config changes with it)."""
+    for config in {_launch_config(hidden_size, m) for m in (1, 8, 64, 512)}:
+        _jit_module(hidden_size, world_size, config, post_norm_is_input_scale, has_post_weight, has_gate)
+
+
 def all_gather_norm_residual_supported(
     comm: Optional[CustomAllReduceV2], num_tokens: int, hidden_size: int
 ) -> bool:
@@ -78,12 +96,12 @@ def all_gather_norm_residual_supported(
         or num_tokens * hidden_size * 2 > comm.max_push_size
     ):
         return False
-    if not _supports_clusters():
+    if not _supports_clusters() and not (
+        sm90_projection_slice() and fast_paths.enabled(fast_paths.AG_NORM_FUSION)
+    ):
         return False
     try:
-        cluster_size, _, _ = norm_residual_launch_config(
-            hidden_size=hidden_size, num_tokens=num_tokens
-        )
+        cluster_size, _, _ = _launch_config(hidden_size, num_tokens)
     except RuntimeError:
         return False
     return comm.config.num_push_blocks >= 2 and (
@@ -106,7 +124,7 @@ def all_gather_norm_residual(
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Return BF16 normalized output and FP32 residual for the gathered branch."""
     num_tokens, hidden_size = stream.shape
-    config = norm_residual_launch_config(hidden_size=hidden_size, num_tokens=num_tokens)
+    config = _launch_config(hidden_size, num_tokens)
     output = torch.empty(
         num_tokens, hidden_size, dtype=torch.bfloat16, device=stream.device
     )

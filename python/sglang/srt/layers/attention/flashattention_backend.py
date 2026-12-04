@@ -1370,6 +1370,37 @@ class FlashAttentionBackend(AttentionBackend):
 
         self.forward_metadata = metadata
 
+    def verify_layer_kv(self, layer: RadixAttention, forward_batch: ForwardBatch):
+        """(k_cache, v_cache, page_table, write_loc) of ``layer`` for a fused q_len-8 verify kernel: the buffers,
+        table and write rows forward_extend would use, or None when the layer's verify is not the plain FP8,
+        page-1, chain (topk 1) case such a kernel handles."""
+        metadata = self.forward_metadata
+        if (
+            not forward_batch.forward_mode.is_target_verify()
+            or self.topk > 1
+            or self.fa_impl_ver != 3
+            or self.use_mla
+            or self.page_size != 1
+            or self.kv_cache_dtype_str != "fp8_e4m3"
+            or layer.k_scale is not None
+            or layer.is_cross_attention
+            or metadata.swa_spec_metadata is not None
+            or forward_batch.dcp_kv_mask is not None
+            or is_cp_active(forward_batch)
+            or (self.local_attn_builder is not None and self.local_attn_builder.applies(layer, metadata))
+        ):
+            return None
+        is_swa_layer = layer.sliding_window_size is not None and layer.sliding_window_size > -1
+        page_table = metadata.page_table
+        write_loc = forward_batch.out_cache_loc
+        if is_swa_layer and self.use_sliding_window_kv_pool:
+            page_table = metadata.swa_page_table
+            write_loc = metadata.swa_out_cache_loc
+        k_cache, v_cache = self.token_to_kv_pool.get_kv_buffer(layer.layer_id)
+        if page_table is None or write_loc is None or not (k_cache.is_contiguous() and v_cache.is_contiguous()):
+            return None
+        return k_cache, v_cache, page_table, write_loc
+
     def get_paged_mha_kv_cache(
         self,
         layer: RadixAttention,

@@ -445,3 +445,56 @@ def encode_prompt_segments(tokenizer, segments, encode_kwargs=None):
     ):
         return parallel_prompt_encode(tokenizer, "".join(segments), encode_kwargs)
     return encoder.encode(segments)
+
+
+def reserve_segment_cache(max_running_requests, context_len):
+    """Let the segment cache hold every running request's context. Never raises: the default size stays."""
+    global _SEGMENT_CACHE_MAX_TOKENS
+    try:
+        tokens = int(max_running_requests or 0) * int(context_len)
+        if envs.SGLANG_ENABLE_MUSE_SPARK_SM90_FAST_PATHS.get():
+            _SEGMENT_CACHE_MAX_TOKENS = max(_SEGMENT_CACHE_MAX_TOKENS, tokens)
+    except Exception as error:
+        logger.warning("Segment cache keeps its default size: %s", error)
+
+
+_rendered_encode_off = False  # set by the first error: every later prompt takes the stock encode
+
+
+def _encode_rendered_incremental(tokenizer, text, kw):
+    """The ids through the segment cache, or None when this tokenizer has no segment plan."""
+    encoder = _segment_encoder_for(tokenizer)
+    if encoder is None:
+        return None
+    ids = encode_prompt_segments(
+        tokenizer, re.split(f"({encoder.pattern.pattern})", text), kw
+    )
+    if envs.SGLANG_INCREMENTAL_PROMPT_ENCODE_CHECK.get() and ids != tokenizer.encode(
+        text, **(kw or {})
+    ):
+        raise ValueError("ids differ from the whole encode")
+    return ids
+
+
+def encode_rendered_prompt(tokenizer, text, encode_kwargs=None):
+    """``parallel_prompt_encode`` through the segment cache: the text is cut at
+    its raw added tokens, so a later turn encodes only its new text. Any error
+    is logged once and turns this off: the stock encode then serves every prompt."""
+    global _rendered_encode_off
+    if not _rendered_encode_off:
+        try:
+            if (
+                envs.SGLANG_INCREMENTAL_PROMPT_ENCODE.get()
+                and envs.SGLANG_ENABLE_MUSE_SPARK_SM90_FAST_PATHS.get()
+            ):
+                ids = _encode_rendered_incremental(tokenizer, text, encode_kwargs)
+                if ids is not None:
+                    return ids
+        except Exception as error:
+            _rendered_encode_off = True
+            logger.warning(
+                "Incremental prompt encode is off, prompts take the stock encode: %s: %s",
+                type(error).__name__,
+                error,
+            )
+    return parallel_prompt_encode(tokenizer, text, encode_kwargs)

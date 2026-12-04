@@ -26,6 +26,7 @@ from sglang.srt.layers.moe import (
 )
 from sglang.srt.layers.moe.moe_runner.triton import TritonMoeQuantInfo
 from sglang.srt.layers.moe.utils import xpu_moe_ld_padding_elems
+from sglang.srt.layers.muse_spark import sm90_fast_paths as fast_paths
 from sglang.srt.layers.quantization.base_config import (
     FusedMoEMethodBase,
     LinearMethodBase,
@@ -136,6 +137,8 @@ _run_direct_dense = None
 _warp_splitk_tactic = None
 _run_warp_splitk_dense = None
 _enable_bf16_splitk_gemm = False
+_sm90_skinny = None  # ops.gemm.muse_sm90_skinny_bf16 on SM90 with the auto backend
+_sm90_skinny_logged = False
 
 # GB300 TP16 tactics measured under CUDA graph replay with PDL and cold weights.
 # Unlisted shapes, including M=64, retain the existing TGV/cuBLAS path.
@@ -305,6 +308,7 @@ def initialize_bf16_gemm_config() -> None:
     global _run_direct_dense
     global _warp_splitk_tactic, _run_warp_splitk_dense
     global _enable_bf16_splitk_gemm
+    global _sm90_skinny
 
     backend_str = get_exec().kernel.bf16_gemm_backend
     if backend_str == "auto" and get_platform().is_sm100:
@@ -372,7 +376,37 @@ def initialize_bf16_gemm_config() -> None:
         _run_warp_splitk_dense = run_warp_splitk_dense
         _enable_bf16_splitk_gemm = True
 
+    _sm90_skinny = None
+    # Deterministic inference keeps cuBLAS for every M (batch invariance across the M <= 32 boundary).
+    if (
+        backend.is_auto()
+        and get_platform().is_cuda
+        and torch.cuda.is_available()
+        and torch.cuda.get_device_capability()[0] == 9
+        and not get_exec().deterministic.enable_deterministic_inference
+        and fast_paths.enabled(fast_paths.SKINNY_GEMM)
+    ):
+        # Compiled on the first call it takes, or at load by a model that asks (prepare_sm90_skinny_bf16_gemm).
+        try:
+            from sglang.kernels.ops.gemm import muse_sm90_skinny_bf16
+
+            _sm90_skinny = muse_sm90_skinny_bf16
+        except Exception as error:
+            fast_paths.fail_open(fast_paths.SKINNY_GEMM, error)
     _BF16_GEMM_BACKEND = backend
+
+
+def prepare_sm90_skinny_bf16_gemm() -> None:
+    """Compile the SM90 skinny BF16 GEMM now, for a model whose decode-sized projections it serves, so the build
+    happens at load and not inside the first forward. A no-op wherever the dispatcher would not use it."""
+    global _sm90_skinny
+    if _sm90_skinny is None:
+        return
+    try:
+        _sm90_skinny.prepare()
+    except Exception as error:
+        fast_paths.fail_open(fast_paths.SKINNY_GEMM, error)
+        _sm90_skinny = None
 
 
 def _bf16_gemm_dispatch_fake(
@@ -418,6 +452,24 @@ def _bf16_splitk_gemm(
     return out.view(*x.shape[:-1], weight.shape[0])
 
 
+def _sm90_skinny_gemm(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    """The SM90 skinny kernel; an error sends this and every later call to cuBLAS (a rank-local choice: the GEMM
+    is each rank's own slice)."""
+    global _sm90_skinny, _sm90_skinny_logged
+    try:
+        output = _sm90_skinny.skinny_bf16_gemm(x.view(-1, x.shape[-1]), weight).view(
+            *x.shape[:-1], -1
+        )
+        if not _sm90_skinny_logged:
+            _sm90_skinny_logged = True
+            logger.info("SM90 skinny BF16 GEMM engaged, first shape (M, N, K) = %s", (x.numel() // x.shape[-1], *weight.shape))
+        return output
+    except Exception as error:
+        fast_paths.fail_open(fast_paths.SKINNY_GEMM, error)
+        _sm90_skinny = None
+        return F.linear(x, weight)
+
+
 def _bf16_gemm_dispatch_impl(
     x: torch.Tensor,
     weight: torch.Tensor,
@@ -449,6 +501,16 @@ def _bf16_gemm_dispatch_impl(
         output = _cutedsl_bf16_gemm(x.view(-1, x.shape[-1]), weight, bias).view(
             *x.shape[:-1], -1
         )
+    elif (
+        _sm90_skinny is not None
+        and fast_paths.enabled(fast_paths.SKINNY_GEMM)
+        and bias is None
+        # An addend stays on cuBLAS, which folds it into the GEMM before the BF16 rounding.
+        and addend is None
+        and weight.is_contiguous()
+        and _sm90_skinny.supports(m, weight.shape[0], weight.shape[1])
+    ):
+        return _sm90_skinny_gemm(x, weight)
     elif addend is not None:
         # cuBLAS folds the addend in through the GEMM beta input;
         # a bias would need a third operand, so callers must exclude it.
@@ -595,7 +657,12 @@ class UnquantizedLinearMethod(LinearMethodBase):
             return tgemm.mm(x, layer.weight, bias, otype=x.dtype)
 
         elif (
-            (get_bf16_gemm_backend().is_cutedsl() or get_bf16_gemm_backend().is_gemv())
+            (
+                get_bf16_gemm_backend().is_cutedsl()
+                or get_bf16_gemm_backend().is_gemv()
+                # SM90, auto backend: only a weight the skinny kernel has a geometry for enters the dispatcher.
+                or (_sm90_skinny is not None and _sm90_skinny.supports(1, *layer.weight.shape))
+            )
             and x.is_cuda
             and x.dtype == torch.bfloat16
             and layer.weight.dtype == torch.bfloat16

@@ -20,6 +20,7 @@ from sglang.kernels.ops.speculative.dspark.dspark_accept import (
 from sglang.srt.configs.hybrid_arch import mambaish_config
 from sglang.srt.environ import envs
 from sglang.srt.layers.dp_attention import get_dp_tp_group
+from sglang.srt.layers.muse_spark import sm90_fast_paths as fast_paths
 from sglang.srt.layers.logits_processor import (
     LogitsProcessor,
     LogitsProcessorOutput,
@@ -411,6 +412,7 @@ class DFlashWorkerV2(BaseSpecWorker):
         self._draft_probs_buf = None
         self._logged_first_verify = False
         self._full_embed_gpu: Optional[torch.Tensor] = None
+        self._mask_embed_row: Optional[torch.Tensor] = None
         # Under dp attention, peer DP ranks run different (idle) paths, so
         # spec broadcasts must stay within the attn-TP group.
         self._tp_sync = SpecTpSync(get_dp_tp_group())
@@ -580,6 +582,8 @@ class DFlashWorkerV2(BaseSpecWorker):
         )
         self._draft_block_end_buf: Optional[torch.Tensor] = None  # [cap_bs]
         self._selector_sample: Optional[Tuple[torch.Tensor, torch.Tensor]] = None
+        # None: off, or it failed here or on another rank. Built with the memory pools.
+        self._prompt_lookup = None
         self._draft_seq_lens_cpu_buf: Optional[torch.Tensor] = None  # [cap_bs] on CPU
         self._draft_block_spec_info = make_draft_block_spec_info(
             draft_token_num=int(self.block_size), device=self.device
@@ -681,6 +685,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                 ),
                 token_to_kv_pool_allocator=token_to_kv_pool_allocator,
             )
+        self._prompt_lookup = self._create_prompt_lookup()
 
     def init_attention_backends(self):
         with (
@@ -2184,6 +2189,49 @@ class DFlashWorkerV2(BaseSpecWorker):
             self._new_seq_lens_bufs[slot][:bs],
         )
 
+    def _create_prompt_lookup(self):
+        if not fast_paths.enabled(fast_paths.DFLASH_PROMPT_LOOKUP):
+            return None
+        lookup = None
+        try:
+            from sglang.srt.speculative.dflash_prompt_lookup import DFlashPromptLookup
+
+            if int(self.block_size) != 8:
+                raise ValueError("needs 8-token blocks")
+            # One history row per req_to_token slot (max_running_requests plus padding), full context.
+            req_to_token = self._target_worker.model_runner.req_to_token_pool.req_to_token
+            lookup = DFlashPromptLookup(
+                num_slots=req_to_token.shape[0],
+                context_len=req_to_token.shape[1],
+                device=self.device,
+            )
+        except Exception as error:
+            fast_paths.fail_open(fast_paths.DFLASH_PROMPT_LOOKUP, error)
+        # Every rank proposes from the lookup or none does: the draft tokens must match across ranks.
+        fast_paths.sync(get_dp_tp_group())
+        return lookup if fast_paths.enabled(fast_paths.DFLASH_PROMPT_LOOKUP) else None
+
+    def _prompt_lookup_step(self, step, **kwargs) -> None:
+        """One call into the prompt lookup; an error turns it off for good. Every rank holds the same history
+        and inputs, so they stop together."""
+        try:
+            step(**kwargs)
+        except Exception as error:
+            fast_paths.fail_open(fast_paths.DFLASH_PROMPT_LOOKUP, error)
+            self._prompt_lookup = None
+
+    def _apply_prompt_lookup(self, *, batch, draft_tokens: torch.Tensor, bs: int) -> None:
+        # Greedy rows only: a sampled row would need a one-hot draft q to keep acceptance exact.
+        greedy_mask = resolve_greedy_mask(
+            bs=bs, sampling_info=batch.sampling_info, device=draft_tokens.device
+        )
+        self._prompt_lookup_step(
+            self._prompt_lookup.propose,
+            draft_tokens=draft_tokens,
+            req_pool_indices=batch.req_pool_indices,
+            allow=greedy_mask.to(torch.int32),
+        )
+
     def _accept_block(
         self,
         *,
@@ -2333,6 +2381,26 @@ class DFlashWorkerV2(BaseSpecWorker):
     ) -> DFlashDraftInputV2:
         return make_draft_input_v2(bonus_tokens=bonus_tokens, new_seq_lens=new_seq_lens)
 
+    def _bonus_only_noise_embedding(
+        self, embed_module: torch.nn.Module, block_ids: torch.Tensor
+    ) -> torch.Tensor:
+        """Embeddings of ``block_ids`` = [bonus, MASK x (block - 1)] per row: only the bonus tokens go
+        through the vocab-parallel lookup and its all-reduce; the MASK rows repeat one cached row,
+        the same values the full lookup returns. An error falls back to the full lookup for good; every
+        rank runs the same lookups on the same ids, so they fall back together."""
+        try:
+            if self._mask_embed_row is None:
+                # Every rank reaches the first decode step together, so the lookup's all-reduce matches.
+                self._mask_embed_row = embed_module(
+                    block_ids.new_full((1, 1), int(self._mask_token_id))
+                )
+            bonus = embed_module(block_ids[:, :1])
+            masks = self._mask_embed_row.expand(block_ids.shape[0], block_ids.shape[1] - 1, -1)
+            return torch.cat((bonus, masks), dim=1)
+        except Exception as error:
+            fast_paths.fail_open(fast_paths.DFLASH_BONUS_EMBED, error)
+            return embed_module(block_ids)
+
     def forward_batch_generation(
         self,
         batch: ScheduleBatch,
@@ -2383,6 +2451,9 @@ class DFlashWorkerV2(BaseSpecWorker):
                     "DFLASH expected extend_lens / prefix_lens to be populated in extend mode, "
                     "but got None."
                 )
+
+            if self._prompt_lookup is not None:
+                self._prompt_lookup_step(self._prompt_lookup.fill_prompts, reqs=batch.reqs)
 
             # Materialize prompt tokens into the draft KV cache immediately. This is required
             # for radix cache safety (the scheduler may update radix after prefill returns).
@@ -2575,6 +2646,8 @@ class DFlashWorkerV2(BaseSpecWorker):
             noise_embedding = torch.nn.functional.embedding(
                 block_ids, self._full_embed_gpu
             )
+        elif fast_paths.enabled(fast_paths.DFLASH_BONUS_EMBED):
+            noise_embedding = self._bonus_only_noise_embedding(embed_module, block_ids)
         else:
             noise_embedding = embed_module(block_ids)
         if self._noise_embed_scale != 1.0:
@@ -2810,6 +2883,8 @@ class DFlashWorkerV2(BaseSpecWorker):
         draft_tokens = self._draft_block_tokens_buf[:bs]
         draft_tokens[:, 0].copy_(block_ids[:, 0])
         draft_tokens[:, 1:].copy_(draft_next)
+        if self._prompt_lookup is not None and self._selector_sample is None:
+            self._apply_prompt_lookup(batch=batch, draft_tokens=draft_tokens, bs=bs)
 
         # Must stay ahead of the target verify launch below.
         grammar_tree = (
@@ -2965,6 +3040,15 @@ class DFlashWorkerV2(BaseSpecWorker):
                 seq_lens_pre_verify=seq_lens_pre_verify,
                 seq_lens_post_verify=new_seq_lens,
                 commit_lens=commit_lens,
+            )
+
+        if self._prompt_lookup is not None:
+            self._prompt_lookup_step(
+                self._prompt_lookup.update,
+                candidates=candidates,
+                req_pool_indices=batch.req_pool_indices,
+                accept_len=accept_len,
+                bonus=bonus,
             )
 
         if new_seq_lens is None:

@@ -29,6 +29,8 @@ from sglang.kernels.ops.layernorm.muse_spark_rmsnorm_nvfp4_quant import (
 from sglang.kernels.ops.moe.muse_spark_post_expert_finalize_triton import (
     fused_post_expert_norm_weighted_sum,
 )
+from sglang.srt.environ import envs
+from sglang.srt.layers.muse_spark import sm90_fast_paths as fast_paths
 from sglang.srt.layers.moe import MoeRunnerBackend, get_moe_runner_backend
 from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
 from sglang.srt.layers.muse_spark.muse_spark_nvfp4_moe import (
@@ -50,6 +52,10 @@ if TYPE_CHECKING:
 _NVFP4_PER_TOKEN_SCALE_INV = 1.0 / (448.0 * 6.0)
 
 _MARLIN_SHAPE_ALIGNMENT = 64
+# Shapes the S16 kernel is compiled for.
+_S16_HIDDEN = 4096
+_S16_INTERMEDIATE = 4096
+_S16_MAX_LOCAL_EXPERTS = 32
 _MARLIN_BLOCK_SIZE_M_CANDIDATES = (8, 16, 32, 48, 64)
 
 
@@ -195,6 +201,17 @@ class MuseSpark1xFp4Experts(nn.Module):
         if self.use_marlin:
             self.w13_blockscale_swizzled = None
             self.w2_blockscale_swizzled = None
+        # Set by the quant method once the experts are packed for the SM90 S16 kernel.
+        self.use_s16 = False
+        self.s16_prmt_scales = False
+        self.s16_supported = (
+            self.use_marlin
+            and self._sm_major == 9
+            and fast_paths.enabled(fast_paths.S16_MOE)
+            and hidden_size == _S16_HIDDEN
+            and intermediate_size == _S16_INTERMEDIATE
+            and num_local_experts <= _S16_MAX_LOCAL_EXPERTS
+        )
 
     @torch.no_grad()
     def set_post_expert_norm(self, post_expert_norm: Optional[nn.Module]) -> None:
@@ -407,8 +424,15 @@ class MuseSpark1xFp4Experts(nn.Module):
         local_topk_ids = local_topk_ids.contiguous()
         topk_weights = topk_scores.to(torch.float32).contiguous()
 
+        # Under EP the routes spread over all experts, not only this rank's: sizing the block by the local count
+        # makes it ep_size times too tall, most of it padding.
+        routed_experts = (
+            self.global_num_experts
+            if expert_map is not None and fast_paths.enabled(fast_paths.MARLIN_EP_BLOCK)
+            else self.num_local_experts
+        )
         for block_size_m in _MARLIN_BLOCK_SIZE_M_CANDIDATES:
-            if num_tokens * topk / self.num_local_experts / block_size_m < 0.9:
+            if num_tokens * topk / routed_experts / block_size_m < 0.9:
                 break
 
         if num_tokens == 1 and topk <= 32 and expert_map is None:
@@ -538,9 +562,18 @@ class MuseSpark1xFp4Experts(nn.Module):
             )
         if pre_expert_norm is not None:
             hidden_states = pre_expert_norm(hidden_states)
-        expert_outputs, local_topk_ids = self._marlin_expert_outputs(
-            hidden_states, topk_scores, topk_ids
-        )
+        try:
+            expert_outputs, local_topk_ids = self._marlin_expert_outputs(
+                hidden_states, topk_scores, topk_ids
+            )
+        except Exception as error:
+            if self._expert_map is None or not fast_paths.enabled(fast_paths.MARLIN_EP_BLOCK):
+                raise
+            # Once more with stock's block size.
+            fast_paths.fail_open(fast_paths.MARLIN_EP_BLOCK, error)
+            expert_outputs, local_topk_ids = self._marlin_expert_outputs(
+                hidden_states, topk_scores, topk_ids
+            )
         if self._post_expert_norm is not post_expert_norm:
             self.set_post_expert_norm(post_expert_norm)
         if self._post_expert_norm_weight is not None:
@@ -558,6 +591,42 @@ class MuseSpark1xFp4Experts(nn.Module):
             post_expert_norm=post_expert_norm,
             out_dtype=hidden_states.dtype,
             slot_expert_ids=local_topk_ids,
+        )
+
+    def _forward_s16(
+        self,
+        hidden_states: torch.Tensor,
+        topk_scores: torch.Tensor,
+        topk_ids: torch.Tensor,
+        post_expert_norm: Optional[nn.Module],
+        pre_expert_norm: Optional[nn.Module] = None,
+    ) -> torch.Tensor:
+        from sglang.kernels.ops.moe.muse_nvfp4_s16 import muse_nvfp4_s16_moe
+
+        if self._post_expert_norm is not post_expert_norm:
+            self.set_post_expert_norm(post_expert_norm)
+        # The kernel fuses the weight-first post-expert RMSNorm (eps 1e-8) only.
+        if not (
+            self._post_expert_norm_weight is not None
+            and self._post_expert_norm_weight_first
+            and self._post_expert_norm_eps == 1e-8
+        ):
+            raise ValueError("The S16 MoE kernel needs Muse's weight-first post-expert norm")
+        if pre_expert_norm is not None:
+            hidden_states = pre_expert_norm(hidden_states)
+        return muse_nvfp4_s16_moe(
+            hidden_states,
+            topk_ids,
+            topk_scores,
+            self.w13_s16,
+            self.w2_s16,
+            self.w13_s16_global_scale,
+            self.w2_s16_global_scale,
+            self._post_expert_norm_weight,
+            local_expert_offset=self.local_expert_offset,
+            prmt_scales=self.s16_prmt_scales,
+            kernel_ids=fast_paths.enabled(fast_paths.S16_KERNEL_IDS),
+            pdl=envs.SGLANG_MUSE_SPARK_SM90_PDL.get(),
         )
 
     def prepare_input(
@@ -645,6 +714,14 @@ class MuseSpark1xFp4Experts(nn.Module):
         *,
         ar_workspace: FinalizePushWorkspace | None = None,
     ) -> torch.Tensor:
+        if self.use_s16:
+            return self._forward_s16(
+                hidden_states,
+                topk_scores,
+                topk_ids,
+                post_expert_norm,
+                pre_expert_norm=pre_expert_norm,
+            )
         if self.use_marlin:
             return self._forward_marlin(
                 hidden_states,
