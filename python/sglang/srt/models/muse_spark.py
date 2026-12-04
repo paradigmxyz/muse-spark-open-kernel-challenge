@@ -27,6 +27,17 @@ from sglang.kernels.ops.communication.muse_spark_all_gather_norm_residual import
     all_gather_norm_residual,
     all_gather_norm_residual_supported,
 )
+from sglang.kernels.ops.gemm.flashinfer_warp_splitk import (
+    flashinfer_warp_splitk,
+    flashinfer_warp_splitk_tactic,
+    precompile_flashinfer_warp_splitk,
+)
+from sglang.kernels.ops.gemm.fp32_weight_gemm import (
+    can_use_fp32_weight_gemm,
+    fp32_weight_gemm,
+    fp32_weight_gemm_enabled,
+    precompile_fp32_weight_gemm,
+)
 from sglang.kernels.ops.gemm.muse_spark_router_gemm import (
     MAX_TOKENS as ROUTER_GEMM_MAX_TOKENS,
 )
@@ -41,6 +52,7 @@ from sglang.kernels.ops.layernorm.muse_spark_norm_residual import (
 from sglang.kernels.ops.moe.muse_spark_routing import (
     FusedMuseSparkRouting,
 )
+from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.configs.muse_spark import (
     MuseSparkTextConfig,
     should_skip_weight_loading,
@@ -94,8 +106,12 @@ from sglang.srt.model_executor.forward_context import (
     get_attn_backend,
     get_token_to_kv_pool,
 )
+from sglang.srt.model_executor.runner import get_is_capture_mode
+from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.context import (
+    is_in_breakable_cuda_graph,
+)
 from sglang.srt.model_loader.weight_utils import default_weight_loader
-from sglang.srt.runtime_context import get_forward, get_memory, get_parallel
+from sglang.srt.runtime_context import get_exec, get_forward, get_memory, get_parallel
 from sglang.srt.state_capturer.routed_experts import get_global_experts_capturer
 from sglang.srt.utils import add_prefix, is_cpu, use_intel_amx_backend
 from sglang.srt.utils.common import get_device_capability, is_cuda
@@ -193,6 +209,20 @@ def _use_split_bf16_router(num_tokens: int) -> bool:
     return True
 
 
+def _deterministic_inference() -> bool:
+    try:
+        exec_cfg = get_exec()
+    except ValueError:
+        return False
+    return bool(exec_cfg.deterministic.enable_deterministic_inference)
+
+
+def _fp32_weight_gemm_allowed() -> bool:
+    # The kernel is deterministic for a given token count but not batch invariant,
+    # so batch-invariant and deterministic inference keep the torch path.
+    return not (is_batch_invariant_mode_enabled() or _deterministic_inference())
+
+
 def _fused_norm_boundary(
     post_norm: nn.Module, residual_add: nn.Module, pre_norm: nn.Module
 ) -> FusedPostNormResidualPreNorm:
@@ -224,6 +254,8 @@ class MuseSpark1xRouter(nn.Module):
         self._split2_hi = None
         self._split2_lo = None
         self._split2_key = None
+        self._split2_cat = None
+        self._split2_cat_key = None
 
     @torch.no_grad()
     def _build_split2(self) -> None:
@@ -237,9 +269,55 @@ class MuseSpark1xRouter(nn.Module):
         self._split2_lo = lo.t().contiguous()
         self._split2_key = key
 
+    @torch.no_grad()
+    def _build_split2_cat(self) -> None:
+        # The planes of _build_split2 side by side: [hidden, 2 * experts] = hi^T | lo^T.
+        w = self.weight.data
+        key = (w.data_ptr(), w.shape, w._version)
+        if self._split2_cat_key == key:
+            return
+        hi = w.to(torch.bfloat16)
+        lo = (w - hi.to(torch.float32)).to(torch.bfloat16)
+        self._split2_cat = torch.cat([hi, lo], 0).t().contiguous()
+        self._split2_cat_key = key
+
+    def _use_fp32_weight_gemm(self, x: torch.Tensor) -> bool:
+        # The mode check first: the predicate builds the kernel on its first use.
+        return _fp32_weight_gemm_allowed() and can_use_fp32_weight_gemm(x, self.weight)
+
+    def _use_split2_cat(self, x: torch.Tensor) -> bool:
+        return (
+            _fp32_weight_gemm_allowed()
+            and x.is_cuda
+            and self.weight.dtype == torch.float32
+            and fp32_weight_gemm_enabled(x.device)
+        )
+
+    def _forward_split2_cat(self, x: torch.Tensor) -> torch.Tensor:
+        # One GEMM on both planes (x read once, one launch instead of two), then the
+        # same hi + lo sum as the two-GEMM path; only the summation order inside
+        # each half may differ.
+        self._build_split2_cat()
+        n = self.weight.shape[0]
+        acc = torch.mm(x, self._split2_cat, out_dtype=torch.float32)
+        return acc[:, :n] + acc[:, n:]
+
+    def precompile(self) -> None:
+        """Build the FP32-weight GEMM kernels for this weight's device before CUDA-graph
+        capture (once per shape and device; a failed build keeps the torch path)."""
+        w = self.weight
+        if w.is_cuda and w.dtype == torch.float32 and _fp32_weight_gemm_allowed():
+            precompile_fp32_weight_gemm(*w.shape, device=w.device)
+
     def forward_split2(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        self._build_split2()
         x = hidden_states.to(torch.bfloat16)
+        # One kernel on the FP32 weight, splitting it into the same hi / lo planes
+        # in registers (no cached planes).
+        if self._use_fp32_weight_gemm(x):
+            return fp32_weight_gemm(x, self.weight)
+        if self._use_split2_cat(x):
+            return self._forward_split2_cat(x)
+        self._build_split2()
         acc = torch.mm(x, self._split2_hi, out_dtype=torch.float32)
         acc += torch.mm(x, self._split2_lo, out_dtype=torch.float32)
         return acc
@@ -248,6 +326,8 @@ class MuseSpark1xRouter(nn.Module):
         # Decode-sized FP32 logits: one CuTe GEMV instead of cuBLAS split-K + reduce.
         if router_gemv_cute_eligible(hidden_states, self.weight):
             return router_gemv_cute(hidden_states, self.weight)
+        if self._use_fp32_weight_gemm(hidden_states):
+            return fp32_weight_gemm(hidden_states, self.weight)
         return F.linear(hidden_states, self.weight)
 
 
@@ -633,6 +713,27 @@ class MuseSpark1xMoE(nn.Module):
             self.side_stream = torch.cuda.Stream()
         return self.side_stream
 
+    def precompile_pooler(self) -> None:
+        """Build the FlashInfer kernels the captured pooler may use, before CUDA-graph
+        capture (once per shape and device; a failed build keeps the dispatcher)."""
+        if isinstance(self.pre_expert_proj, nn.Linear):
+            precompile_flashinfer_warp_splitk(self.pre_expert_proj.weight)
+
+    def _pooler_warp_splitk_tactic(
+        self, x: torch.Tensor, side_first: bool
+    ) -> Optional[object]:
+        """The FlashInfer warp split-K tactic for the pooler GEMM, or None to keep the
+        dispatcher. Only while a decode CUDA graph is captured with the router issued
+        first: without side-first, this kernel (no PDL) beside the router measured
+        slower than cuBLAS on H200. Breakable graphs and torch.compile keep the
+        dispatcher. It looks up a kernel prepare_before_cuda_graph_capture built, so
+        nothing compiles here."""
+        if not (side_first and get_is_capture_mode()):
+            return None
+        if is_in_breakable_cuda_graph() or torch.compiler.is_compiling():
+            return None
+        return flashinfer_warp_splitk_tactic(x, self.pre_expert_proj.weight)
+
     def _routing_op(self) -> FusedMuseSparkRouting:
         """The fused router: sigmoid, biased top-k, gather, renormalise, scale.
 
@@ -801,6 +902,30 @@ class MuseSpark1xMoE(nn.Module):
         side_stream = self._side_stream() if use_side_stream else None
         if use_side_stream:
             side_stream.wait_stream(main_stream)
+
+        def route():
+            with (
+                torch.cuda.stream(side_stream)
+                if use_side_stream
+                else contextlib.nullcontext()
+            ):
+                router_logits = (
+                    self.gate.forward_split2(hidden_states)
+                    if use_split2
+                    else self.gate(router_input)
+                )
+                topk_scores, topk_ids, packed_topk_ids = self._routing_op()(
+                    None, router_logits, self.top_k, True, want_packed=True
+                )
+            return router_logits, topk_scores, topk_ids, packed_topk_ids
+
+        # In a captured graph, issue the router before the pooler: its GEMM gets the
+        # SMs first, and its short dependent kernels finish under the longer pooler.
+        # Eager mode keeps the pooler first: there only the CPU launch order changes,
+        # and router-first measured slower (1024 tokens on H200).
+        side_first = use_side_stream and torch.cuda.is_current_stream_capturing()
+        if side_first:
+            router_logits, topk_scores, topk_ids, packed_topk_ids = route()
         # nn.Linear bypasses the bf16 GEMM dispatcher.
         if self.pre_expert_proj is None:
             expert_input = hidden_states
@@ -815,6 +940,12 @@ class MuseSpark1xMoE(nn.Module):
                 and gemm_ag_supported(comm, hidden_states, self.pre_expert_proj.weight)
             ):
                 expert_input = gemm_ag(comm, hidden_states, self.pre_expert_proj.weight)
+            elif (
+                tactic := self._pooler_warp_splitk_tactic(hidden_states, side_first)
+            ) is not None:
+                expert_input = flashinfer_warp_splitk(
+                    hidden_states, self.pre_expert_proj.weight, tactic
+                )
             else:
                 expert_input = bf16_gemm_dispatch(
                     hidden_states, self.pre_expert_proj.weight, None
@@ -823,19 +954,8 @@ class MuseSpark1xMoE(nn.Module):
             prepared_input = self.experts.prepare_input(
                 expert_input, self.pre_expert_norm
             )
-        with (
-            torch.cuda.stream(side_stream)
-            if use_side_stream
-            else contextlib.nullcontext()
-        ):
-            router_logits = (
-                self.gate.forward_split2(hidden_states)
-                if use_split2
-                else self.gate(router_input)
-            )
-            topk_scores, topk_ids, packed_topk_ids = self._routing_op()(
-                None, router_logits, self.top_k, True, want_packed=True
-            )
+        if not side_first:
+            router_logits, topk_scores, topk_ids, packed_topk_ids = route()
         if use_side_stream:
             main_stream.wait_stream(side_stream)
         if use_side_stream and not torch.cuda.is_current_stream_capturing():
@@ -1635,6 +1755,19 @@ class MuseSparkTextForCausalLM(nn.Module):
                 and not self.int4_checkpoint
             ):
                 module.experts.prepare_trtllm_weights(module.experts.post_expert_norm)
+        # Build the router GEMM kernels outside CUDA-graph capture. Every router has
+        # the same shape and device, so the first call builds and the rest return.
+        for module in self.modules():
+            if isinstance(module, MuseSpark1xRouter):
+                module.precompile()
+
+    def prepare_before_cuda_graph_capture(self, model_runner) -> None:
+        # Build the pooler's FlashInfer kernels before any CUDA-graph capture, which
+        # only looks them up. Every pooler has the same shape and device, so the first
+        # call builds and the rest return. Never raises: a failed build keeps cuBLAS.
+        for module in self.modules():
+            if isinstance(module, MuseSpark1xMoE):
+                module.precompile_pooler()
 
 
 __all__ = [

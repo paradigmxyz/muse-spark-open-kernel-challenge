@@ -257,6 +257,18 @@ register_kernel(
     )
 )
 
+# One launch for the expert-parallel global -> local expert id map: replaces the
+# eager compare / clamp / gather / where chain of the Muse Spark Marlin experts.
+# Identical to it on every id the eager gather accepts.
+register_kernel(
+    KernelSpec(
+        op="moe.map_local_expert_ids",
+        backend=KernelBackend.TRITON,
+        target="sglang.kernels.ops.moe.map_local_expert_ids:map_local_expert_ids",
+        capabilities=CUDA_ONLY,
+    )
+)
+
 # One gather for a quantized activation and its group scales: replaces the pair
 # of shuffle_rows launches the cutlass fp8 blockwise MoE used to walk the same
 # dst2src map with. Byte-identical to those calls.

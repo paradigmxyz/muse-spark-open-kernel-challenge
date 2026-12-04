@@ -1499,6 +1499,14 @@ class Envs:
     # auto-select by priority. "torch" flips all fused ops to their pure-torch
     # reference implementations for numerical-bug bisection.
     SGLANG_FORCE_FUSED_OP_BACKEND = EnvStr(None)
+    # The SM90 FP32-weight skinny GEMM (kernels/ops/gemm/fp32_weight_gemm.py). Unset:
+    # on only for the devices its per-device configs enable; 1 / 0 force it on (any
+    # SM90 GPU) / off.
+    SGLANG_ENABLE_FP32_WEIGHT_GEMM = EnvBool(None)
+    # The SM90 BF16 FlashInfer warp split-K route for small token counts in CUDA graphs
+    # (kernels/ops/gemm/flashinfer_warp_splitk.py). Unset: on only for the devices its
+    # per-device configs enable; 1 / 0 force it on (any SM90 GPU) / off.
+    SGLANG_ENABLE_FLASHINFER_WARP_SPLITK = EnvBool(None)
     USE_TRITON_W8A8_FP8_KERNEL = EnvBool(False)
     SGLANG_MOE_PADDING = EnvBool(False)
 
