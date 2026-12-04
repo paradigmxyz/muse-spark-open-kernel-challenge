@@ -136,6 +136,8 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
                 del layer._parameters[native]
             elif hasattr(layer, native):
                 delattr(layer, native)
+        # The bank is final here (bit order included), and graph capture has not started.
+        layer.check_sm90_wgmma_experts()
         return result
 
     def process_weights_after_loading(self, layer):

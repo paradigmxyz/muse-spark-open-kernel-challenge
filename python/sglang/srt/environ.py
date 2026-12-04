@@ -1179,6 +1179,12 @@ class Envs:
     SGLANG_INT4_WEIGHT = EnvBool(False)
     SGLANG_CPU_QUANTIZATION = EnvBool(False)
     SGLANG_FORCE_FP8_MARLIN = EnvBool(False)
+    # SM90 wgmma kernels for large NVFP4 Marlin MoE batches, on the same weight bank;
+    # disable to keep Marlin at every batch size.
+    SGLANG_OPT_MARLIN_MOE_SM90_WGMMA = EnvBool(True)
+    # Routes per expert (num_tokens * topk / experts) from which they run; measured on H200,
+    # 256 experts, top-8, where they beat Marlin from about 8.
+    SGLANG_OPT_MARLIN_MOE_SM90_WGMMA_MIN_ROUTES = EnvInt(16)
     # Cache BF16 expansions of Hopper group32 FP8 weights for larger GEMMs.
     # Disable to save the additional weight memory or allow online updates.
     SGLANG_OPT_HOPPER_BLOCK_FP8_BF16 = EnvBool(True)
@@ -2026,6 +2032,20 @@ class Envs:
     SGLANG_ENABLE_MUSE_SPARK_FINALIZE_AR = EnvBool(True)
     # Fuse the unpooler all-gather into the FFN-boundary norm-residual kernel.
     SGLANG_ENABLE_MUSE_SPARK_AG_NORM_FUSION = EnvBool(True)
+    # DFlash: the replicated context projection (fc) of a full prefill chunk on this TP
+    # rank's rows plus one all-gather, once its first calls gave the replicated result.
+    SGLANG_DFLASH_ROW_PARALLEL_FC = EnvBool(True)
+    # Sequence-parallel MoE block on long prefill extends with Marlin experts
+    # (layers/muse_spark/muse_spark_sp_moe.py): each TP rank runs the per-row ops on its rows.
+    SGLANG_MUSE_SPARK_SP_MOE = EnvBool(True)
+    # Extends below this many tokens stay on the replicated path (the stage also runs
+    # inside breakable prefill CUDA graphs, which reach chunked_prefill_size).
+    SGLANG_MUSE_SPARK_SP_MOE_MIN_TOKENS = EnvInt(4096)
+    # One reduce-scatter in place of all-reduce + slice where a load-time self-test
+    # gives the same bits on every rank.
+    SGLANG_MUSE_SPARK_SP_MOE_REDUCE_SCATTER = EnvBool(True)
+    # Also the BF16-expert layers (Triton), so the stream stays sharded end to end.
+    SGLANG_MUSE_SPARK_SP_MOE_BF16_LAYERS = EnvBool(True)
     SGLANG_USE_CUSTOM_ROUTER_SUM = EnvBoolWithAlias(
         False, deprecated_name="SGLANG_USE_TRITON_ROUTER_SUM"
     )

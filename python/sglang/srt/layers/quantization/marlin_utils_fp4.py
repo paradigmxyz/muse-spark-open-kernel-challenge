@@ -465,6 +465,34 @@ def prepare_moe_mxfp4_layer_for_marlin(layer: torch.nn.Module) -> None:
             delattr(layer, stale)
 
 
+# {left shift: source mask}: bit d of the new word is bit d - shift of the old one. The same
+# map in both 16-bit halves; it is the order nvfp4_permuted_to_bf16 (marlin_moe/marlin_template.h)
+# reads.
+_NVFP4_BF16_BIT_GROUPS = (
+    (-5, 0x07000700),
+    (-4, 0x00700070),
+    (-3, 0x60006000),
+    (-2, 0x80008000),
+    (1, 0x08000800),
+    (2, 0x10801080),
+    (6, 0x00070007),
+    (12, 0x00080008),
+)
+
+
+@torch.no_grad()
+def _permute_nvfp4_bits_for_bf16_(w: torch.Tensor) -> None:
+    """In place on Marlin-layout int32 [E, ...] NVFP4 expert weights: the bit order of the
+    Marlin MoE kernel's BF16 decode. Tile order and scales do not change."""
+    assert w.dtype == torch.int32 and w.is_contiguous(), (w.dtype, w.shape)
+    for e in range(w.shape[0]):  # one expert at a time: int64 temporaries of one expert only
+        q = w[e].to(torch.int64) & 0xFFFFFFFF
+        r = torch.zeros_like(q)
+        for shift, mask in _NVFP4_BF16_BIT_GROUPS:
+            r |= ((q & mask) << shift) if shift > 0 else ((q & mask) >> -shift)
+        w[e].copy_(torch.where(r >= 2**31, r - 2**32, r).to(torch.int32))
+
+
 def prepare_moe_nvfp4_layer_for_marlin(
     layer: torch.nn.Module, group_size: Optional[int] = None
 ) -> None:
@@ -543,6 +571,11 @@ def prepare_moe_nvfp4_layer_for_marlin(
         ),
         requires_grad=False,
     )
+    if param_dtype == torch.bfloat16:  # the decode the kernel uses for NVFP4 x BF16
+        _permute_nvfp4_bits_for_bf16_(layer.w13_weight.data)
+        _permute_nvfp4_bits_for_bf16_(layer.w2_weight.data)
+        # Readers of the raw weights (marlin_nvfp4_dequant) need the bit order.
+        layer.marlin_nvfp4_bf16_bit_order = True
     layer.w13_weight_scale = torch.nn.Parameter(
         _permute_moe_fp4_scales_for_marlin(
             w13_scale.to(param_dtype),

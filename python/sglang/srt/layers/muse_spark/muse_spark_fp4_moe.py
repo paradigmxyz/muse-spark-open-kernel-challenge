@@ -53,6 +53,37 @@ _MARLIN_SHAPE_ALIGNMENT = 64
 _MARLIN_BLOCK_SIZE_M_CANDIDATES = (8, 16, 32, 48, 64)
 
 
+def _marlin_block_size_m(
+    num_tokens: int, topk: int, num_local_experts: int, num_global_experts: int
+) -> int:
+    """Marlin MoE block_size_m for a batch of num_tokens.
+
+    Without expert parallelism this is the long-standing heuristic. Under EP only the
+    routes to this rank's experts reach Marlin, and a local expert gets
+    num_tokens * topk / num_global_experts of them on average, not
+    num_tokens * topk / num_local_experts: sizing from the local count makes the block
+    ep_size times too large (bsm 48-64 for ~8-16 real routes at EP8, T 128-256), and
+    Marlin computes the padding. Under EP the block is the smallest candidate covering
+    1.6x the average routes (headroom for routing skew), and at least 16 once an
+    expert averages more than one route.
+
+    H200, Muse Spark NVFP4 experts, 256 experts, top-8: 10-35 % faster MoE than the
+    local-count rule at T 48-753 under EP8; never slower under EP4; under EP16 the old
+    rule is faster only at T 16-28 (up to 13 %).
+    """
+    if num_local_experts >= num_global_experts:
+        for block_size_m in _MARLIN_BLOCK_SIZE_M_CANDIDATES:
+            if num_tokens * topk / num_local_experts / block_size_m < 0.9:
+                break
+        return block_size_m
+    routes = num_tokens * topk / num_global_experts
+    need = max(1.6 * routes, 16 if routes > 1 else 8)
+    for block_size_m in _MARLIN_BLOCK_SIZE_M_CANDIDATES:
+        if block_size_m >= need:
+            break
+    return block_size_m
+
+
 def _resolve_moe_runner_backend():
     backend = get_moe_runner_backend()
     if not backend.is_auto():
@@ -377,6 +408,29 @@ class MuseSpark1xFp4Experts(nn.Module):
         )
         return output.to(out_dtype)
 
+    def _marlin_bank(self) -> tuple[torch.Tensor, ...]:
+        return (
+            self.w13_weight,
+            self.w13_weight_scale,
+            self.w13_weight_scale_2,
+            self.w2_weight,
+            self.w2_weight_scale,
+            self.w2_weight_scale_2,
+        )
+
+    def check_sm90_wgmma_experts(self) -> None:
+        """Compile the large-batch SM90 expert kernels and check them against Marlin on the
+        final bank; until that passes, every batch stays on Marlin."""
+        from sglang.kernels.ops.gemm.sm90_nvfp4_marlin_moe import self_test
+
+        self_test(
+            self._marlin_bank(),
+            hidden_size=self.hidden_size,
+            top_k=self.top_k,
+            num_global_experts=self.global_num_experts,
+            reference=self._marlin_expert_outputs,
+        )
+
     def _marlin_expert_outputs(
         self,
         hidden_states: torch.Tensor,
@@ -387,6 +441,9 @@ class MuseSpark1xFp4Experts(nn.Module):
         from sgl_kernel.scalar_type import scalar_types
 
         from sglang.kernels.ops.activation.activation import silu_and_mul
+        from sglang.kernels.ops.gemm.sm90_nvfp4_marlin_moe import (
+            try_sm90_nvfp4_marlin_moe,
+        )
         from sglang.kernels.ops.moe.moe_wna16_marlin import moe_wna16_marlin_gemm
         from sglang.srt.layers.moe.fused_moe_triton import moe_align_block_size
         from sglang.srt.layers.moe.token_dispatcher.standard import (
@@ -407,9 +464,18 @@ class MuseSpark1xFp4Experts(nn.Module):
         local_topk_ids = local_topk_ids.contiguous()
         topk_weights = topk_scores.to(torch.float32).contiguous()
 
-        for block_size_m in _MARLIN_BLOCK_SIZE_M_CANDIDATES:
-            if num_tokens * topk / self.num_local_experts / block_size_m < 0.9:
-                break
+        expert_outputs = try_sm90_nvfp4_marlin_moe(
+            hidden_states,
+            local_topk_ids,
+            self._marlin_bank(),
+            num_global_experts=self.global_num_experts,
+        )
+        if expert_outputs is not None:
+            return expert_outputs.view(num_tokens, topk, size_k), local_topk_ids
+
+        block_size_m = _marlin_block_size_m(
+            num_tokens, topk, self.num_local_experts, self.global_num_experts
+        )
 
         if num_tokens == 1 and topk <= 32 and expert_map is None:
             from sglang.kernels.ops.moe.moe_align_single_token import (
@@ -422,15 +488,16 @@ class MuseSpark1xFp4Experts(nn.Module):
                 )
             )
         else:
-            align_num_experts = (
-                self.global_num_experts
-                if expert_map is not None
-                else self.num_local_experts
-            )
+            # Under EP, routes to other ranks' experts are -1 here. Aligning over the local
+            # experts and skipping them gives those routes no blocks, so Marlin need not scan
+            # for them: the blocks are this rank's experts in ascending order, which is
+            # Marlin's sorted non-EP case (is_ep=False below, one JIT specialization at every
+            # batch size). Local blocks and their order are unchanged.
             sorted_token_ids, expert_ids, num_tokens_post_padded = moe_align_block_size(
                 local_topk_ids,
                 block_size_m,
-                align_num_experts,
+                self.num_local_experts,
+                ignore_invalid_expert=expert_map is not None,
                 return_inactive_prefix_count=expert_map is None,
             )
 
@@ -468,7 +535,7 @@ class MuseSpark1xFp4Experts(nn.Module):
             moe_block_size=block_size_m,
             top_k=topk,
             mul_topk_weights=False,
-            is_ep=expert_map is not None,
+            is_ep=False,  # see the local align above
             b_q_type=scalar_types.float4_e2m1f,
             size_m=num_tokens,
             size_n=gemm1_n,
@@ -504,7 +571,7 @@ class MuseSpark1xFp4Experts(nn.Module):
             moe_block_size=block_size_m,
             top_k=1,
             mul_topk_weights=False,
-            is_ep=expert_map is not None,
+            is_ep=False,  # see the local align above
             b_q_type=scalar_types.float4_e2m1f,
             size_m=num_tokens * topk,
             size_n=size_k,

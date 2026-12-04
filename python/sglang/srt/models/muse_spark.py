@@ -48,6 +48,7 @@ from sglang.srt.configs.muse_spark import (
 from sglang.srt.distributed import tensor_model_parallel_all_reduce
 from sglang.srt.environ import envs
 from sglang.srt.layers import layernorm_sp
+from sglang.srt.layers.muse_spark import muse_spark_sp_moe
 from sglang.srt.layers.attention.trtllm_mha_backend import TRTLLMHAAttnBackend
 from sglang.srt.layers.aux_hidden_states import pack_aux_hidden_states
 from sglang.srt.layers.communication.muse_spark_gemm_ag import (
@@ -367,6 +368,73 @@ class MuseSpark1xAttention(nn.Module):
             else None
         )
 
+    def _fa3_fused_kv_store(
+        self, backend, forward_batch: ForwardBatch
+    ) -> Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
+        """The fused store on FA3 target-verify steps (the TRT-LLM path above has it on decode too).
+
+        The kernel rounds K to BF16 and then to the cache dtype, as the separate cast does, and
+        skips slot 0 (the padding slot), so the cache holds the same bytes as FA3's own store
+        (H200: byte-identical K/V rows, q and k at T 1-1000; 1.2-1.8 vs 6.1-8.2 us per layer).
+        Covers page size 1, top-k 1, no local attention, no speculative SWA metadata.
+        """
+        attn = self.attn
+        if not forward_batch.forward_mode.is_target_verify():
+            return None
+        if attn.k_scale is not None or attn.v_scale is not None:
+            return None
+        if forward_batch.dcp_kv_mask is not None or is_cp_active(forward_batch):
+            return None
+        if getattr(backend, "fa_impl_ver", 3) != 3 or getattr(backend, "topk", 1) > 1:
+            return None
+        if getattr(backend, "use_mla", False) or getattr(backend, "page_size", 1) != 1:
+            return None
+        # The cases FA3's own fused writer (get_fused_kv_write_buffers) also leaves to set_kv_buffer.
+        translator = getattr(backend, "kv_index_translator", None)
+        if translator is not None and translator.is_translating:
+            return None
+        if getattr(backend, "fa_skip_kv_cache", False):
+            return None
+        if getattr(backend, "_kv_shard_pool", None) is not None:
+            return None
+        if attn.tp_k_head_num != attn.tp_v_head_num:
+            return None
+        # MXFP8 stores per-block scales next to the values, and FP4 KV reads back a dequantized copy;
+        # both need their pool's own store.
+        if getattr(backend, "kv_cache_is_mxfp8", False):
+            return None
+        if getattr(backend.token_to_kv_pool, "is_quantized_kv_cache", False):
+            return None
+        md = backend.forward_metadata
+        if md is None or attn.is_cross_attention:
+            return None
+        if backend.local_attn_builder is not None and backend.local_attn_builder.applies(
+            attn, md
+        ):
+            return None
+        is_swa = attn.sliding_window_size is not None and attn.sliding_window_size > -1
+        if is_swa and md.swa_spec_metadata is not None:
+            return None
+        cache_loc = forward_batch.out_cache_loc
+        if is_swa and backend.use_sliding_window_kv_pool:
+            if md.swa_out_cache_loc is None:
+                return None
+            cache_loc = md.swa_out_cache_loc
+        # get_paged_mha_kv_cache also waits for a HiCache layer load, as FA3's store does.
+        k_cache, v_cache = backend.get_paged_mha_kv_cache(attn)
+        if k_cache.dtype not in (torch.bfloat16, torch.float8_e4m3fn):
+            return None
+        if v_cache.dtype != k_cache.dtype:
+            return None
+        for cache in (k_cache, v_cache):
+            if cache.stride(0) != cache.shape[-1] * cache.shape[-2]:
+                return None
+        return (
+            k_cache.reshape(k_cache.shape[0], -1),
+            v_cache.reshape(v_cache.shape[0], -1),
+            cache_loc,
+        )
+
     def _fused_kv_store(
         self, forward_batch: ForwardBatch
     ) -> Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
@@ -376,6 +444,13 @@ class MuseSpark1xAttention(nn.Module):
             return None
         backend = get_attn_backend()
         pool = get_token_to_kv_pool()
+        from sglang.srt.layers.attention.flashattention_backend import (
+            FlashAttentionBackend,
+        )
+
+        # This forward's backend (forward context); exact FA3, subclasses keep their path.
+        if type(backend) is FlashAttentionBackend:
+            return self._fa3_fused_kv_store(backend, forward_batch)
         if not (
             isinstance(backend, TRTLLMHAAttnBackend)
             and backend.data_type in (torch.bfloat16, torch.float8_e4m3fn)
@@ -406,6 +481,7 @@ class MuseSpark1xAttention(nn.Module):
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
         forward_batch: ForwardBatch,
+        skip_all_reduce: bool = False,
     ) -> torch.Tensor:
         if hidden_states.shape[0] == 0:
             return hidden_states
@@ -433,7 +509,7 @@ class MuseSpark1xAttention(nn.Module):
             q, k = self.rotary_emb(positions, q, k)
         output = self.attn(q, k, v, forward_batch, save_kv_cache=kv_store is None)
         output = self._fused_o_norm_gate(output, o_gate)
-        output, _ = self.o_proj(output)
+        output, _ = self.o_proj(output, skip_all_reduce=skip_all_reduce)
         return output
 
 
@@ -988,6 +1064,9 @@ class MuseSpark1xDecoderLayer(nn.Module):
             self.pre_feedforward_layernorm,
         )
         self._fused_ffn_boundary = None
+        # Set at load by muse_spark_sp_moe.post_load.
+        self._sp_moe_ok = False
+        self._sp_moe_last = False
 
     @staticmethod
     def _is_moe_layer(config: MuseSparkTextConfig, layer_idx: int) -> bool:
@@ -1014,6 +1093,12 @@ class MuseSpark1xDecoderLayer(nn.Module):
         forward_batch: ForwardBatch,
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
         """Returns the updated residual stream and the next layer's attention input."""
+        if self._sp_moe_ok:
+            result = muse_spark_sp_moe.layer_forward(
+                self, positions, stream, attn_input, forward_batch
+            )
+            if result is not None:
+                return result
         attn_output = self.self_attn(positions, attn_input, forward_batch)
         router_dtype = self._router_dtype
         if router_dtype is not None and _use_split_bf16_router(attn_output.shape[0]):
@@ -1221,7 +1306,9 @@ class MuseSpark1xModel(nn.Module):
             stream, attn_input = layer(positions, stream, attn_input, forward_batch)
             if layer_idx in self.layers_to_capture:
                 # Draft context projection reads operator dtype, not residual_dtype.
-                aux_hidden_states.append(stream.to(self.operator_dtype))
+                aux_hidden_states.append(
+                    muse_spark_sp_moe.capture(stream, self.operator_dtype, positions)
+                )
         norm_input = stream.to(self.operator_dtype)
         hidden_states = self.norm(norm_input).to(self.operator_dtype)
         if aux_hidden_states:
@@ -1635,6 +1722,7 @@ class MuseSparkTextForCausalLM(nn.Module):
                 and not self.int4_checkpoint
             ):
                 module.experts.prepare_trtllm_weights(module.experts.post_expert_norm)
+        muse_spark_sp_moe.post_load(self)
 
 
 __all__ = [

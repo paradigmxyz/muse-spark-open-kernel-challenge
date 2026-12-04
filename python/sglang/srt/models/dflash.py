@@ -196,6 +196,73 @@ _ROPE_DIM_SUPERSEDED_KEYS = frozenset(
 )
 
 
+# Row-parallel context projection: state per chunk size T (all TP ranks agree on it).
+_ROW_FC = {"left": {}, "ok": set(), "off": False}
+_ROW_FC_VERIFY_CALLS = 2
+
+
+def _is_eager_cuda(x: torch.Tensor) -> bool:
+    return x.is_cuda and not torch.cuda.is_current_stream_capturing()  # the check syncs with the host
+
+
+def _row_parallel_fc(fc, x: torch.Tensor):
+    """The output of fc(x) for a full prefill chunk x [T, K], built from this rank's T / tp rows and
+    one all-gather, or None for the replicated call.
+
+    fc is replicated, so every rank multiplies all T rows by the full weight. Each output row is
+    the same full-K dot product either way; whether cuBLAS keeps the same K order at M = T / tp
+    depends on the shapes and the cuBLAS build (H200, cuBLAS 13: yes from about 3000 rows, not at
+    2048). So the first calls at each T run both, compare on every rank, and return the
+    replicated result; the row path is used only after they matched, and one mismatch turns it
+    off for the run. The drafter's outputs stay those of the replicated call.
+    """
+    from sglang.srt.distributed import get_tp_group
+    from sglang.srt.environ import envs
+    from sglang.srt.runtime_context import get_schedule
+
+    if not envs.SGLANG_DFLASH_ROW_PARALLEL_FC.get() or _ROW_FC["off"] or x.ndim != 2:
+        return None
+    T = x.shape[0]
+    if T == 0 or T != get_schedule().chunked_prefill_size or not x.is_contiguous():
+        return None
+    if not _is_eager_cuda(x):
+        return None
+    group = get_tp_group()
+    tp = group.world_size
+    if tp == 1 or T % tp:
+        return None
+    if "same_node" not in _ROW_FC:  # once, on every rank: the all-gather pays off over intra-node links
+        from sglang.srt.distributed.parallel_state import in_the_same_node_as
+
+        _ROW_FC["same_node"] = all(in_the_same_node_as(group.cpu_group, source_rank=0))
+    if not _ROW_FC["same_node"]:
+        return None
+    n = T // tp
+    lo = group.rank_in_group * n
+
+    def first(r):
+        return r[0] if isinstance(r, tuple) else r
+
+    if T in _ROW_FC["ok"]:
+        r = fc(x[lo : lo + n])
+        out = group.all_gather(first(r), dim=0)
+        return (out,) + tuple(r[1:]) if isinstance(r, tuple) else out
+    left = _ROW_FC["left"].setdefault(T, _ROW_FC_VERIFY_CALLS)
+    full = fc(x)
+    rows = group.all_gather(first(fc(x[lo : lo + n])), dim=0)
+    flag = torch.tensor([int(torch.equal(rows, first(full)))], dtype=torch.int32)
+    torch.distributed.all_reduce(flag, op=torch.distributed.ReduceOp.MIN, group=group.cpu_group)
+    if not flag.item():
+        _ROW_FC["off"] = True
+        logger.info("DFlash row-parallel fc at T=%d differs from the replicated call: off", T)
+    elif left <= 1:
+        _ROW_FC["ok"].add(T)
+        logger.info("DFlash row-parallel fc at T=%d: bit-identical, on", T)
+    else:
+        _ROW_FC["left"][T] = left - 1
+    return full
+
+
 class DFlashAttention(nn.Module):
     def __init__(
         self, config, layer_id: int, quant_config=None, prefix: str = ""
@@ -839,7 +906,9 @@ class DFlashDraftModel(nn.Module):
                 "This usually means the target model is capturing a different number of layer features than "
                 "the draft checkpoint/config expects."
             )
-        projected = self.fc(target_hidden)
+        projected = _row_parallel_fc(self.fc, target_hidden)
+        if projected is None:
+            projected = self.fc(target_hidden)
         if self.quantizable:
             projected = projected[0]
         return self.hidden_norm(projected)

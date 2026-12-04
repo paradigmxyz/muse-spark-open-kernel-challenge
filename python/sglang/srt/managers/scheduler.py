@@ -369,6 +369,7 @@ from sglang.srt.utils.hf_transformers_utils import (
     resolve_image_processor_backend,
 )
 from sglang.srt.utils.numa_utils import get_numa_node_if_available, numa_bind_to_node
+from sglang.srt.utils.startup_notes import startup_notes_summary
 from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 from sglang.srt.utils.weight_versions import (
     compute_weight_version_spans,
@@ -1274,6 +1275,9 @@ class Scheduler(
                 f"{'available_cpu_mem' if self.device == 'cpu' else 'available_gpu_mem'}="
                 f"{self.startup_available_gpu_memory_gb:.2f} GB"
             )
+        notes = startup_notes_summary()
+        if notes:
+            logger.info(f"Optional kernel paths: {notes}")
 
     def emit_metrics_constants(self) -> None:
         if not get_observability().enable_metrics:
