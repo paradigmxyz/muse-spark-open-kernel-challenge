@@ -39,6 +39,11 @@ from sglang.srt.model_loader.weight_utils import (
     sharded_weight_loader,
 )
 from sglang.srt.models.utils import apply_qk_norm
+from sglang.kernels.ops.gemm.muse_spark_proj_gemm import (
+    muse_proj,
+    muse_proj_ensure_ready,
+    muse_proj_prepare,
+)
 from sglang.srt.runtime_context import get_parallel, get_spec
 from sglang.srt.speculative.dflash_utils import (
     can_dflash_slice_qkv_weight,
@@ -377,7 +382,16 @@ class DFlashAttention(nn.Module):
         hidden_states: torch.Tensor,
         forward_batch: ForwardBatch,
     ) -> torch.Tensor:
-        qkv, _ = self.qkv_proj(hidden_states)
+        _qw = getattr(self.qkv_proj, "weight", None)
+        qkv = (
+            muse_proj(hidden_states, _qw)
+            if hidden_states.shape[0] == 1
+            and _qw is not None
+            and getattr(self.qkv_proj, "bias", None) is None
+            else None
+        )
+        if qkv is None:
+            qkv, _ = self.qkv_proj(hidden_states)
         if _is_npu:
             q, k, v = self.forward_prepare_npu(positions, hidden_states)
         elif self.use_table_qk_norm_rope and qkv.dtype == torch.bfloat16:
@@ -510,7 +524,16 @@ class DFlashMLP(nn.Module):
             )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        gate_up, _ = self.gate_up_proj(x)
+        _gw = getattr(self.gate_up_proj, "weight", None)
+        gate_up = (
+            muse_proj(x, _gw)
+            if x.shape[0] == 1
+            and _gw is not None
+            and getattr(self.gate_up_proj, "bias", None) is None
+            else None
+        )
+        if gate_up is None:
+            gate_up, _ = self.gate_up_proj(x)
         x = self.act_fn(gate_up)
         x, _ = self.down_proj(x)
         return x
@@ -802,6 +825,22 @@ class DFlashDraftModel(nn.Module):
                     int(draft_config.emb_dim), int(config.vocab_size), bias=False
                 ),
             )
+
+    @torch.no_grad()
+    def post_load_weights(self) -> None:
+        # OKC WU-4b: the draft model is where m=1 decode actually runs (the target
+        # only prefills/verifies under DFLASH), so the compressed-GEMV qkv fast path
+        # is aimed here. Pack each layer's per-rank qkv weight and self-test it off
+        # the timed path, before graph capture. Non-Hopper / unsuited weights stay
+        # unpacked and the forward hook falls back to the stock projection.
+        muse_proj_ensure_ready()
+        for layer in self.layers:
+            _qw = getattr(getattr(layer.self_attn, "qkv_proj", None), "weight", None)
+            if _qw is not None:
+                muse_proj_prepare(_qw)
+            _gw = getattr(getattr(layer.mlp, "gate_up_proj", None), "weight", None)
+            if _gw is not None:
+                muse_proj_prepare(_gw)
 
     def set_block_size(self, block_size: int) -> None:
         """Adopt the block size the worker resolved.
