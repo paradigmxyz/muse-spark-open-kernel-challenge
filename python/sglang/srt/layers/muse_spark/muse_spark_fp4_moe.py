@@ -19,6 +19,11 @@ from typing import TYPE_CHECKING, Optional
 import torch
 from torch import nn
 
+from sglang.kernels.ops.moe.muse_spark_fused_map_align import (
+    fused_map_align,
+    supports_fused_map_align,
+)
+
 from sglang.kernels.ops.communication.muse_spark_moe_finalize_all_reduce import (
     FusedPostExpertNormWeightedSumTRTLLM,
 )
@@ -132,6 +137,7 @@ class MuseSpark1xFp4Experts(nn.Module):
         capability = get_device_capability() if is_cuda() else None
         self.use_marlin = self.moe_runner_backend.is_marlin()
         self._sm_major = capability[0] if capability is not None else 0
+        self._marlin_sm121 = capability == (12, 1)
         if not self.use_marlin and capability is not None and capability < (10, 0):
             raise ValueError(
                 f"--moe-runner-backend {self.moe_runner_backend.value} needs a "
@@ -401,38 +407,51 @@ class MuseSpark1xFp4Experts(nn.Module):
         gemm1_n = 2 * size_n
         expert_map = self._expert_map
 
-        local_topk_ids = topk_ids.to(torch.int32)
-        if expert_map is not None:
-            local_topk_ids = _map_topk_ids_to_local_experts(local_topk_ids, expert_map)
-        local_topk_ids = local_topk_ids.contiguous()
         topk_weights = topk_scores.to(torch.float32).contiguous()
 
         for block_size_m in _MARLIN_BLOCK_SIZE_M_CANDIDATES:
             if num_tokens * topk / self.num_local_experts / block_size_m < 0.9:
                 break
 
-        if num_tokens == 1 and topk <= 32 and expert_map is None:
-            from sglang.kernels.ops.moe.moe_align_single_token import (
-                moe_align_single_token,
-            )
-
-            sorted_token_ids, expert_ids, num_tokens_post_padded = (
-                moe_align_single_token(
-                    local_topk_ids, block_size_m, return_inactive_prefix_count=True
+        if self._marlin_sm121 and supports_fused_map_align(
+            topk_ids, expert_map, block_size_m,
+            self.num_local_experts, self.num_local_experts,
+        ):
+            local_topk_ids, sorted_token_ids, expert_ids, num_tokens_post_padded = (
+                fused_map_align(
+                    topk_ids, expert_map, block_size_m,
+                    self.num_local_experts, self.num_local_experts,
                 )
             )
         else:
-            align_num_experts = (
-                self.global_num_experts
-                if expert_map is not None
-                else self.num_local_experts
-            )
-            sorted_token_ids, expert_ids, num_tokens_post_padded = moe_align_block_size(
-                local_topk_ids,
-                block_size_m,
-                align_num_experts,
-                return_inactive_prefix_count=expert_map is None,
-            )
+            local_topk_ids = topk_ids.to(torch.int32)
+            if expert_map is not None:
+                local_topk_ids = _map_topk_ids_to_local_experts(
+                    local_topk_ids, expert_map
+                )
+            local_topk_ids = local_topk_ids.contiguous()
+            if num_tokens == 1 and topk <= 32 and expert_map is None:
+                from sglang.kernels.ops.moe.moe_align_single_token import (
+                    moe_align_single_token,
+                )
+
+                sorted_token_ids, expert_ids, num_tokens_post_padded = (
+                    moe_align_single_token(
+                        local_topk_ids, block_size_m, return_inactive_prefix_count=True
+                    )
+                )
+            else:
+                align_num_experts = (
+                    self.global_num_experts
+                    if expert_map is not None
+                    else self.num_local_experts
+                )
+                sorted_token_ids, expert_ids, num_tokens_post_padded = moe_align_block_size(
+                    local_topk_ids,
+                    block_size_m,
+                    align_num_experts,
+                    return_inactive_prefix_count=expert_map is None,
+                )
 
         # Both aligners emit ascending block IDs with inactive blocks first;
         # no expert remapping occurs after this ordering is established.

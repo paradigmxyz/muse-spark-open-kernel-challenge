@@ -975,6 +975,32 @@ def compute_dflash_sampling_correct_drafts_and_bonus(
         device=device,
     )
 
+    sparse_chain = (
+        use_sparse_topk
+        and bool(getattr(sampling_info, "need_top_k_sampling", True))
+        and not bool(getattr(sampling_info, "need_top_p_sampling", False))
+        and max_top_k is not None
+        and 1 <= int(max_top_k) <= 256
+        and int(max_top_k) < next_token_logits.shape[-1]
+        and 1 <= draft_token_num <= 32
+        and next_token_logits.device.type == "cuda"
+        and next_token_logits.dtype == torch.float32
+        and next_token_logits.is_contiguous()
+        and sampling_info.temperatures.dtype == torch.float32
+        and sampling_info.temperatures.device == next_token_logits.device
+        and candidates.is_contiguous()
+        and (uniform_samples is None or uniform_samples.is_contiguous())
+        and (
+            uniform_samples_for_final_sampling is None
+            or uniform_samples_for_final_sampling.is_contiguous()
+        )
+        and 0 <= threshold_single <= 1
+        and threshold_acc <= 1
+    )
+    if sparse_chain:
+        sparse_lengths = torch.empty((bs,), dtype=torch.int32, device=device)
+        sparse_bonus = torch.empty((bs,), dtype=torch.int64, device=device)
+
     # The full-vocabulary matrices die with this step, so their bytes may come
     # from the graph pool's idle storage. Anything outliving the scope is not.
     with borrow_graph_pool(user="DFLASH verify probabilities"):
@@ -994,39 +1020,65 @@ def compute_dflash_sampling_correct_drafts_and_bonus(
                 dtype=torch.float32,
             )
 
-        target_probs = build_speculative_verify_target_probs(
-            next_token_logits=next_token_logits,
-            sampling_info=sampling_info,
-            draft_token_num=draft_token_num,
-            bs=bs,
-            max_top_k=max_top_k,
-            uniform_top_k_value=uniform_top_k_value,
-            use_sparse_topk=use_sparse_topk,
-        )
-        draft_probs = torch.zeros_like(target_probs)
-        candidates_i64 = (
-            candidates
-            if candidates.dtype == torch.int64
-            else candidates.to(torch.int64)
-        )
-        tree_speculative_sampling_target_only(
-            predicts=predicts,
-            accept_index=accept_index,
-            accept_token_num=accept_token_num,
-            candidates=candidates_i64,
-            retrive_index=retrieve_index,
-            retrive_next_token=retrieve_next_token,
-            retrive_next_sibling=retrieve_next_sibling,
-            uniform_samples=coins,
-            uniform_samples_for_final_sampling=coins_for_final_sampling,
-            target_probs=target_probs,
-            draft_probs=draft_probs,
-            threshold_single=threshold_single,
-            threshold_acc=threshold_acc,
-            deterministic=True,
-        )
-        del target_probs, draft_probs, candidates_i64
+        if sparse_chain:
+            from sglang.kernels.ops.speculative.dflash_sparse_chain import verify_from_topk
+
+            compact_probs, compact_indices = build_speculative_verify_target_probs(
+                next_token_logits=next_token_logits,
+                sampling_info=sampling_info,
+                draft_token_num=draft_token_num,
+                bs=bs,
+                max_top_k=max_top_k,
+                uniform_top_k_value=uniform_top_k_value,
+                use_sparse_topk=True,
+                _return_sparse_topk=True,
+            )
+            compact_candidates = (
+                candidates if candidates.dtype == torch.int64 else candidates.to(torch.int64)
+            )
+            verify_from_topk(
+                compact_candidates, compact_probs, compact_indices,
+                coins, coins_for_final_sampling, next_token_logits.shape[-1],
+                threshold_single, threshold_acc, sparse_lengths, sparse_bonus,
+            )
+            del compact_probs, compact_indices, compact_candidates
+        else:
+            target_probs = build_speculative_verify_target_probs(
+                next_token_logits=next_token_logits,
+                sampling_info=sampling_info,
+                draft_token_num=draft_token_num,
+                bs=bs,
+                max_top_k=max_top_k,
+                uniform_top_k_value=uniform_top_k_value,
+                use_sparse_topk=use_sparse_topk,
+            )
+            draft_probs = torch.zeros_like(target_probs)
+            candidates_i64 = (
+                candidates
+                if candidates.dtype == torch.int64
+                else candidates.to(torch.int64)
+            )
+            tree_speculative_sampling_target_only(
+                predicts=predicts,
+                accept_index=accept_index,
+                accept_token_num=accept_token_num,
+                candidates=candidates_i64,
+                retrive_index=retrieve_index,
+                retrive_next_token=retrieve_next_token,
+                retrive_next_sibling=retrieve_next_sibling,
+                uniform_samples=coins,
+                uniform_samples_for_final_sampling=coins_for_final_sampling,
+                target_probs=target_probs,
+                draft_probs=draft_probs,
+                threshold_single=threshold_single,
+                threshold_acc=threshold_acc,
+                deterministic=True,
+            )
+            del target_probs, draft_probs, candidates_i64
         del coins, coins_for_final_sampling
+
+    if sparse_chain:
+        return sparse_lengths, sparse_bonus
 
     correct_len = accept_token_num
     row_ids = torch.arange(bs, dtype=torch.long, device=device)
@@ -1044,14 +1096,28 @@ def build_speculative_verify_target_probs(
     max_top_k: Optional[int] = None,
     uniform_top_k_value: Optional[int] = None,
     use_sparse_topk: bool = True,
-) -> torch.Tensor:
+    _return_sparse_topk: bool = False,
+) -> torch.Tensor | Tuple[torch.Tensor, torch.Tensor]:
     device = next_token_logits.device
     need_top_k = bool(getattr(sampling_info, "need_top_k_sampling", True))
     need_top_p = bool(getattr(sampling_info, "need_top_p_sampling", False))
     expanded_temperature = torch.repeat_interleave(
         sampling_info.temperatures, draft_token_num, dim=0
     )
-    scaled_logits = next_token_logits / expanded_temperature
+    unit_temperature = (
+        next_token_logits.device.type == "cuda"
+        and next_token_logits.dtype == torch.float32
+        and next_token_logits.is_contiguous()
+        and expanded_temperature.dtype == torch.float32
+        and expanded_temperature.device == next_token_logits.device
+        and not torch.cuda.is_current_stream_capturing()
+        and bool(torch.all(expanded_temperature == 1.0))
+    )
+    scaled_logits = (
+        next_token_logits
+        if unit_temperature
+        else next_token_logits / expanded_temperature
+    )
     sparse_topk_applied = False
 
     if use_sparse_topk and need_top_k:
@@ -1086,12 +1152,19 @@ def build_speculative_verify_target_probs(
                 )
                 topk_probs = _dflash_top_p_renorm_prob(topk_probs, repeated_top_ps)
 
+            if _return_sparse_topk:
+                return (
+                    topk_probs.view(bs, draft_token_num, -1).contiguous(),
+                    topk_indices.view(bs, draft_token_num, -1).contiguous(),
+                )
+
             target_probs = torch.zeros_like(scaled_logits, dtype=topk_probs.dtype)
             target_probs.scatter_(1, topk_indices, topk_probs)
             sparse_topk_applied = True
 
     if not sparse_topk_applied:
         target_probs = F.softmax(scaled_logits, dim=-1)
+        del scaled_logits
         if need_top_k:
             target_probs = _dflash_top_k_renorm_prob(
                 target_probs,

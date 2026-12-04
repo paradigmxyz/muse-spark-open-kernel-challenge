@@ -1189,6 +1189,72 @@ class CandidateSelector(nn.Module):
         for tensor in (candidate_ids, unary_logits, hidden):
             torch._dynamo.mark_static(tensor, 1)
             torch._dynamo.mark_static(tensor, 2)
+        if (
+            self.top_k == 16
+            and hidden.shape[0] > 0
+            and hidden.numel() <= 0x7FFFFFFF
+            and hidden.shape[1:] == (7, 256)
+            and candidate_ids.shape == unary_logits.shape == (hidden.shape[0], 7, 16)
+            and anchor_token_ids.shape == (hidden.shape[0],)
+            and self.predecessor_codebook.shape
+            == self.successor_codebook.shape
+            == (202048, 256)
+            and self.predecessor_codebook.dtype
+            == self.successor_codebook.dtype
+            == hidden.dtype
+            == torch.bfloat16
+            and unary_logits.dtype == torch.float32
+            and candidate_ids.dtype == anchor_token_ids.dtype == torch.int64
+            and all(
+                tensor.is_cuda and tensor.device == hidden.device
+                for tensor in (
+                    self.predecessor_codebook,
+                    self.successor_codebook,
+                    candidate_ids,
+                    unary_logits,
+                    hidden,
+                    anchor_token_ids,
+                )
+            )
+            and all(
+                tensor.is_contiguous()
+                for tensor in (
+                    self.predecessor_codebook,
+                    self.successor_codebook,
+                    candidate_ids,
+                    unary_logits,
+                    hidden,
+                )
+            )
+            and anchor_token_ids.stride(0) >= 0
+            and (hidden.shape[0] - 1) * anchor_token_ids.stride(0) <= 0x7FFFFFFF
+            and torch.cuda.get_device_capability(hidden.device) in ((9, 0), (12, 1))
+            and (
+                not torch.is_grad_enabled()
+                or not any(
+                    tensor.requires_grad
+                    for tensor in (
+                        self.predecessor_codebook,
+                        self.successor_codebook,
+                        hidden,
+                        unary_logits,
+                    )
+                )
+            )
+        ):
+            from sglang.kernels.ops.speculative.dflash_selector_lattice import (
+                score_edges,
+            )
+
+            return score_edges(
+                predecessor_table=self.predecessor_codebook,
+                successor_table=self.successor_codebook,
+                candidate_ids=candidate_ids,
+                unary_logits=unary_logits,
+                hidden=hidden,
+                anchor_token_ids=anchor_token_ids,
+                top_k=self.top_k,
+            )
         return _score_edges(
             predecessor_table=self.predecessor_codebook,
             successor_table=self.successor_codebook,
@@ -1282,6 +1348,21 @@ class DFlash2DraftModel(DFlashDraftModel):
         self.lm_head: Optional[nn.Module] = None
 
     def _transform_unary_logits(self, logits: torch.Tensor) -> torch.Tensor:
+        if (
+            logits.is_cuda
+            and logits.dtype == torch.float32
+            and logits.is_contiguous()
+            and logits.numel() > 0
+            and isinstance(self.draft_config.output_multiplier, (int, float))
+            and self.draft_config.output_multiplier == 0.1767766952966369
+            and isinstance(self.draft_config.final_logit_softcapping, (int, float))
+            and self.draft_config.final_logit_softcapping == 20.0
+        ):
+            from sglang.kernels.ops.speculative.dflash_unary_transform import (
+                transform_unary_inplace,
+            )
+
+            return transform_unary_inplace(logits)
         logits = logits.float()
         if self.draft_config.output_multiplier != 1.0:
             logits.mul_(self.draft_config.output_multiplier)
