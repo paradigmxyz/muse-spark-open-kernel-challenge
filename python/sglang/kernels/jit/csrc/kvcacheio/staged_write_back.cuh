@@ -81,12 +81,23 @@ inline void copy_page_first_pages_fallback(
     const size_t src_page_bytes = static_cast<size_t>(page_size * src_stride0 * elem_size);
     const size_t dst_page_bytes = static_cast<size_t>(page_size * dst_stride0 * elem_size);
     RuntimeCheck(src_page_bytes == dst_page_bytes, "Source and destination page spans must match");
-    for (const auto page_offset : irange(num_pages)) {
+    // Staging is page-contiguous, so pages whose host slots are consecutive form one span on both
+    // sides: one copy per run instead of one per page (per token at page_size 1).
+    int64_t page_offset = 0;
+    while (page_offset < num_pages) {
+      const int64_t run_begin = page_offset;
+      const int64_t dst_begin = dst_indices_ptr[run_begin * page_size];
+      ++page_offset;
+      while (page_offset < num_pages &&
+             dst_indices_ptr[page_offset * page_size] == dst_begin + (page_offset - run_begin) * page_size) {
+        ++page_offset;
+      }
       const char* src_ptr = static_cast<const char*>(src_ptrs[tensor_id].data_ptr()) +
-                            static_cast<size_t>(page_offset * page_size * src_stride0 * elem_size);
+                            static_cast<size_t>(run_begin * page_size * src_stride0 * elem_size);
       char* dst_ptr = static_cast<char*>(dst_ptrs[tensor_id].data_ptr()) +
-                      static_cast<size_t>(dst_indices_ptr[page_offset * page_size] * dst_stride0 * elem_size);
-      RuntimeDeviceCheck(cudaMemcpyAsync(dst_ptr, src_ptr, src_page_bytes, cudaMemcpyDeviceToHost, stream));
+                      static_cast<size_t>(dst_begin * dst_stride0 * elem_size);
+      const size_t run_bytes = src_page_bytes * static_cast<size_t>(page_offset - run_begin);
+      RuntimeDeviceCheck(cudaMemcpyAsync(dst_ptr, src_ptr, run_bytes, cudaMemcpyDeviceToHost, stream));
     }
   }
 }
@@ -107,6 +118,17 @@ inline bool try_copy_page_first_pages_batch(
   thread_local std::vector<CudaMemcpyBatchPtr> batch_srcs;
   thread_local std::vector<CudaMemcpyBatchPtr> batch_dsts;
   thread_local std::vector<size_t> batch_sizes;
+
+  // Pages below the batch threshold take the fallback, which coalesces them; decide that
+  // before building the batch lists. An empty list has no page to size and also falls back.
+  if (src_ptrs.empty()) {
+    return false;
+  }
+  const size_t page0_bytes =
+      static_cast<size_t>(page_size * src_ptrs[0].stride(0) * host::dtype_bytes(src_ptrs[0].dtype()));
+  if (page0_bytes < kLargeCopyThresholdBytes) {
+    return false;
+  }
 
   int driver_version = 0;
   cudaError_t driver_version_err = cudaDriverGetVersion(&driver_version);
