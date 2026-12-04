@@ -99,7 +99,7 @@ class Schedule(msgspec.Struct):
                 "shortest-prefill-first",
             ],
         ),
-    ] = "fcfs"
+    ] = "lpm"
     enable_priority_scheduling: A[
         bool,
         "Enable priority scheduling. Requests with higher priority integer values will be scheduled first by default.",
@@ -208,7 +208,7 @@ class Schedule(msgspec.Struct):
     enable_mixed_chunk: A[
         bool,
         "Enabling mixing prefill and decode in a batch when using chunked prefill.",
-    ] = False
+    ] = True
 
     # -------------------------------------------------------------------------
     # Mamba cache and linear attn
