@@ -55,6 +55,10 @@ from sglang.srt.layers.communication.muse_spark_gemm_ag import (
     gemm_local,
     reserve_projection_workspace,
 )
+from sglang.srt.layers.communication.row_parallel_gemm import (
+    ROW_PARALLEL_GEMM_MIN_TOKENS,
+    row_parallel_gemm,
+)
 from sglang.srt.layers.cp.utils import is_cp_active
 from sglang.srt.layers.dp_attention import (
     dp_gather_replicate,
@@ -543,6 +547,11 @@ class MuseSpark1xMoE(nn.Module):
         else:
             self.pre_expert_proj = None
             self.post_expert_proj = None
+        # Context parallel gives TP ranks different tokens, and expert TP reduces
+        # over its own group, so only these layouts replicate both projection inputs.
+        self.can_row_parallel_project = (
+            self.tp_size > 1 and self.moe_tp_size == 1 and parallel.attn_cp_size == 1
+        )
         if (
             self.pre_expert_proj is not None
             and self.tp_size in (4, 8)
@@ -735,8 +744,19 @@ class MuseSpark1xMoE(nn.Module):
                 if self._defers_unpool_gather(comm, output.shape[0]):
                     return gemm_local(comm, output, self.post_expert_proj.weight)
                 return gemm_ag(comm, output, self.post_expert_proj.weight)
+            if self._uses_row_parallel_projection(output.shape[0]):
+                return row_parallel_gemm(
+                    get_parallel().tp_group, output, self.post_expert_proj.weight
+                )
             output = bf16_gemm_dispatch(output, self.post_expert_proj.weight, None)
         return output
+
+    def _uses_row_parallel_projection(self, num_tokens: int) -> bool:
+        return (
+            self.can_row_parallel_project
+            and num_tokens >= ROW_PARALLEL_GEMM_MIN_TOKENS
+            and not get_forward().sp_active
+        )
 
     def _defers_unpool_gather(self, comm, num_tokens: int) -> bool:
         boundary = self.unpool_gather_boundary
@@ -815,6 +835,10 @@ class MuseSpark1xMoE(nn.Module):
                 and gemm_ag_supported(comm, hidden_states, self.pre_expert_proj.weight)
             ):
                 expert_input = gemm_ag(comm, hidden_states, self.pre_expert_proj.weight)
+            elif self._uses_row_parallel_projection(hidden_states.shape[0]):
+                expert_input = row_parallel_gemm(
+                    get_parallel().tp_group, hidden_states, self.pre_expert_proj.weight
+                )
             else:
                 expert_input = bf16_gemm_dispatch(
                     hidden_states, self.pre_expert_proj.weight, None
