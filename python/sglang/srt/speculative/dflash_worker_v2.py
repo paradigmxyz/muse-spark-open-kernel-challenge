@@ -614,6 +614,7 @@ class DFlashWorkerV2(BaseSpecWorker):
         self._out_tokens_bufs: List[torch.Tensor] = []
         self._new_seq_lens_bufs: List[torch.Tensor] = []
         self._target_logits_processor = self._defer_target_verify_gather()
+        self._ngram = None
 
     def _defer_target_verify_gather(self) -> Optional[LogitsProcessor]:
         processors = [
@@ -681,6 +682,19 @@ class DFlashWorkerV2(BaseSpecWorker):
                 ),
                 token_to_kv_pool_allocator=token_to_kv_pool_allocator,
             )
+        # Prompt-lookup drafts for greedy batches (speculative/ngram_overlay.py); SGLANG_DFLASH_NGRAM=0 disables.
+        try:
+            from sglang.srt.speculative import ngram_overlay
+
+            if ngram_overlay.enabled():
+                r2t_pool = req_to_token_pool or self.model_runner.req_to_token_pool
+                r2t = r2t_pool.req_to_token
+                self._ngram = ngram_overlay.NgramOverlay(
+                    r2t.shape[0], r2t.shape[1], int(self.block_size), self.device
+                )
+        except Exception as e:  # never block serving on the overlay
+            logger.warning("DFLASH n-gram overlay disabled: %s", e)
+            self._ngram = None
 
     def init_attention_backends(self):
         with (
@@ -2414,6 +2428,8 @@ class DFlashWorkerV2(BaseSpecWorker):
 
             # Avoid copying large hidden-state buffers to CPU in overlap scheduling.
             logits_output.hidden_states = None
+            if self._ngram is not None and batch.reqs:
+                self._ngram.write_prompts(batch.reqs, batch.req_pool_indices)
 
             batch_output.next_draft_input = self._make_next_draft_input_prefill(
                 bonus_tokens=next_token_ids,
@@ -2810,6 +2826,16 @@ class DFlashWorkerV2(BaseSpecWorker):
         draft_tokens = self._draft_block_tokens_buf[:bs]
         draft_tokens[:, 0].copy_(block_ids[:, 0])
         draft_tokens[:, 1:].copy_(draft_next)
+        # Greedy batches without grammar: prompt-lookup drafts replace DFlash's where the last tokens recur
+        # (verification keeps only the target's own argmax tokens, so outputs are unchanged).
+        use_ngram = (
+            self._ngram is not None
+            and not batch.has_grammar
+            and self._selector_sample is None
+            and _is_all_greedy(batch.sampling_info)
+        )
+        if use_ngram:
+            self._ngram.propose(batch.req_pool_indices, prefix_lens, draft_tokens)
 
         # Must stay ahead of the target verify launch below.
         grammar_tree = (
@@ -2969,6 +2995,8 @@ class DFlashWorkerV2(BaseSpecWorker):
 
         if new_seq_lens is None:
             new_seq_lens = prefix_lens + commit_lens.to(prefix_lens.dtype)
+        if self._ngram is not None:
+            self._ngram.append(batch.req_pool_indices, prefix_lens, draft_tokens[:, :1], out_tokens, commit_lens)
         if on_publish is not None:
             on_publish(new_seq_lens)
 
