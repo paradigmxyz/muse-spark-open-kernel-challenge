@@ -345,6 +345,7 @@ class KVCacheConfigurator:
     memory_pool_config: Optional[MemoryPoolConfig]
     draft_parallel_layout: DraftParallelLayout | None = None
     dflash_draft_cell_size_per_token: int | None = field(init=False, default=None)
+    dflash_physical_swa: bool = field(init=False, default=False)
     draft_model_idx: Optional[int] = None
     kv_cache_dtype_str: Optional[str] = None
     extra_mamba_cache_bytes_per_req: int = 0
@@ -385,6 +386,11 @@ class KVCacheConfigurator:
         self.draft_swa_full_capacity = self.is_hybrid_swa_mtp_draft and bool(
             self.layer_info.swa_attention_layer_ids
         )
+        from sglang.srt.mem_cache.dflash_window_pool import (
+            resolve_dflash_physical_swa,
+        )
+
+        self.dflash_physical_swa = resolve_dflash_physical_swa(self)
 
     def hybrid_swa_token_capacity(
         self,
@@ -530,7 +536,7 @@ class KVCacheConfigurator:
         max_running_requests = config.max_running_requests
         full_max_total_num_tokens = None
         swa_max_total_num_tokens = None
-        if self.is_hybrid_swa:
+        if self.is_hybrid_swa or getattr(self, "dflash_physical_swa", False) is True:
             full_max_total_num_tokens = config.full_max_total_num_tokens
             swa_max_total_num_tokens = config.swa_max_total_num_tokens
 
@@ -1784,6 +1790,24 @@ class KVCacheConfigurator:
         is_dsv4_model: bool,
         req_to_token_pool: ReqToTokenPool,
     ) -> KVCache:
+        if self.is_draft_worker and getattr(self, "dflash_physical_swa", False) is True:
+            from sglang.srt.mem_cache.dflash_window_pool import DFlashWindowKVPool
+
+            return DFlashWindowKVPool(
+                size=sizes.full_max_total_num_tokens,
+                size_swa=sizes.swa_max_total_num_tokens,
+                page_size=self.pool_page_size,
+                dtype=self.kv_cache_dtype,
+                head_num=self.model_config.get_num_kv_heads(self.draft_attn_tp_size),
+                head_dim=self.model_config.head_dim,
+                v_head_dim=self.model_config.v_head_dim,
+                layer_ids=range(self.layer_info.start_layer, self.layer_info.end_layer),
+                device=self.device,
+                post_capture_active=self.post_capture_kv_active,
+                enable_memory_saver=get_exec().features.enable_memory_saver,
+                host_allocator=self.token_to_kv_pool_allocator,
+            )
+
         # MTP drafts sharing the target's sharded allocator need the same shard
         # layout with separate KV storage. Handle them before the normal pool
         # dispatch; targets and drafts without that allocator fall through.

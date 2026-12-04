@@ -296,6 +296,26 @@ class ExecKernel(msgspec.Struct):
             choices=["auto", "cutedsl", "gemv", "torch"],
         ),
     ] = "auto"
+    enable_muse_spark_prefill_projection_sharding: A[
+        bool,
+        "Shard Muse Spark BF16 pre/post expert projections across TP4/TP8 for large non-SP/DP/CP/DCP prefill batches. Uses token rows or output columns with bounded all-gather scratch.",
+    ] = False
+    enable_muse_spark_prefill_sequence_sharding: A[
+        bool,
+        "Keep Muse Spark residuals and routing token-sharded during large Hopper Marlin prefills.",
+    ] = False
+    enable_fa3_dense_kv_prefill: A[
+        bool,
+        Arg(
+            help="Gather FP8 page-one KV into bounded dense storage for large FA3 prefill batches on Hopper."
+        ),
+    ] = False
+    enable_muse_spark_fa3_fused_verify_kv: A[
+        bool,
+        Arg(
+            help="Fuse Muse Spark QK norm, RoPE, FP8 query conversion and KV stores for page-size-one DFLASH verification on Hopper FA3.",
+        ),
+    ] = False
     dsa_prefill_backend: A[
         Optional[str],
         Arg(

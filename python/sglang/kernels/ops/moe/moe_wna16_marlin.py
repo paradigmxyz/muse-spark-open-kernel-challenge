@@ -82,6 +82,8 @@ def moe_wna16_marlin_gemm(
     expert_ids_are_sorted: bool = False,
     zero_inactive_output: bool = False,
     has_inactive_prefix_count: bool = False,
+    full_k_grid_stride: bool = False,
+    fuse_gate_activation: bool = False,
 ) -> torch.Tensor:
     """Project routes, preserving inactive rows in a caller-provided output.
 
@@ -95,6 +97,11 @@ def moe_wna16_marlin_gemm(
     ``has_inactive_prefix_count`` additionally certifies that a supporting
     producer wrote an aligned int32 pair ``[padded_tokens, inactive_blocks]``
     for these tables and this block size. It is ignored outside sorted non-EP.
+    ``full_k_grid_stride`` requests a whole-K schedule for dense Hopper BF16
+    NVFP4 routes. Unsupported kernel configurations use the striped schedule.
+    ``fuse_gate_activation`` accepts paired gate/up weight halves under the
+    Hopper BF16 NVFP4 full-K configuration with FP32 split-K. The activated
+    output has ``size_n // 2`` columns and unsupported configurations error.
     """
     device = a.device
 
@@ -102,7 +109,8 @@ def moe_wna16_marlin_gemm(
     if c_or_none is not None:
         c = c_or_none
     else:
-        c = torch.zeros((size_m * top_k, size_n), dtype=a.dtype, device=device)
+        output_size_n = size_n // 2 if fuse_gate_activation else size_n
+        c = torch.zeros((size_m * top_k, output_size_n), dtype=a.dtype, device=device)
 
     # Early return for zero-size M
     if size_m == 0:
@@ -206,6 +214,8 @@ def moe_wna16_marlin_gemm(
         use_atomic_add,
         use_fp32_reduce,
         is_zp_float,
+        full_k_grid_stride,
+        fuse_gate_activation,
     )
 
     return c

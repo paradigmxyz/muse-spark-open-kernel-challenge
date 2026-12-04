@@ -58,7 +58,9 @@ template <
     const bool kHasBias,                 // has per-expert bias
     const bool kExpertIdsAreSorted,      // sorted block expert IDs
     const bool kZeroInactiveOutput,      // zero rows in inactive routing blocks
-    const bool kHasInactivePrefixCount   // producer-published padded-token/prefix pair
+    const bool kHasInactivePrefixCount,  // producer-published padded-token/prefix pair
+    const bool kFullKGridStride,
+    const bool kFuseGate
     >
 __global__ void Marlin(
     const int4* __restrict__ A,                              // fp16 input matrix of shape mxk
@@ -325,7 +327,9 @@ template <
     const bool kHasBias,                 // has per-expert bias
     const bool kExpertIdsAreSorted,      // sorted block expert IDs
     const bool kZeroInactiveOutput,      // zero rows in inactive routing blocks
-    const bool kHasInactivePrefixCount   // producer-published padded-token/prefix pair
+    const bool kHasInactivePrefixCount,  // producer-published padded-token/prefix pair
+    const bool kFullKGridStride,
+    const bool kFuseGate
     >
 __global__ void Marlin(
     const int4* __restrict__ A,  // fp16 input matrix of shape mxk
@@ -378,6 +382,11 @@ __global__ void Marlin(
   extern __shared__ int4 sh[];
   static constexpr auto w_type = host::ScalarType::from_id(w_type_id);
   static constexpr auto s_type = host::ScalarType::from_id(s_type_id);
+  static_assert(
+      !kFuseGate ||
+      (std::is_same_v<scalar_t, nv_bfloat16> && w_type == host::kFE2M1f && s_type == host::kFE4M3fn &&
+       kHasInactivePrefixCount && !kHasBias && !kZeroInactiveOutput && !m_block_size_8 &&
+       group_blocks == 1 && (thread_n_blocks == 8 || thread_n_blocks == 16)));
   if constexpr (w_type == host::kFE2M1f) {
     static_assert(s_type == host::kFE4M3fn && group_blocks == 1 || s_type == host::kFE8M0fnu && group_blocks == 2);
   } else if constexpr (std::is_same<scalar_t, nv_bfloat16>::value) {
@@ -476,6 +485,10 @@ __global__ void Marlin(
 
   int k_tiles = prob_k / 16 / thread_k_blocks;
   int n_tiles = prob_n / 16 / thread_n_blocks;
+  // On dense sorted routes, neighboring CTAs can reuse the same expert weights
+  // through L2. Give each CTA complete K slices in a grid-stride walk. Keep the
+  // striped split-K schedule when a rank lacks enough active output tiles.
+  const bool grid_stride = kFullKGridStride && parallel * n_tiles >= 2 * gridDim.x;
   int iters = div_ceil(k_tiles * n_tiles * parallel, gridDim.x);
 
   if constexpr (!has_act_order && group_blocks != -1) {
@@ -487,8 +500,8 @@ __global__ void Marlin(
     }
   }
 
-  int slice_row = (iters * blockIdx.x) % k_tiles;
-  int slice_col_par = (iters * blockIdx.x) / k_tiles;
+  int slice_row = grid_stride ? 0 : (iters * blockIdx.x) % k_tiles;
+  int slice_col_par = grid_stride ? blockIdx.x : (iters * blockIdx.x) / k_tiles;
   int slice_col = slice_col_par;
   int slice_iters;      // number of threadblock tiles in the current slice
   int slice_count = 0;  // total number of active threadblocks in the current slice
@@ -646,6 +659,12 @@ __global__ void Marlin(
   // Compute all information about the current slice which is required for
   // synchronization.
   auto init_slice = [&](bool first_init = false) {
+    if (grid_stride) {
+      slice_iters = slice_col_par < n_tiles * parallel ? k_tiles : 0;
+      slice_count = 1;
+      slice_idx = 0;
+      return;
+    }
     slice_iters = iters * (blockIdx.x + 1) - (k_tiles * slice_col_par + slice_row);
     if (slice_iters < 0 || slice_col_par >= n_tiles * parallel) slice_iters = 0;
     if (slice_iters == 0) return;
@@ -773,9 +792,16 @@ __global__ void Marlin(
                 (threadIdx.x % 32) / (16 / (m_block_size_8 ? 2 : 1));
   a_sh_rd += 2 * ((threadIdx.x / 32) / (thread_n_blocks / 4));
 
-  int b_gl_rd = b_gl_stride * (threadIdx.x / b_sh_stride_threads) + (threadIdx.x % b_sh_stride_threads) * b_thread_vecs;
-  b_gl_rd += b_sh_stride * slice_col;
-  b_gl_rd += b_gl_rd_delta_o * slice_row;
+  const int b_local = (threadIdx.x % b_sh_stride_threads) * b_thread_vecs;
+  int b_column = b_local;
+  constexpr int b_output_step = kFuseGate ? b_sh_stride / 2 : b_sh_stride;
+  if constexpr (kFuseGate) {
+    // Repack stores complete 64-column panels. Gather one half tile from each
+    // weight half into its ordinary position in the shared-memory B tile.
+    b_column = b_local % b_output_step + (b_local >= b_output_step ? b_gl_stride / 2 : 0);
+  }
+  const int b_gl_rd_base = b_gl_stride * (threadIdx.x / b_sh_stride_threads) + b_column;
+  int b_gl_rd = b_gl_rd_base + b_output_step * slice_col + b_gl_rd_delta_o * slice_row;
   auto b_sh_wr = threadIdx.x * b_thread_vecs;
   auto b_sh_rd = threadIdx.x * b_thread_vecs;
 
@@ -787,6 +813,12 @@ __global__ void Marlin(
   int slice_n_offset = act_s_col_tb_stride * slice_col;
 
   // No act_order
+  constexpr int s_output_step = kFuseGate ? s_sh_stride / 2 : s_sh_stride;
+  const int s_local = threadIdx.x % s_sh_stride;
+  int s_column = s_local;
+  if constexpr (kFuseGate) {
+    s_column = s_local % s_output_step + (s_local >= s_output_step ? s_gl_stride / 2 : 0);
+  }
   int s_gl_rd;
   if constexpr (!has_act_order) {
     if constexpr (group_blocks == -1) {
@@ -795,7 +827,7 @@ __global__ void Marlin(
       s_gl_rd = s_gl_stride * ((thread_k_blocks * slice_row) / group_blocks) + s_sh_stride * slice_col + threadIdx.x;
     } else {
       s_gl_rd = s_gl_stride * ((thread_k_blocks * slice_row) / group_blocks + threadIdx.x / s_sh_stride) +
-                s_sh_stride * slice_col + threadIdx.x % s_sh_stride;
+                s_output_step * slice_col + s_column;
     }
   }
   auto s_sh_wr = threadIdx.x;
@@ -1701,35 +1733,68 @@ __global__ void Marlin(
     }
     __syncthreads();
 
+    if constexpr (kFuseGate) {
+      // W13 has both gate and up panels in this tile. The scratch values have
+      // already passed Marlin's BF16 round and global-scale multiply.
+      // This specialization requires FP32 split-K and no atomic accumulation.
+      constexpr int half_columns = thread_n_blocks;
+      const int out_col = threadIdx.x % half_columns;
+      const int out_stride = prob_n / 16;
+      for (int row = threadIdx.x / half_columns; row < block_num_valid_tokens; row += threads / half_columns) {
+        const int4 gate = sh_red[row * c_sh_stride + out_col];
+        const int4 up = sh_red[row * c_sh_stride + out_col + half_columns];
+        int4 activated;
 #pragma unroll
-    for (int i = 0; i < div_ceil(16 * thread_m_blocks, threads / (2 * thread_n_blocks)); i++) {
-      int row = c_gl_wr / c_gl_stride;
-      if (row < block_num_valid_tokens) {
-        int64_t sorted_row = sh_block_sorted_ids[row];
-        int64_t true_idx = sorted_row * c_gl_stride + c_gl_wr % c_gl_stride;
-        scalar_t2 topk_weight_score;
-        if (mul_topk_weights) topk_weight_score = sh_block_topk_weights[row];
-        if (use_atomic_add && slice_count > 1 || mul_topk_weights) {
-          scalar_t2* C_half2 = reinterpret_cast<scalar_t2*>(&C[true_idx]);
-          scalar_t2* sh_red_half2 = reinterpret_cast<scalar_t2*>(&sh_red[c_sh_rd]);
-#pragma unroll
-          for (int a = 0; a < 4; a++) {
-            scalar_t2 res = sh_red_half2[a];
-            if (mul_topk_weights) {
-              res = __hmul2(res, topk_weight_score);
-            }
-
-            if (use_atomic_add && slice_count > 1) {
-              atomicAdd(&C_half2[a], res);
-            } else {
-              C_half2[a] = res;
-            };
-          }
-        } else {
-          C[true_idx] = sh_red[c_sh_rd];
+        for (int i = 0; i < 8; ++i) {
+          const float g = Dtype::num2float(reinterpret_cast<const scalar_t*>(&gate)[i]);
+          const float u = Dtype::num2float(reinterpret_cast<const scalar_t*>(&up)[i]);
+          float a;
+          // The standalone filtered SiLU uses --use_fast_math. Match its
+          // SM90 FP32 sequence without enabling FTZ for the GEMM reduction.
+          asm(
+              "{ .reg .f32 exponent, denom, silu;\n\t"
+              "mul.ftz.f32 exponent, %1, 0fBFB8AA3B;\n\t"
+              "ex2.approx.ftz.f32 exponent, exponent;\n\t"
+              "add.ftz.f32 denom, exponent, 0f3F800000;\n\t"
+              "div.approx.ftz.f32 silu, %1, denom;\n\t"
+              "mul.ftz.f32 %0, %2, silu; }"
+              : "=f"(a)
+              : "f"(g), "f"(u));
+          reinterpret_cast<scalar_t*>(&activated)[i] = Dtype::float2num(a);
         }
-        c_gl_wr += c_gl_wr_delta;
-        c_sh_rd += c_sh_rd_delta;
+        const int64_t sorted_row = sh_block_sorted_ids[row];
+        C[sorted_row * out_stride + slice_col * half_columns + out_col] = activated;
+      }
+    } else {
+#pragma unroll
+      for (int i = 0; i < div_ceil(16 * thread_m_blocks, threads / (2 * thread_n_blocks)); i++) {
+        int row = c_gl_wr / c_gl_stride;
+        if (row < block_num_valid_tokens) {
+          int64_t sorted_row = sh_block_sorted_ids[row];
+          int64_t true_idx = sorted_row * c_gl_stride + c_gl_wr % c_gl_stride;
+          scalar_t2 topk_weight_score;
+          if (mul_topk_weights) topk_weight_score = sh_block_topk_weights[row];
+          if (use_atomic_add && slice_count > 1 || mul_topk_weights) {
+            scalar_t2* C_half2 = reinterpret_cast<scalar_t2*>(&C[true_idx]);
+            scalar_t2* sh_red_half2 = reinterpret_cast<scalar_t2*>(&sh_red[c_sh_rd]);
+#pragma unroll
+            for (int a = 0; a < 4; a++) {
+              scalar_t2 res = sh_red_half2[a];
+              if (mul_topk_weights) {
+                res = __hmul2(res, topk_weight_score);
+              }
+              if (use_atomic_add && slice_count > 1) {
+                atomicAdd(&C_half2[a], res);
+              } else {
+                C_half2[a] = res;
+              }
+            }
+          } else {
+            C[true_idx] = sh_red[c_sh_rd];
+          }
+          c_gl_wr += c_gl_wr_delta;
+          c_sh_rd += c_sh_rd_delta;
+        }
       }
     }
     __syncthreads();
@@ -1927,21 +1992,30 @@ __global__ void Marlin(
         // only the last block in a slice actually writes the result
         write_result(last);
       int old_slice_row = slice_row;
+      int old_par_id = par_id;
       slice_row = 0;
-      slice_col_par++;
-      slice_col++;
+      if (grid_stride) {
+        slice_col_par += gridDim.x;
+        slice_col = slice_col_par % n_tiles;
+        par_id = slice_col_par / n_tiles;
+        if (par_id != old_par_id) update_next_moe_block_data();
+      } else {
+        slice_col_par++;
+        slice_col++;
+      }
       is_first_matmul_in_slice = true;
       init_slice();
 
       // Should we load A matrix in next slice?
-      // `slice_col == 0`: when move to a new moe block
+      // Moving to a new MoE block invalidates all cached A rows.
       // `old_slice_row > 0`:
       //    when the last slice is not starting from k_index == 0
       //    (only happen when it is the first slice of a threadblock)
       // `prob_k > thread_k_blocks * 16 * stages * max_num_stage_groups`:
       //    when the required shared memory size is larger than
       //    the remaining shared memory
-      if (slice_col == 0 || old_slice_row || prob_k > thread_k_blocks * 16 * stages * max_num_stage_groups) {
+      if ((grid_stride ? par_id != old_par_id : slice_col == 0) || old_slice_row ||
+          prob_k > thread_k_blocks * 16 * stages * max_num_stage_groups) {
         should_load_a = true;
       } else {
         should_load_a = false;
@@ -1949,13 +2023,19 @@ __global__ void Marlin(
 
       if (slice_iters) {
         a_gl_rd_col = (threadIdx.x % a_gl_rd_delta_o);
-#pragma unroll
-        for (int i = 0; i < b_sh_wr_iters; i++)
-          B_ptr[i] += b_sh_stride - b_gl_rd_delta_o * k_tiles;
-        if (slice_col == 0) {
+        if (grid_stride || kFuseGate) {
 #pragma unroll
           for (int i = 0; i < b_sh_wr_iters; i++)
-            B_ptr[i] -= b_gl_stride;
+            B_ptr[i] = B + b_gl_rd_delta_i * i + b_gl_rd_base + b_output_step * slice_col;
+        } else {
+#pragma unroll
+          for (int i = 0; i < b_sh_wr_iters; i++)
+            B_ptr[i] += b_sh_stride - b_gl_rd_delta_o * k_tiles;
+          if (slice_col == 0) {
+#pragma unroll
+            for (int i = 0; i < b_sh_wr_iters; i++)
+              B_ptr[i] -= b_gl_stride;
+          }
         }
 
         bias_gl_rd = (thread_n_blocks * 16 / 8) * slice_col + threadIdx.x;
@@ -1976,7 +2056,7 @@ __global__ void Marlin(
                 zp_gl_stride * ((thread_k_blocks * slice_row) / group_blocks) + zp_sh_stride * slice_col + threadIdx.x;
           } else {
             s_gl_rd = s_gl_stride * ((thread_k_blocks * slice_row) / group_blocks + threadIdx.x / s_sh_stride) +
-                      s_sh_stride * slice_col + threadIdx.x % s_sh_stride;
+                      s_output_step * slice_col + s_column;
             zp_gl_rd = zp_gl_stride * ((thread_k_blocks * slice_row) / group_blocks + threadIdx.x / zp_sh_stride) +
                        zp_sh_stride * slice_col + threadIdx.x % zp_sh_stride;
           }

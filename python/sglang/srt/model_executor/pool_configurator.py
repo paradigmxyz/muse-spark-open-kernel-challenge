@@ -90,6 +90,8 @@ class MemoryPoolConfig:
     # Unified pool only: the profiled byte budget the buffer is sized from,
     # instead of re-summing token counts; None when a user token cap is the budget.
     unified_total_bytes: Optional[int] = None
+    # Resolved placement, passed to the draft with the target pool capacities.
+    dflash_physical_swa: bool = False
 
     def __post_init__(self):
         if self.max_total_num_tokens <= 0:
@@ -759,6 +761,12 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
                 )
 
         self._draft_cell_size = _dflash_draft_cell_size(kvc)
+        self._dflash_physical_swa = getattr(kvc, "dflash_physical_swa", False) is True
+        self._draft_swa_cell_size = (
+            self._draft_cell_size if self._dflash_physical_swa else 0
+        )
+        if self._draft_swa_cell_size:
+            self._draft_cell_size = 0
         self._fused_full_entry = kvc.fused_entry_bytes("full")
         self._fused_swa_entry = kvc.fused_entry_bytes("swa")
         if self._fused_full_entry is not None or self._fused_swa_entry is not None:
@@ -781,7 +789,10 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
     def _swa_cell_bytes(self) -> int:
         if self._fused_swa_entry is not None:
             return self._fused_swa_entry
-        return self._swa_per_token * (self._swa_layers_num + self._draft_swa_layers_num)
+        return (
+            self._swa_per_token * (self._swa_layers_num + self._draft_swa_layers_num)
+            + self._draft_swa_cell_size
+        )
 
     def _recompute_cell_size(self) -> None:
         # Bytes per token of max_total_num_tokens: full_tokens when hybrid, else
@@ -897,6 +908,7 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
             max_total_num_tokens=full_tokens,
             full_max_total_num_tokens=full_tokens,
             swa_max_total_num_tokens=swa_tokens,
+            dflash_physical_swa=self._dflash_physical_swa,
             unified_memory_pool_bytes=(
                 self._unified_pool_bytes(full_tokens, swa_tokens)
                 if self._enable_unified_memory

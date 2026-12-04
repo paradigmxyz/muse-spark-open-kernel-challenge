@@ -346,8 +346,8 @@ class BaseSpecWorker(ABC):
     def _wait_for_fused_hicache_load(self, batch) -> None:
         if (
             self.hicache_draft_plan.mode == HiCacheDraftMode.FUSED
-            and batch.hicache_consumer_index >= 0
-        ):
+            or getattr(self.primary_draft_kv_pool, "dflash_physical_swa", False)
+        ) and batch.hicache_consumer_index >= 0:
             counter = self.target_worker.hicache_layer_transfer_counter
             # A draft's layer ids do not identify target transfer events. Wait
             # before dispatch so CUDA graph replay observes this dependency too.

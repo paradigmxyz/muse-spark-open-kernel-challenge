@@ -71,4 +71,13 @@ register_kernel(
     )
 )
 
+register_kernel(
+    KernelSpec(
+        op="speculative.sparse_chain_speculative_sampling",
+        backend=KernelBackend.TRITON,
+        target="sglang.kernels.ops.speculative.sparse_reject_sampling:sparse_chain_speculative_sampling",
+        capabilities=CUDA_ONLY,
+    )
+)
+
 __all__ = []
