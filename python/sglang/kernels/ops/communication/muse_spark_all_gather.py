@@ -33,6 +33,15 @@ if TYPE_CHECKING:
 SMALL_PROJECTION_MAX_TOKENS = 8
 MAX_TOKENS = 512
 _VEC = 8
+# Archs that column-split the 4096/8192-wide replicated projections at every
+# M up to MAX_TOKENS. Hopper (SM90) has NVLink multicast like SM103, and the
+# gather kernel's multimem stores are SM90+; elsewhere only M <= 8 is split.
+_COLUMN_SPLIT_CAPABILITIES = ((9, 0), (10, 3))
+
+
+def column_split_projection_supported(device=None) -> bool:
+    """Whether this GPU column-splits replicated projections past M = 8."""
+    return torch.cuda.get_device_capability(device) in _COLUMN_SPLIT_CAPABILITIES
 
 
 @cache_once
@@ -72,7 +81,7 @@ def gemm_ag_supported(
             or (
                 comm.world_size in (4, 8)
                 and n in (4096, 8192)
-                and torch.cuda.get_device_capability(x.device) == (10, 3)
+                and column_split_projection_supported(x.device)
             )
         )
         and weight.shape[1] == k
