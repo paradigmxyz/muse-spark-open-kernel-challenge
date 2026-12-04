@@ -525,6 +525,11 @@ class MuseSpark1xFp4Experts(nn.Module):
         post_expert_norm: Optional[nn.Module],
         pre_expert_norm: Optional[nn.Module] = None,
     ) -> torch.Tensor:
+        if getattr(self, "_native_experts_ready", False):
+            from .native_serving.experts import run
+
+            return run(self, hidden_states, topk_scores, topk_ids,
+                       post_expert_norm, pre_expert_norm)
         if post_expert_norm is None:
             raise ValueError(
                 "The NVFP4 Marlin fallback requires moe_use_post_expert_norm=True. "

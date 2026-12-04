@@ -119,6 +119,9 @@ __global__ void __launch_bounds__(kNumThreads)
   BF16Vec pre_w_pf[kPreSlots];
 
   PDLWaitPrimary<kUsePDL>();
+  // The router-producing attention boundary is followed by the local pooler.
+  // Its secondary may stage independent W, then waits before reading out.
+  if constexpr (kHasRouter) PDLTriggerSecondary<kUsePDL>();
 
   float sum_sq = 0.0f;
 #pragma unroll
@@ -268,7 +271,7 @@ __global__ void __launch_bounds__(kNumThreads)
     }
   }
 
-  PDLTriggerSecondary<kUsePDL>();
+  if constexpr (!kHasRouter) PDLTriggerSecondary<kUsePDL>();
 }
 
 // Multi-CTA path partitions each row and exchanges FP32 partials through DSM.
