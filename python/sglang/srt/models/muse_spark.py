@@ -106,6 +106,33 @@ logger = logging.getLogger(__name__)
 
 # FusedMoE shard ids that expert weight loaders expect per checkpoint projection.
 _EXPERT_SHARD_IDS = {"gate_proj": "w1", "up_proj": "w3", "down_proj": "w2"}
+# From this many tokens on, the TP ranks split the replicated pre/post expert
+# projections by rows and all-gather the result: the saved GEMM work outweighs
+# the extra all-gather once the batch is prefill sized.
+_SPLIT_PROJECTION_MIN_TOKENS = 2048
+
+
+def _row_split_gemm(x: torch.Tensor, weight: torch.Tensor, tp_group) -> torch.Tensor:
+    """``x @ weight.T`` with each TP rank computing 1/world of the rows."""
+    num_tokens = x.shape[0]
+    world = tp_group.world_size
+    pad = -num_tokens % world
+    if pad:
+        x = F.pad(x, (0, 0, 0, pad))
+    local = x.tensor_split(world)[tp_group.rank_in_group]
+    local = bf16_gemm_dispatch(local, weight, None)
+    return layernorm_sp.sp_exit_gather(local, num_tokens)
+
+
+def _reduce_scatter_rows(x: torch.Tensor, tp_group) -> torch.Tensor:
+    """Sum ``x`` over the TP ranks, keeping this rank's 1/world of the rows."""
+    world = tp_group.world_size
+    pad = -x.shape[0] % world
+    if pad:
+        x = F.pad(x, (0, 0, 0, pad))
+    out = x.new_empty((x.shape[0] // world, x.shape[1]))
+    tp_group.reduce_scatter_tensor(out, x.contiguous())
+    return out
 
 
 class MuseSpark1xLogitsProcessor(OSSLogitsProcessor):
@@ -705,12 +732,38 @@ class MuseSpark1xMoE(nn.Module):
                 )
                 ar_workspace.fallback_logged = True
             ar_workspace = None
+        split_projections = self._splits_projections(
+            hidden_states.shape[0], ar_workspace
+        )
         output = self._forward_experts(
             hidden_states,
             router_input,
             ar_workspace=ar_workspace,
+            split_projections=split_projections,
         )
+        if split_projections:
+            return self._reduce_and_unpool_split(output)
         return self._reduce_and_unpool(output, already_reduced=ar_workspace is not None)
+
+    def _splits_projections(self, num_tokens: int, ar_workspace) -> bool:
+        """Whether the TP ranks split the pre/post expert projections by rows. Every
+        rank holds the same tokens, so all ranks take the same branch."""
+        return (
+            self.pre_expert_proj is not None
+            and not _is_cpu
+            and self.tp_size > 1
+            and self.moe_tp_size == 1
+            and ar_workspace is None
+            and num_tokens >= _SPLIT_PROJECTION_MIN_TOKENS
+            and not get_forward().sp_active
+        )
+
+    def _reduce_and_unpool_split(self, output: torch.Tensor) -> torch.Tensor:
+        # Reduce-scatter replaces the all-reduce, so each rank unpools only its rows.
+        num_tokens = output.shape[0]
+        local = _reduce_scatter_rows(output, get_parallel().tp_group)
+        local = bf16_gemm_dispatch(local, self.post_expert_proj.weight, None)
+        return layernorm_sp.sp_exit_gather(local, num_tokens)
 
     def _reduce_and_unpool(
         self, output: torch.Tensor, *, already_reduced: bool = False
@@ -774,6 +827,7 @@ class MuseSpark1xMoE(nn.Module):
         router_input: Optional[torch.Tensor] = None,
         *,
         ar_workspace=None,
+        split_projections: bool = False,
     ) -> torch.Tensor:
         if hidden_states.shape[0] == 0:
             return hidden_states.new_zeros((0, self.expert_hidden_size))
@@ -796,6 +850,19 @@ class MuseSpark1xMoE(nn.Module):
             and not getattr(self.experts, "use_marlin", False)
         )
         prepared_input = None
+        # Marlin consumes local expert ids; the router can emit them directly,
+        # unless the experts capturer needs the global ids.
+        topk_ids_are_local = (
+            self.nvfp4_checkpoint
+            and not sp_active
+            and getattr(self.experts, "use_marlin", False)
+            and self.experts._expert_map is not None
+            and get_global_experts_capturer() is None
+        )
+        routing_op = self._routing_op()
+        routing_op.set_local_expert_mapping(
+            self.experts._expert_map if topk_ids_are_local else None
+        )
         use_side_stream = not _is_cpu and torch.cuda.is_available()
         main_stream = torch.cuda.current_stream() if use_side_stream else None
         side_stream = self._side_stream() if use_side_stream else None
@@ -808,7 +875,11 @@ class MuseSpark1xMoE(nn.Module):
             expert_input, _ = self.pre_expert_proj(hidden_states)
         else:
             comm = get_parallel().tp_group.ca_comm if self.tp_size > 1 else None
-            if (
+            if split_projections:
+                expert_input = _row_split_gemm(
+                    hidden_states, self.pre_expert_proj.weight, get_parallel().tp_group
+                )
+            elif (
                 self.tp_size in (4, 8)
                 and not sp_active
                 and torch.cuda.get_device_capability(hidden_states.device) == (10, 3)
@@ -833,7 +904,7 @@ class MuseSpark1xMoE(nn.Module):
                 if use_split2
                 else self.gate(router_input)
             )
-            topk_scores, topk_ids, packed_topk_ids = self._routing_op()(
+            topk_scores, topk_ids, packed_topk_ids = routing_op(
                 None, router_logits, self.top_k, True, want_packed=True
             )
         if use_side_stream:
@@ -871,6 +942,7 @@ class MuseSpark1xMoE(nn.Module):
                 prepared_input=prepared_input,
                 packed_topk_ids=packed_topk_ids,
                 ar_workspace=ar_workspace,
+                topk_ids_are_local=topk_ids_are_local,
             )
         else:
             if self.pre_expert_norm is not None:
