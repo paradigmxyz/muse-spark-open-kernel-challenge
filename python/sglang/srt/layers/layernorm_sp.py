@@ -73,16 +73,27 @@ def layernorm_sp_enabled() -> bool:
     return get_flags().sp.enabled
 
 
-def runs_sp(forward_mode) -> bool:
-    """Whether this forward runs SP: an enabled model, prefill only.
+def set_sp_min_tokens(min_tokens: int) -> None:
+    """Keep prefills shorter than ``min_tokens`` on the replicated path."""
+    get_flags().sp.min_tokens = min_tokens
+
+
+def runs_sp(forward_mode, *, num_tokens: int | None = None) -> bool:
+    """Whether this forward runs SP: an enabled model, prefill of at least
+    ``flags.sp.min_tokens`` tokens when ``num_tokens`` is given.
 
     Code outside the CUDA-graph-captured region must use this and not
     ``get_forward().sp_active``: Python writes made inside that region do not
-    re-execute on graph replay, so the flag is stale there.
+    re-execute on graph replay, so the flag is stale there. ``num_tokens`` is the
+    forward's full token count; under the breakable prefill graph both the
+    captured body and the eager tail see the padded bucket. The full backend's
+    tail sees the raw count, so a nonzero ``min_tokens`` is unsupported there.
     """
     from sglang.srt.model_executor.forward_batch_info import ForwardMode
 
-    return layernorm_sp_enabled() and forward_mode == ForwardMode.EXTEND
+    if not layernorm_sp_enabled() or forward_mode != ForwardMode.EXTEND:
+        return False
+    return num_tokens is None or num_tokens >= get_flags().sp.min_tokens
 
 
 class _SPForwardState:
@@ -128,19 +139,51 @@ def sp_entry_scatter(hidden_states: torch.Tensor) -> torch.Tensor:
     return hidden_states.tensor_split(tp_size)[tp_group.rank_in_group].contiguous()
 
 
-def sp_exit_gather(hidden_states: torch.Tensor, num_tokens: int) -> torch.Tensor:
-    """g: all-gather the per-rank shards back to the full sequence along dim 0,
-    then narrow to ``num_tokens`` (dropping the entry-scatter padding)."""
+def sp_all_gather(hidden_states: torch.Tensor) -> torch.Tensor:
+    """g: all-gather the per-rank shards to the padded ``[M_pad, ...]`` sequence."""
     tp_group = get_parallel().tp_group
     tp_size = tp_group.world_size
     if tp_size == 1:
-        return hidden_states[:num_tokens]
+        return hidden_states
     hidden_states = hidden_states.contiguous()
     output = hidden_states.new_empty(
         (hidden_states.shape[0] * tp_size, *hidden_states.shape[1:])
     )
     tp_group.all_gather_into_tensor(output, hidden_states)
-    return output[:num_tokens]
+    return output
+
+
+def sp_reduce_scatter(partial: torch.Tensor) -> torch.Tensor:
+    """g-bar: sum this rank's ``[M_pad, ...]`` addend across the TP group and
+    keep this rank's ``[M_pad/tp, ...]`` shard."""
+    tp_group = get_parallel().tp_group
+    tp_size = tp_group.world_size
+    if tp_size == 1:
+        return partial
+    output = partial.new_empty((partial.shape[0] // tp_size, *partial.shape[1:]))
+    tp_group.reduce_scatter_tensor(output, partial.contiguous())
+    return output
+
+
+def sp_all_gather_topk(
+    *, topk_weights: torch.Tensor, topk_ids: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """All-gather FP32 top-k weights and int32 ids as one int32 collective."""
+    top_k = topk_ids.shape[1]
+    packed = torch.cat(
+        (topk_weights.float().view(torch.int32), topk_ids.to(torch.int32)), dim=1
+    )
+    gathered = sp_all_gather(packed)
+    return (
+        gathered[:, :top_k].contiguous().view(torch.float32),
+        gathered[:, top_k:].contiguous(),
+    )
+
+
+def sp_exit_gather(hidden_states: torch.Tensor, num_tokens: int) -> torch.Tensor:
+    """g: all-gather the per-rank shards back to the full sequence along dim 0,
+    then narrow to ``num_tokens`` (dropping the entry-scatter padding)."""
+    return sp_all_gather(hidden_states)[:num_tokens]
 
 
 def maybe_exit_gather(
@@ -156,7 +199,7 @@ def maybe_exit_gather(
     and the predicate from ``runs_sp``, so this stays correct on CUDA graph
     replay, where the writes made inside the captured region do not re-execute.
     """
-    if not runs_sp(forward_mode) or input_ids is None:
+    if input_ids is None or not runs_sp(forward_mode, num_tokens=input_ids.shape[0]):
         return hidden_states, hidden_states_before_norm
     num_tokens = input_ids.shape[0]
     hidden_states = sp_exit_gather(hidden_states, num_tokens=num_tokens)
@@ -187,10 +230,13 @@ except Exception:
 def sp_fused_matmul_eligible(linear) -> bool:
     """Whether the selected fused matmul+collective path applies.
 
-    Muse Spark selects CUTLASS; other models keep the Torch symmetric-memory
-    path. Both require an unquantized, bias-free bf16/fp16 linear. The decision
+    Muse Spark selects CUTLASS on SM100 and the TP group's plain collectives
+    elsewhere; other models keep the Torch symmetric-memory path. Both fused
+    paths require an unquantized, bias-free bf16/fp16 linear. The decision
     depends only on static layer properties and is identical across TP ranks.
     """
+    if getattr(linear, "_sp_use_nccl", False):
+        return False
     if (
         not (_HAS_TORCH_SYMM_MEM_FUSED or getattr(linear, "_sp_use_cutlass", False))
         or linear.bias is not None
