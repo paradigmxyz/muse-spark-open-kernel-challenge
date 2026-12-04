@@ -1567,6 +1567,10 @@ class Envs:
     SGLANG_OPT_FUSED_KDA_VERIFY = EnvBool(False)
     # A/B: keep the DFLASH draft greedy head eager (not folded in-graph).
     SGLANG_DFLASH_EAGER_DRAFT_SAMPLER = EnvBool(False)
+    # Experimental: on all-greedy DFLASH steps, extend a draft row with the tokens
+    # that followed the last earlier occurrence of its trailing n-gram in the same
+    # request, when they agree with the row's head (dflash_prompt_lookup.py).
+    SGLANG_DFLASH_PROMPT_LOOKUP = EnvBool(False)
     SGLANG_ENABLE_LILICORR_SAMPLING = EnvBool(False)
     SGLANG_LILICORR_REQUIRE_SAMPLING = EnvBool(False)
     SGLANG_RAGGED_VERIFY_MODE = EnvStr("static")
@@ -1579,7 +1583,9 @@ class Envs:
     # it under live traffic isolates where ranks actually diverge. Comma
     # separated presets ("all", "rng", "init", "off"), or SpecTpSyncSite slugs
     # and numbers, each negatable with a leading "-": "all,-dspark-plan,-dspark-draft".
-    SGLANG_SPEC_TP_SYNC = EnvStr("all")
+    # The DFLASH greedy accept is left out: every rank takes the same argmax of
+    # the same TP-gathered target logits. "all" turns its broadcast back on.
+    SGLANG_SPEC_TP_SYNC = EnvStr("all,-dflash-accept-greedy")
     # Kill-switch for the draft-extend cuda graph. Draft extend then always runs
     # eager. Escape hatch for setups where the capture's memory pool costs more
     # than the graph saves (e.g. DeepEP MoE workspace captured at full dispatch

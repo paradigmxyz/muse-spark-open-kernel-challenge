@@ -53,6 +53,28 @@ _MARLIN_SHAPE_ALIGNMENT = 64
 _MARLIN_BLOCK_SIZE_M_CANDIDATES = (8, 16, 32, 48, 64)
 
 
+def _marlin_block_size_m(
+    num_tokens: int,
+    topk: int,
+    num_local_experts: int,
+    global_num_experts: int,
+    is_ep: bool,
+) -> int:
+    """Pick the Marlin MoE row tile from shapes only (it is fixed per CUDA graph).
+
+    Under expert parallelism only routes to this rank's experts reach the GEMM,
+    so a local expert expects ``num_tokens * topk / global_num_experts`` rows;
+    the tile keeps 4x headroom over that for routing skew.
+    """
+    for block_size_m in _MARLIN_BLOCK_SIZE_M_CANDIDATES:
+        if is_ep:
+            if num_tokens * topk / global_num_experts / block_size_m <= 0.25:
+                break
+        elif num_tokens * topk / num_local_experts / block_size_m < 0.9:
+            break
+    return block_size_m
+
+
 def _resolve_moe_runner_backend():
     backend = get_moe_runner_backend()
     if not backend.is_auto():
@@ -407,9 +429,13 @@ class MuseSpark1xFp4Experts(nn.Module):
         local_topk_ids = local_topk_ids.contiguous()
         topk_weights = topk_scores.to(torch.float32).contiguous()
 
-        for block_size_m in _MARLIN_BLOCK_SIZE_M_CANDIDATES:
-            if num_tokens * topk / self.num_local_experts / block_size_m < 0.9:
-                break
+        block_size_m = _marlin_block_size_m(
+            num_tokens,
+            topk,
+            self.num_local_experts,
+            self.global_num_experts,
+            is_ep=expert_map is not None,
+        )
 
         if num_tokens == 1 and topk <= 32 and expert_map is None:
             from sglang.kernels.ops.moe.moe_align_single_token import (
