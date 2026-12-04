@@ -547,7 +547,7 @@ class MuseSpark1xMoE(nn.Module):
             self.pre_expert_proj is not None
             and self.tp_size in (4, 8)
             and torch.cuda.is_available()
-            and torch.cuda.get_device_capability() == (10, 3)
+            and torch.cuda.get_device_capability() in ((9, 0), (10, 3))
         ):
             ca_comm = get_parallel().tp_group.ca_comm
             reserve_projection_workspace(
@@ -729,7 +729,7 @@ class MuseSpark1xMoE(nn.Module):
                 return output
             comm = get_parallel().tp_group.ca_comm if self.tp_size > 1 else None
             if not getattr(get_forward(), "sp_active", False) and gemm_ag_supported(
-                comm, output, self.post_expert_proj.weight
+                comm, output, self.post_expert_proj.weight, allow_hopper=True
             ):
                 # Returns this rank's [M, H / world] slice; the FFN boundary gathers it.
                 if self._defers_unpool_gather(comm, output.shape[0]):
@@ -797,6 +797,14 @@ class MuseSpark1xMoE(nn.Module):
         )
         prepared_input = None
         use_side_stream = not _is_cpu and torch.cuda.is_available()
+        prepare_marlin_early = (
+            use_side_stream
+            and self.nvfp4_checkpoint
+            and getattr(self.experts, "use_marlin", False)
+            and not sp_active
+            and hidden_states.shape[0] <= 256
+        )
+        prepared_marlin_routes = None
         main_stream = torch.cuda.current_stream() if use_side_stream else None
         side_stream = self._side_stream() if use_side_stream else None
         if use_side_stream:
@@ -811,8 +819,10 @@ class MuseSpark1xMoE(nn.Module):
             if (
                 self.tp_size in (4, 8)
                 and not sp_active
-                and torch.cuda.get_device_capability(hidden_states.device) == (10, 3)
-                and gemm_ag_supported(comm, hidden_states, self.pre_expert_proj.weight)
+                and torch.cuda.get_device_capability(hidden_states.device) in ((9, 0), (10, 3))
+                and gemm_ag_supported(
+                    comm, hidden_states, self.pre_expert_proj.weight, allow_hopper=True
+                )
             ):
                 expert_input = gemm_ag(comm, hidden_states, self.pre_expert_proj.weight)
             else:
@@ -823,6 +833,8 @@ class MuseSpark1xMoE(nn.Module):
             prepared_input = self.experts.prepare_input(
                 expert_input, self.pre_expert_norm
             )
+        if prepare_marlin_early and self.pre_expert_norm is not None:
+            expert_input = self.pre_expert_norm(expert_input)
         with (
             torch.cuda.stream(side_stream)
             if use_side_stream
@@ -836,6 +848,10 @@ class MuseSpark1xMoE(nn.Module):
             topk_scores, topk_ids, packed_topk_ids = self._routing_op()(
                 None, router_logits, self.top_k, True, want_packed=True
             )
+            if prepare_marlin_early:
+                prepared_marlin_routes = self.experts.prepare_marlin_routes(
+                    topk_ids, hidden_states.shape[0]
+                )
         if use_side_stream:
             main_stream.wait_stream(side_stream)
         if use_side_stream and not torch.cuda.is_current_stream_capturing():
@@ -846,6 +862,9 @@ class MuseSpark1xMoE(nn.Module):
             )
             for tensor in cross_stream_tensors:
                 if tensor is not None:
+                    tensor.record_stream(main_stream)
+            if prepared_marlin_routes is not None:
+                for tensor in prepared_marlin_routes[:4]:
                     tensor.record_stream(main_stream)
 
         if (capturer := get_global_experts_capturer()) is not None:
@@ -867,8 +886,9 @@ class MuseSpark1xMoE(nn.Module):
                 topk_scores,
                 topk_ids,
                 self.experts.post_expert_norm,
-                pre_expert_norm=self.pre_expert_norm,
+                pre_expert_norm=None if prepare_marlin_early else self.pre_expert_norm,
                 prepared_input=prepared_input,
+                prepared_marlin_routes=prepared_marlin_routes,
                 packed_topk_ids=packed_topk_ids,
                 ar_workspace=ar_workspace,
             )
