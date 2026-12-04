@@ -1433,14 +1433,20 @@ class FlashAttentionBackend(AttentionBackend):
                 descale_shape = (logical_batch_size, kv_head_num)
                 k_descale = layer.k_scale.expand(descale_shape)
                 v_descale = layer.v_scale.expand(descale_shape)
-            q = q.to(self.kv_cache_dtype)
+            if q.dtype != self.kv_cache_dtype:
+                q = q.to(self.kv_cache_dtype)
             q_rope = q_rope.to(self.kv_cache_dtype) if q_rope is not None else None
             k_rope = k_rope.to(self.kv_cache_dtype) if k_rope is not None else None
         return q, q_rope, k_rope, k_descale, v_descale
 
-    def get_fused_kv_write_buffers(self, layer, forward_batch):
+    def get_fused_kv_write_buffers(
+        self,
+        layer,
+        forward_batch,
+        allowed_dtypes=(torch.bfloat16,),
+    ):
         if (
-            self.kv_cache_dtype != torch.bfloat16
+            self.kv_cache_dtype not in allowed_dtypes
             or self.use_mla
             or layer.is_cross_attention
             or self.kv_index_translator.is_translating

@@ -21,6 +21,12 @@ from sglang.srt.utils import is_cpu
 
 _is_cpu = is_cpu()
 
+if not _is_cpu:
+    from sglang.kernels.ops.layernorm.norm import (
+        _is_supported_rmsnorm_hidden_size,
+        rmsnorm,
+    )
+
 
 class GainCenterType(enum.Enum):
     ONE = "one"
@@ -114,6 +120,23 @@ class MuseSpark1xRMSNorm(nn.Module):
                 else torch.ops.sgl_kernel.rmsnorm_cpu(x_2d, weight, self.eps)
             )
             return output.reshape(x.shape)
+        if (
+            not _is_cpu
+            and x.is_cuda
+            and x.dtype in (torch.bfloat16, torch.float16)
+            and weight is not None
+            and weight.is_cuda
+            and weight.dtype == x.dtype
+            and x.is_contiguous()
+            and weight.is_contiguous()
+            and x.data_ptr() % 16 == 0
+            and weight.data_ptr() % 16 == 0
+            and _is_supported_rmsnorm_hidden_size(self.hidden_size)
+        ):
+            x_2d = x.reshape(-1, self.hidden_size)
+            out = torch.empty_like(x_2d)
+            rmsnorm(x_2d, weight, out=out, eps=self.eps)
+            return out.reshape(x.shape)
         return F.rms_norm(x, (self.hidden_size,), weight, self.eps).to(dtype)
 
 

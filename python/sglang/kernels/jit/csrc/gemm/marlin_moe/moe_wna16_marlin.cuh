@@ -390,8 +390,10 @@ bool is_valid_config(
   _GET_IF(W_TYPE, 4, N_BLOCKS, K_BLOCKS, false, 1, NUM_THREADS, false)
 
 #define NVFP4_GET_IF(W_TYPE)            \
+  NVFP4_GET_IF_M1(W_TYPE, 16, 4, 256)   \
   NVFP4_GET_IF_M1(W_TYPE, 8, 8, 256)    \
   NVFP4_GET_IF_M1(W_TYPE, 8, 4, 128)    \
+  NVFP4_GET_IF_M1(W_TYPE, 4, 8, 128)    \
   NVFP4_GET_IF_M234(W_TYPE, 16, 4, 256) \
   NVFP4_GET_IF_M234(W_TYPE, 8, 4, 128)
 
@@ -515,6 +517,39 @@ exec_config_t determine_exec_config(
     if (q_type == host::kFE2M1f && group_size == 32 && prob_m == 1 && prob_n == 640 && prob_k == 5120 && top_k == 6 &&
         thread_m_blocks == 1 && m_block_size_8 && !has_act_order && !has_zp) {
       return exec_config_t{2, thread_config_t{128, 64, 128}};
+    }
+    if (q_type == host::kFE2M1f && group_size == 16 && !has_act_order && !has_zp) {
+      const int total_routes = prob_m * top_k;
+      auto valid_bps = [&](const thread_config_t& cfg, int bps) {
+        const int smem_budget = bps > 1 ? (max_shared_mem / bps - kSharedMemoryLaunchReserve) : max_shared_mem;
+        return smem_budget > 0 && is_valid_config(
+                                      cfg,
+                                      m_block_size_8,
+                                      thread_m_blocks,
+                                      prob_m,
+                                      prob_n,
+                                      prob_k,
+                                      num_bits,
+                                      group_size,
+                                      has_act_order,
+                                      is_k_full,
+                                      has_zp,
+                                      is_zp_float,
+                                      smem_budget);
+      };
+      if (thread_m_blocks == 1 && m_block_size_8) {
+        // Tiny batches: narrower N=64 increases active SMs & reduces K-split lock contention.
+        if (total_routes <= 16 && valid_bps(thread_config_t{128, 64, 128}, 3)) {
+          return exec_config_t{3, thread_config_t{128, 64, 128}};
+        }
+        // Medium batches: N=256 doubles A-tile reuse without excessive persistent CTAs.
+        if (total_routes >= 256 && valid_bps(thread_config_t{64, 256, 256}, 2)) {
+          return exec_config_t{2, thread_config_t{64, 256, 256}};
+        }
+      } else if (thread_m_blocks > 1 && valid_bps(thread_config_t{64, 256, 256}, 1)) {
+        // Large batches (bs_m >= 32): 1 block/SM avoids register spilling on 2x256 tiles.
+        return exec_config_t{1, thread_config_t{64, 256, 256}};
+      }
     }
   }
 #endif
