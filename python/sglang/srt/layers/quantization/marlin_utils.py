@@ -274,6 +274,42 @@ def marlin_make_workspace(
     )
 
 
+_SHARED_MARLIN_WORKSPACES: dict[tuple[int, int], torch.Tensor] = {}
+
+
+def marlin_get_shared_workspace(
+    device: torch.device, max_blocks_per_sm: int = 1
+) -> torch.Tensor:
+    """Return a process-wide Marlin lock buffer, allocated once per device.
+
+    Marlin hands every lock back at zero. On the barrier path the last slice
+    calls ``barrier_release(..., reset=True)``, which stores 0; on the atomic
+    path the leading block seeds ``1 - slice_count`` and the remaining
+    ``slice_count - 1`` blocks each add one, landing back on 0. A lock buffer
+    is therefore reusable as it stands, which is why every non-MoE Marlin call
+    site already allocates one at load time and keeps it on the layer.
+
+    The MoE call sites instead build a fresh buffer on every expert GEMM, which
+    costs an allocation and a device-side memset per MoE layer per forward
+    step. Sharing one buffer removes both.
+
+    A buffer created while a CUDA graph is capturing would belong to the
+    private memory pool of that graph, so during capture fall back to a
+    per-call buffer rather than caching one.
+    """
+    index = device.index if device.index is not None else torch.cuda.current_device()
+    key = (index, max_blocks_per_sm)
+    workspace = _SHARED_MARLIN_WORKSPACES.get(key)
+    if workspace is not None:
+        return workspace
+    workspace = marlin_make_workspace(device, max_blocks_per_sm)
+    capturing = getattr(torch.cuda, "is_current_stream_capturing", None)
+    if capturing is not None and capturing():
+        return workspace
+    _SHARED_MARLIN_WORKSPACES[key] = workspace
+    return workspace
+
+
 def marlin_is_k_full(act_order: bool, is_row_parallel: bool) -> bool:
     return (not act_order) or (act_order and not is_row_parallel)
 

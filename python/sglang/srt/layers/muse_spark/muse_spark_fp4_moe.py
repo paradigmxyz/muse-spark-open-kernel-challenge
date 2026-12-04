@@ -392,7 +392,9 @@ class MuseSpark1xFp4Experts(nn.Module):
         from sglang.srt.layers.moe.token_dispatcher.standard import (
             _map_topk_ids_to_local_experts,
         )
-        from sglang.srt.layers.quantization.marlin_utils import marlin_make_workspace
+        from sglang.srt.layers.quantization.marlin_utils import (
+            marlin_get_shared_workspace,
+        )
 
         hidden_states = hidden_states.contiguous()
         num_tokens, size_k = hidden_states.shape
@@ -422,11 +424,15 @@ class MuseSpark1xFp4Experts(nn.Module):
                 )
             )
         else:
-            align_num_experts = (
-                self.global_num_experts
-                if expert_map is not None
-                else self.num_local_experts
-            )
+            # local_topk_ids already holds *local* expert ids: the
+            # mapping above sends every route this rank does not own to -1 and
+            # the rest to [0, num_local_experts). Aligning over
+            # global_num_experts therefore reserves a block budget for
+            # experts this rank can never see. The padded token count is
+            # numel + (num_experts + 1) * (block_size - 1), so at EP8 that
+            # is roughly 5x the blocks -- every one of them written by the
+            # aligner and then scanned and discarded by the Marlin GEMM.
+            align_num_experts = self.num_local_experts
             sorted_token_ids, expert_ids, num_tokens_post_padded = moe_align_block_size(
                 local_topk_ids,
                 block_size_m,
@@ -436,7 +442,9 @@ class MuseSpark1xFp4Experts(nn.Module):
 
         # Both aligners emit ascending block IDs with inactive blocks first;
         # no expert remapping occurs after this ordering is established.
-        workspace = marlin_make_workspace(hidden_states.device, max_blocks_per_sm=4)
+        workspace = marlin_get_shared_workspace(
+            hidden_states.device, max_blocks_per_sm=4
+        )
         cache2 = torch.empty(
             (num_tokens * topk, size_n),
             device=hidden_states.device,
