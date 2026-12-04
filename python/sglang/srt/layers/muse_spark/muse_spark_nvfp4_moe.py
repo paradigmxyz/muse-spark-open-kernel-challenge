@@ -125,6 +125,20 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
     )
 
     def _process_weights_for_marlin(self, layer):
+        from sglang.srt.layers import okc_moe
+
+        if okc_moe.enabled():
+            # One WGS-layout copy replaces Marlin's weights (layers/okc_moe.py); None keeps Marlin for this layer.
+            state = okc_moe.prepare_layer(layer)
+            if state is not None:
+                object.__setattr__(layer, "_okc_moe", state)
+                for _, native in self._MARLIN_PARAM_ALIASES:
+                    if native in layer._parameters:
+                        del layer._parameters[native]
+                # The loader runs this after model.load_weights (and so after
+                # post_load_weights), when the norm's effective weight exists.
+                okc_moe.bind_norm(layer)
+                return None
         for alias, native in self._MARLIN_PARAM_ALIASES:
             setattr(layer, alias, getattr(layer, native))
         result = super().process_weights_after_loading(layer)

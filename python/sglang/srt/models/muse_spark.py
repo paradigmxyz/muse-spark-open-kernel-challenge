@@ -83,6 +83,7 @@ from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.quantization.unquant import bf16_gemm_dispatch
 from sglang.srt.layers.quantization.utils import is_layer_skipped
 from sglang.srt.layers.radix_attention import RadixAttention
+from sglang.srt.layers import okc_attn
 from sglang.srt.layers.rotary_embedding import get_rope
 from sglang.srt.layers.vocab_parallel_embedding import (
     ParallelLMHead,
@@ -106,6 +107,33 @@ logger = logging.getLogger(__name__)
 
 # FusedMoE shard ids that expert weight loaders expect per checkpoint projection.
 _EXPERT_SHARD_IDS = {"gate_proj": "w1", "up_proj": "w3", "down_proj": "w2"}
+# Archs whose pooler runs as slice GEMM + all-gather past the small-M range;
+# the per-width M bounds live in muse_spark_all_gather.projection_max_tokens.
+_PROJECTION_SPLIT_CAPABILITIES = ((9, 0), (10, 3))
+# Prefill-sized projections are compute bound, so a GEMM replicated on every TP rank wastes (world - 1) / world of it:
+# from these token counts on, each rank multiplies by its slice of output rows and an all-gather assembles [M, N].
+# Measured on 8x H200 (NCCL all-gather ~326 GB/s bus bandwidth): the pooler (N = 4096) wins from 2048 tokens, the
+# unpooler (N = 8192, twice the gather bytes) only from 8192.
+_POOLER_SPLIT_MIN_M = 2048
+_UNPOOLER_SPLIT_MIN_M = 8192
+
+
+def _use_large_split(tp_size: int, x: torch.Tensor, weight: torch.Tensor, min_m: int) -> bool:
+    return (
+        tp_size > 1
+        and x.dim() == 2
+        and x.shape[0] >= min_m
+        and weight.shape[0] % tp_size == 0
+        and not getattr(get_forward(), "sp_active", False)
+    )
+
+
+def _split_gemm_gather(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    """``x @ weight.T``: this TP rank's column slice, then an all-gather along N (same math as the full GEMM)."""
+    tp = get_parallel().tp_group
+    n_local = weight.shape[0] // tp.world_size
+    w_slice = weight[tp.rank_in_group * n_local : (tp.rank_in_group + 1) * n_local]
+    return tp.all_gather(bf16_gemm_dispatch(x.contiguous(), w_slice, None), dim=-1)
 
 
 class MuseSpark1xLogitsProcessor(OSSLogitsProcessor):
@@ -366,6 +394,17 @@ class MuseSpark1xAttention(nn.Module):
             if self.use_qk_norm
             else None
         )
+        # okc: our fused attention kernel at decode / verify (layers/okc_attn.py): full layers (no RoPE) and
+        # sliding layers (window = sliding_window, interleaved RoPE at this layer's theta)
+        self._okc_window = 0 if sliding_window is None else sliding_window + 1
+        self._okc_theta = float(config.layer_rope_theta[layer_idx]) if self.use_rope else 0.0
+        self._okc_attn = (
+            okc_attn.enabled(sliding=sliding_window is not None)
+            and (sliding_window is None) == (not self.use_rope)
+            and self.use_qk_norm
+            and self.use_o_gate
+            and self.use_o_norm
+        )
 
     def _fused_kv_store(
         self, forward_batch: ForwardBatch
@@ -410,6 +449,11 @@ class MuseSpark1xAttention(nn.Module):
         if hidden_states.shape[0] == 0:
             return hidden_states
         qkv, _ = self.qkv_proj(hidden_states)
+        if self._okc_attn:
+            out = okc_attn.serve(self, qkv, forward_batch)
+            if out is not None:
+                output, _ = self.o_proj(out)
+                return output
         split_sizes = [self.q_size, self.kv_size, self.kv_size]
         if self.use_o_gate:
             q, k, v, o_gate = qkv.split(split_sizes + [self.q_size], dim=-1)
@@ -547,12 +591,11 @@ class MuseSpark1xMoE(nn.Module):
             self.pre_expert_proj is not None
             and self.tp_size in (4, 8)
             and torch.cuda.is_available()
-            and torch.cuda.get_device_capability() == (10, 3)
+            and torch.cuda.get_device_capability() in _PROJECTION_SPLIT_CAPABILITIES
         ):
             ca_comm = get_parallel().tp_group.ca_comm
-            reserve_projection_workspace(
-                ca_comm, max(self.expert_hidden_size, self.hidden_size)
-            )
+            for n in (self.expert_hidden_size, self.hidden_size):
+                reserve_projection_workspace(ca_comm, n)
         self.pre_expert_norm = MuseSpark1xRMSNorm(
             self.expert_hidden_size,
             eps=config.rms_norm_eps,
@@ -735,6 +778,8 @@ class MuseSpark1xMoE(nn.Module):
                 if self._defers_unpool_gather(comm, output.shape[0]):
                     return gemm_local(comm, output, self.post_expert_proj.weight)
                 return gemm_ag(comm, output, self.post_expert_proj.weight)
+            if _use_large_split(self.tp_size, output, self.post_expert_proj.weight, _UNPOOLER_SPLIT_MIN_M):
+                return _split_gemm_gather(output, self.post_expert_proj.weight)
             output = bf16_gemm_dispatch(output, self.post_expert_proj.weight, None)
         return output
 
@@ -811,10 +856,15 @@ class MuseSpark1xMoE(nn.Module):
             if (
                 self.tp_size in (4, 8)
                 and not sp_active
-                and torch.cuda.get_device_capability(hidden_states.device) == (10, 3)
+                and torch.cuda.get_device_capability(hidden_states.device)
+                in _PROJECTION_SPLIT_CAPABILITIES
                 and gemm_ag_supported(comm, hidden_states, self.pre_expert_proj.weight)
             ):
                 expert_input = gemm_ag(comm, hidden_states, self.pre_expert_proj.weight)
+            elif _use_large_split(
+                self.tp_size, hidden_states, self.pre_expert_proj.weight, _POOLER_SPLIT_MIN_M
+            ):
+                expert_input = _split_gemm_gather(hidden_states, self.pre_expert_proj.weight)
             else:
                 expert_input = bf16_gemm_dispatch(
                     hidden_states, self.pre_expert_proj.weight, None
@@ -1628,6 +1678,19 @@ class MuseSparkTextForCausalLM(nn.Module):
             if isinstance(module, MuseSpark1xRMSNorm):
                 module.precompute_effective_weight()
         # Must follow precompute_effective_weight: the finalize op binds the weight.
+        for module in self.modules():
+            okc = getattr(getattr(module, "experts", None), "_okc_moe", None)
+            if isinstance(module, MuseSpark1xMoE) and okc is not None:
+                from sglang.srt.layers import okc_moe
+
+                experts = module.experts
+                experts.set_post_expert_norm(experts.post_expert_norm)
+                okc_moe.set_norm(
+                    okc,
+                    experts._post_expert_norm_weight,
+                    experts._post_expert_norm_eps,
+                    experts._post_expert_norm_weight_first,
+                )
         for module in self.modules():
             if (
                 isinstance(module, MuseSpark1xMoE)

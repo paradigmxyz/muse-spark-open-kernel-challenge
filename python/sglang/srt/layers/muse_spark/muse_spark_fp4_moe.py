@@ -196,6 +196,10 @@ class MuseSpark1xFp4Experts(nn.Module):
             self.w13_blockscale_swizzled = None
             self.w2_blockscale_swizzled = None
 
+    def _post_expert_norm_device(self) -> torch.device:
+        okc = getattr(self, "_okc_moe", None)
+        return okc["dev"] if okc is not None else self.gate_up_proj.device
+
     @torch.no_grad()
     def set_post_expert_norm(self, post_expert_norm: Optional[nn.Module]) -> None:
         """Cache the effective weight and norm form for the fused finalize.
@@ -229,7 +233,7 @@ class MuseSpark1xFp4Experts(nn.Module):
             weight = torch.ones(
                 self.hidden_size,
                 dtype=torch.bfloat16,
-                device=self.gate_up_proj.device,
+                device=self._post_expert_norm_device(),
             )
         object.__setattr__(self, "_post_expert_norm", post_expert_norm)
         self._post_expert_norm_weight = weight.detach().to(torch.bfloat16)
@@ -538,6 +542,15 @@ class MuseSpark1xFp4Experts(nn.Module):
             )
         if pre_expert_norm is not None:
             hidden_states = pre_expert_norm(hidden_states)
+        okc = getattr(self, "_okc_moe", None)
+        if okc is not None:
+            from sglang.srt.layers import okc_moe
+
+            if okc["eff"] is None:
+                okc_moe.bind_norm(self, post_expert_norm, force=True)
+            return okc_moe.forward(
+                okc, hidden_states, topk_scores, topk_ids, self.local_expert_offset
+            )
         expert_outputs, local_topk_ids = self._marlin_expert_outputs(
             hidden_states, topk_scores, topk_ids
         )
