@@ -48,6 +48,7 @@ from sglang.srt.configs.muse_spark import (
 from sglang.srt.distributed import tensor_model_parallel_all_reduce
 from sglang.srt.environ import envs
 from sglang.srt.layers import layernorm_sp
+from sglang.srt.layers.activation import SiluAndMul
 from sglang.srt.layers.attention.trtllm_mha_backend import TRTLLMHAAttnBackend
 from sglang.srt.layers.aux_hidden_states import pack_aux_hidden_states
 from sglang.srt.layers.communication.muse_spark_gemm_ag import (
@@ -454,11 +455,19 @@ class MuseSpark1xMLP(nn.Module):
             quant_config=None,
             prefix=add_prefix("down_proj", prefix),
         )
+        # Fused SwiGLU op (silu(gate) * up in one kernel). Resolved once here;
+        # the flag is read at model load, like the other MUSE_SPARK fusions.
+        self._use_fused_swiglu = envs.SGLANG_ENABLE_MUSE_SPARK_FUSED_SWIGLU.get()
+        self.act_fn = SiluAndMul()
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         gate_up, _ = self.gate_up_proj(hidden_states)
-        gate, up = gate_up.chunk(2, dim=-1)
-        output, _ = self.down_proj(F.silu(gate) * up)
+        if self._use_fused_swiglu:
+            act = self.act_fn(gate_up)
+        else:
+            gate, up = gate_up.chunk(2, dim=-1)
+            act = F.silu(gate) * up
+        output, _ = self.down_proj(act)
         return output
 
 
