@@ -325,6 +325,12 @@ def _muse_spark_overrides(server_args: Any, hf_config: Any) -> dict:
             "Enable the data-parallel mm encoder for Muse Spark under attention DP"
         )
         overrides["mm_enable_dp_encoder"] = True
+    # Each request only needs its last sliding_window tokens in the SWA pool,
+    # so the generic 0.8 fallback over-reserves SWA KV. Give that memory to
+    # the full-attention pool instead (same budget, more cached long context).
+    if cfg.swa_full_tokens_ratio is None:
+        overrides["swa_full_tokens_ratio"] = 0.3
+        logger.info("Setting swa_full_tokens_ratio to 0.3 for Muse Spark")
     return overrides
 
 
