@@ -772,6 +772,7 @@ class DFlashDraftModel(nn.Module):
             self.fc = nn.Linear(
                 self.num_context_features * hidden_size, hidden_size, bias=False
             )
+        self._fc_tp_sharded = False
         self.hidden_norm = norm_cls(hidden_size, eps=rms_norm_eps)
 
         # The model loader calls load_weights() before set_block_size(). Build
@@ -839,9 +840,13 @@ class DFlashDraftModel(nn.Module):
                 "This usually means the target model is capturing a different number of layer features than "
                 "the draft checkpoint/config expects."
             )
+        if target_hidden.shape[0] == 0:
+            return target_hidden.new_empty((0, int(self.config.hidden_size)))
         projected = self.fc(target_hidden)
         if self.quantizable:
             projected = projected[0]
+        elif self._fc_tp_sharded:
+            projected = tensor_model_parallel_all_gather(projected)
         return self.hidden_norm(projected)
 
     @torch.no_grad()
@@ -961,7 +966,14 @@ class DFlashDraftModel(nn.Module):
                             and tuple(loaded_weight.shape) == tuple(param.shape)
                         )
                     else:
-                        expected_shape = tuple(param.shape)
+                        expected_shape = (
+                            (
+                                int(self.config.hidden_size),
+                                int(self.num_context_features * self.config.hidden_size),
+                            )
+                            if self._fc_tp_sharded
+                            else tuple(param.shape)
+                        )
                         loaded_shape = tuple(loaded_weight.shape)
                         shape_matches = loaded_shape == expected_shape
                     if not shape_matches:
@@ -980,6 +992,12 @@ class DFlashDraftModel(nn.Module):
                         f"expected {resolved_name}{tuple(param.shape)}, got "
                         f"{tuple(loaded_weight.shape)} from {name!r}."
                     )
+                if resolved_name.endswith("fc.weight") and self._fc_tp_sharded:
+                    tp_rank = get_parallel().tp_rank
+                    shard = param.shape[0]
+                    loaded_weight = loaded_weight[
+                        tp_rank * shard : (tp_rank + 1) * shard
+                    ].contiguous()
                 weight_loader = getattr(param, "weight_loader", default_weight_loader)
                 weight_loader(param, loaded_weight)
                 loaded_params.add(resolved_name)
@@ -997,6 +1015,25 @@ class DFlashDraftModel(nn.Module):
                     "DFLASH Domino checkpoint is missing required projector weights: "
                     f"{sorted(missing)}."
                 )
+
+        tp_size = get_parallel().tp_size
+        if (
+            not self.quantizable
+            and not self._fc_tp_sharded
+            and isinstance(self.fc, nn.Linear)
+            and type(self).project_target_hidden is DFlashDraftModel.project_target_hidden
+            and tp_size > 1
+            and int(self.config.hidden_size) % tp_size == 0
+            and any(p.endswith("fc.weight") for p in loaded_params)
+        ):
+            tp_rank = get_parallel().tp_rank
+            shard = int(self.config.hidden_size) // tp_size
+            w_shard = self.fc.weight.data[
+                tp_rank * shard : (tp_rank + 1) * shard
+            ].contiguous()
+            self.fc.out_features = shard
+            self.fc.weight = nn.Parameter(w_shard, requires_grad=False)
+            self._fc_tp_sharded = True
 
 
 class DFlashLagunaAttention(DFlashAttention):

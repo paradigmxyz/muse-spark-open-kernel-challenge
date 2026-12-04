@@ -42,7 +42,13 @@ def reserve_projection_workspace(comm: Optional[CustomAllReduceV2], n: int) -> N
         and comm.world_size in (4, 8)
         and n in (4096, 8192)
     ):
-        comm.reserve_push_capacity(MAX_TOKENS * n * 2)
+        max_tokens = (
+            32
+            if torch.cuda.is_available()
+            and torch.cuda.get_device_capability()[0] == 9
+            else MAX_TOKENS
+        )
+        comm.reserve_push_capacity(max_tokens * n * 2)
 
 
 def gemm_local(

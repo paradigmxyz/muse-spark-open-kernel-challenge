@@ -88,6 +88,7 @@ struct RoutingParams {
   float router_output_multiplier;
   float route_scale;
   float division_eps;
+  bool has_split2_lo;
 };
 
 /// \brief TRT-LLM packed routing slot: expert id in the high half, the bf16 bits
@@ -132,7 +133,16 @@ __global__ void routing_kernel(const RoutingParams __grid_constant__ params) {
   for (int v = 0; v < Trait::kVecsPerLane; ++v) {
     const int base = v * kGroupExperts + lane * 4;
     float4 g = make_float4(kNegInf, kNegInf, kNegInf, kNegInf);
-    if (base < params.num_experts) g = *reinterpret_cast<const float4*>(row + base);
+    if (base < params.num_experts) {
+      g = *reinterpret_cast<const float4*>(row + base);
+      if (params.has_split2_lo) {
+        const float4 glo = *reinterpret_cast<const float4*>(row + params.num_experts + base);
+        g.x += glo.x;
+        g.y += glo.y;
+        g.z += glo.z;
+        g.w += glo.w;
+      }
+    }
     score[v * 4 + 0] = g.x;
     score[v * 4 + 1] = g.y;
     score[v * 4 + 2] = g.z;
@@ -290,20 +300,29 @@ void fused_muse_spark_routing(
   using Trait = muse_spark::RoutingTrait<kTopK, kExpertsPerLane, kNormMode, kWarpsPerBlock>;
 
   SymbolicSize T{"num_tokens"};
+  SymbolicSize G{"gating_cols"};
   SymbolicSize E{"num_experts"};
   SymbolicSize K{"topk"};
   SymbolicDevice device_;
   device_.set_options<kDLCUDA>();
 
-  TensorMatcher({T, E}).with_dtype<fp32_t>().with_device(device_).verify(gating_output);
+  TensorMatcher({T, G}).with_dtype<fp32_t>().with_device(device_).verify(gating_output);
   TensorMatcher({E}).with_dtype<fp32_t>().with_device(device_).verify(bias);
   TensorMatcher({T, K}).with_dtype<fp32_t>().with_device(device_).verify(topk_weights);
   TensorMatcher({T, K}).with_dtype<int32_t>().with_device(device_).verify(topk_ids);
 
   const int num_tokens = static_cast<int>(T.unwrap());
+  const int gating_cols = static_cast<int>(G.unwrap());
   const int num_experts = static_cast<int>(E.unwrap());
   const DLDevice device = device_.unwrap();
 
+  RuntimeCheck(
+      gating_cols == num_experts || gating_cols == 2 * num_experts,
+      "gating_output cols ",
+      gating_cols,
+      " must match num_experts ",
+      num_experts,
+      " or 2 * num_experts");
   RuntimeCheck(static_cast<int>(K.unwrap()) == kTopK, "topk mismatch: got ", K.unwrap(), ", compiled for ", kTopK);
   RuntimeCheck(num_experts <= Trait::kMaxExperts, "num_experts ", num_experts, " exceeds ", Trait::kMaxExperts);
   // 128-bit row loads: rows must stay 16B aligned and whole vectors in-bounds.
@@ -329,6 +348,7 @@ void fused_muse_spark_routing(
       .router_output_multiplier = static_cast<float>(router_output_multiplier),
       .route_scale = static_cast<float>(route_scale),
       .division_eps = static_cast<float>(division_eps),
+      .has_split2_lo = (gating_cols == 2 * num_experts),
   };
 
   if (packed_topk_ids.has_value()) {

@@ -758,9 +758,17 @@ class FusedMuseSparkRouting(BaseFusedOp):
         # in routing.cuh that would otherwise fail at compile time.
         return (
             1 <= topk <= 32
-            and gating_output.shape[-1] % 4 == 0
+            and self.expert_bias.shape[0] % 4 == 0
+            and gating_output.shape[-1]
+            in (self.expert_bias.shape[0], 2 * self.expert_bias.shape[0])
             and self.router_score_normalization in ("sigmoid", "softmax")
         )
+
+    def _collapse_split2_gating(self, gating_output: torch.Tensor) -> torch.Tensor:
+        num_experts = self.expert_bias.shape[0]
+        if gating_output.shape[-1] == 2 * num_experts:
+            return gating_output[:, :num_experts] + gating_output[:, num_experts:]
+        return gating_output
 
     def forward_jit(
         self,
@@ -815,6 +823,7 @@ class FusedMuseSparkRouting(BaseFusedOp):
     ):
         """PyTorch reference implementation."""
         assert renormalize, "MuseSpark routing requires renormalize=True"
+        gating_output = self._collapse_split2_gating(gating_output)
         if self.router_output_multiplier is not None:
             gating_output = gating_output * self.router_output_multiplier
 
@@ -890,6 +899,7 @@ class FusedMuseSparkRouting(BaseFusedOp):
         with renormalize=False and ``_finalize`` does the scaling.
         """
         assert renormalize, "MuseSpark routing requires renormalize=True"
+        gating_output = self._collapse_split2_gating(gating_output)
         if self.router_output_multiplier is not None:
             gating_output = gating_output * self.router_output_multiplier
 
@@ -915,6 +925,7 @@ class FusedMuseSparkRouting(BaseFusedOp):
     ):
         """Fused Triton kernel implementation."""
         assert renormalize, "MuseSpark routing requires renormalize=True"
+        gating_output = self._collapse_split2_gating(gating_output)
         # Capture routing into the SoL buffer (the routing's own write is the capture
         # -- no copy). The decode-vs-prefill gate is upstream: MuseSparkMoE.forward only
         # sets sol_topk_out on decode-class forwards (None for prefill). This
