@@ -716,6 +716,14 @@ class SchedulerMetricsReporter:
         self.spec_num_block_accept_tokens = 0
         self.spec_num_cap_tokens = 0
 
+    def _cumulative_prefix_hit_msg(self, prefill_stats) -> str:
+        """Running prefix-cache hit rate over the server's lifetime, for multi-turn workloads."""
+        self._cum_prefill_new_tokens = getattr(self, "_cum_prefill_new_tokens", 0) + prefill_stats.log_input_tokens
+        self._cum_prefill_hit_tokens = getattr(self, "_cum_prefill_hit_tokens", 0) + prefill_stats.log_hit_tokens
+        total = self._cum_prefill_new_tokens + self._cum_prefill_hit_tokens
+        rate = self._cum_prefill_hit_tokens / total if total else 0.0
+        return f"cum-cache-hit: {rate:.3f} ({self._cum_prefill_hit_tokens}/{total}), "
+
     def report_prefill_stats(
         self,
         batch: Optional[ScheduleBatch],
@@ -755,6 +763,7 @@ class SchedulerMetricsReporter:
             f"#new-seq: {prefill_stats.num_new_seqs}, "
             f"#new-token: {prefill_stats.log_input_tokens}, "
             f"#cached-token: {prefill_stats.log_hit_tokens}, "
+            f"{self._cumulative_prefix_hit_msg(prefill_stats)}"
             f"{token_usage_msg}"
             f"#running-req: {prefill_stats.num_running_reqs.total}, "
             f"#queue-req: {len(self.scheduler.waiting_queue)}, "
