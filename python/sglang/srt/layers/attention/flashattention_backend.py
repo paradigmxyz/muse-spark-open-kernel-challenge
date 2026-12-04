@@ -1438,9 +1438,18 @@ class FlashAttentionBackend(AttentionBackend):
             k_rope = k_rope.to(self.kv_cache_dtype) if k_rope is not None else None
         return q, q_rope, k_rope, k_descale, v_descale
 
-    def get_fused_kv_write_buffers(self, layer, forward_batch):
+    def get_fused_kv_write_buffers(self, layer, forward_batch, *, allow_fp8_kv=False):
+        # An FP8 pool is writable by fused stores whose kernel saturates the way
+        # the paged writer does, but only when the fused path also hands the
+        # query to attention already rounded exactly as this backend would round
+        # it. Callers opt in explicitly; the default stays bf16-only.
+        writable_kv_dtypes = (
+            (torch.bfloat16, torch.float8_e4m3fn)
+            if allow_fp8_kv
+            else (torch.bfloat16,)
+        )
         if (
-            self.kv_cache_dtype != torch.bfloat16
+            self.kv_cache_dtype not in writable_kv_dtypes
             or self.use_mla
             or layer.is_cross_attention
             or self.kv_index_translator.is_translating
@@ -1449,6 +1458,10 @@ class FlashAttentionBackend(AttentionBackend):
             or layer.tp_k_head_num != layer.tp_v_head_num
             or is_cp_active(forward_batch)
             or forward_batch.dcp_kv_mask is not None
+            # prepare_paged_mha_query rounds q to the cache dtype only for these
+            # head dims; past them attention would read a bf16 query and the
+            # fused store would have changed the arithmetic.
+            or (allow_fp8_kv and layer.head_dim > 256)
         ):
             return None
         write_loc = KVWriteLoc.for_layer(

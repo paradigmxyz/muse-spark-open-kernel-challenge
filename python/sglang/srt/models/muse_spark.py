@@ -377,11 +377,7 @@ class MuseSpark1xAttention(nn.Module):
         backend = get_attn_backend()
         pool = get_token_to_kv_pool()
         if not (
-            isinstance(backend, TRTLLMHAAttnBackend)
-            and backend.data_type in (torch.bfloat16, torch.float8_e4m3fn)
-            and pool.dtype == backend.data_type
-            and (pool.dtype == torch.bfloat16 or not backend.is_xqa_impl)
-            and self.attn.k_scale is None
+            self.attn.k_scale is None
             and self.attn.v_scale is None
             and forward_batch.dcp_kv_mask is None
             # Prefill excluded: the fused store segfaults at breakable prefill replay.
@@ -392,9 +388,34 @@ class MuseSpark1xAttention(nn.Module):
             and not is_cp_active(forward_batch)
         ):
             return None
-        cache_loc = backend._get_layer_cache_loc(self.attn, forward_batch)
-        k_cache = pool.get_key_buffer(self.layer_idx)
-        v_cache = pool.get_value_buffer(self.layer_idx)
+        if isinstance(backend, TRTLLMHAAttnBackend):
+            if not (
+                backend.data_type in (torch.bfloat16, torch.float8_e4m3fn)
+                and pool.dtype == backend.data_type
+                and (pool.dtype == torch.bfloat16 or not backend.is_xqa_impl)
+            ):
+                return None
+            cache_loc = backend._get_layer_cache_loc(self.attn, forward_batch)
+            k_cache = pool.get_key_buffer(self.layer_idx)
+            v_cache = pool.get_value_buffer(self.layer_idx)
+            return (
+                k_cache.view(k_cache.shape[0], -1),
+                v_cache.view(v_cache.shape[0], -1),
+                cache_loc,
+            )
+        # Other paged backends (FA3/FA4) resolve the same write through their own
+        # hook, which also picks the sliding-window sub-pool and location. The
+        # QK-norm/RoPE kernel addresses the cache one row per slot, so the flat
+        # view is what it wants; a non-contiguous buffer falls back to the
+        # separate cast + scatter the attention backend does itself.
+        write = backend.get_fused_kv_write_buffers(
+            self.attn, forward_batch, allow_fp8_kv=True
+        )
+        if write is None:
+            return None
+        k_cache, v_cache, cache_loc = write
+        if not (k_cache.is_contiguous() and v_cache.is_contiguous()):
+            return None
         return (
             k_cache.view(k_cache.shape[0], -1),
             v_cache.view(v_cache.shape[0], -1),
@@ -649,6 +670,13 @@ class MuseSpark1xMoE(nn.Module):
                 router_score_division_eps=self.route_eps,
             )
             self._fused_routing_op = op
+        # Under expert parallelism the Marlin experts read routes in local
+        # expert-index space. Handing the map to the router applies the
+        # global->local remap inside the routing kernel, instead of a separate
+        # gather/where pass per layer in the MoE forward.
+        mapping = getattr(self.experts, "router_local_expert_mapping", None)
+        if op.local_expert_mapping is not mapping:
+            op.set_local_expert_mapping(mapping)
         return op
 
     def forward(

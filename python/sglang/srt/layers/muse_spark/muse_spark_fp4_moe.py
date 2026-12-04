@@ -175,6 +175,11 @@ class MuseSpark1xFp4Experts(nn.Module):
                 num_local_experts, dtype=torch.int32
             )
         self.register_buffer("_expert_map", expert_map, persistent=False)
+        # Marlin consumes per-rank (EP-local) expert ids. The fused router can
+        # emit them directly -- one table lookup inside the routing kernel -- so
+        # the owning MoE layer hands it the map instead of paying a separate
+        # gather/where pass over every layer's routes.
+        self.local_ids_from_router = bool(self.use_marlin and expert_map is not None)
 
         self.quant_method = MuseSparkNvFp4FusedMoEMethod(quant_config)
         if not self.use_marlin and not self.quant_method.enable_flashinfer_trtllm_moe:
@@ -377,6 +382,15 @@ class MuseSpark1xFp4Experts(nn.Module):
         )
         return output.to(out_dtype)
 
+    @property
+    def router_local_expert_mapping(self) -> Optional[torch.Tensor]:
+        """The EP map the fused router should apply, or None to leave it alone.
+
+        Non-None means this module's ``_marlin_expert_outputs`` expects the
+        routes it is handed to already be in local-expert index space.
+        """
+        return self._expert_map if self.local_ids_from_router else None
+
     def _marlin_expert_outputs(
         self,
         hidden_states: torch.Tensor,
@@ -402,7 +416,7 @@ class MuseSpark1xFp4Experts(nn.Module):
         expert_map = self._expert_map
 
         local_topk_ids = topk_ids.to(torch.int32)
-        if expert_map is not None:
+        if expert_map is not None and not self.local_ids_from_router:
             local_topk_ids = _map_topk_ids_to_local_experts(local_topk_ids, expert_map)
         local_topk_ids = local_topk_ids.contiguous()
         topk_weights = topk_scores.to(torch.float32).contiguous()
