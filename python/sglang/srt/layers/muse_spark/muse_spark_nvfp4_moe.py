@@ -10,6 +10,7 @@ from sglang.srt.layers.quantization.modelopt_quant import (
     ModelOptNvFp4FusedMoEMethod,
     _compute_gemm1_alphas,
 )
+from sglang.srt.layers.muse_spark import muse_spark_w4a16_experts as _w4a16
 from sglang.srt.layers.utils import copy_or_rebind_param
 
 
@@ -125,6 +126,10 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
     )
 
     def _process_weights_for_marlin(self, layer):
+        w4a16_state = _w4a16.try_build(layer)  # needs the raw tensors Marlin replaces
+        if _w4a16.can_skip_marlin(w4a16_state):
+            _w4a16.adopt(layer, w4a16_state)
+            return None
         for alias, native in self._MARLIN_PARAM_ALIASES:
             setattr(layer, alias, getattr(layer, native))
         result = super().process_weights_after_loading(layer)
@@ -136,6 +141,7 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
                 del layer._parameters[native]
             elif hasattr(layer, native):
                 delattr(layer, native)
+        _w4a16.verify_and_adopt(layer, w4a16_state)
         return result
 
     def process_weights_after_loading(self, layer):
