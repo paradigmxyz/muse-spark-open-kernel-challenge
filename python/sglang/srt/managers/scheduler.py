@@ -222,6 +222,7 @@ from sglang.srt.managers.schedule_batch import (
 from sglang.srt.managers.schedule_policy import (
     AddReqResult,
     PrefillAdder,
+    PendingPrefixAdmission,
     SchedulePolicy,
     mamba_prefill_chunk_grid,
 )
@@ -4196,6 +4197,35 @@ class Scheduler(
                     running_batch.reqs,
                 )
 
+        # No new readiness callback or GPU wait: pending results already retain
+        # their request/KV owners. A later pass always repeats stock cache match.
+        pending_prefix = None
+        parallel = get_parallel()
+        if (
+            self.is_generation
+            and parallel.pp_size == 1
+            and parallel.attn_dp_size == 1
+            and parallel.attn_cp_size == 1
+            and self.disaggregation_mode == DisaggregationMode.NULL
+            and self.dllm_config is None
+            and not self.enable_priority_preemption
+            and not self.enable_lmcache
+            and not self.tree_cache.disable
+            and not self.tree_cache.supports_mamba()
+            and self.tree_cache.supports_prefix_sharing()
+        ):
+            pending_prefix = PendingPrefixAdmission(
+                self.page_size,
+                [batch for batch, _ in self.result_queue],
+                adder.can_run_list,
+            )
+            if not getattr(self, "_pending_prefix_enabled_logged", False):
+                logger.info(
+                    "Pending-prefix admission enabled: device-ready only, hierarchical_cache=%s.",
+                    self.enable_hierarchical_cache,
+                )
+                self._pending_prefix_enabled_logged = True
+
         mamba_allocator = getattr(self.req_to_token_pool, "mamba_allocator", None)
         if mamba_allocator is not None:
             mamba_allocator.alloc_group_begin(len(self.waiting_queue))
@@ -4267,11 +4297,27 @@ class Scheduler(
                 req.time_stats.observe_storage_staging_ready(staging_ready)
                 if not staging_ready:
                     continue
+            if (
+                pending_prefix is not None
+                and not req.needs_host_load_back()
+                and req.staged_prefetch_plan is None
+                and pending_prefix.should_defer(req)
+            ):
+                # All stock progress/refetch/staging checks ran above. Defer
+                # only device-ready demand; never retain an unconsumed host plan.
+                # Actual KV reuse still needs the next pass's stock match.
+                if not getattr(self, "_pending_prefix_deferred_logged", False):
+                    logger.info("Pending-prefix admission: deferred device-ready duplicate work.")
+                    self._pending_prefix_deferred_logged = True
+                continue
             res = adder.add_one_req(
                 req,
                 has_chunked_req=(self.chunked_req is not None),
                 truncation_align_size=self.truncation_align_size,
             )
+
+            if pending_prefix is not None and adder.can_run_list[-1:] == [req]:
+                pending_prefix.note_admitted(req)
 
             if self.enable_lora:
                 running_loras.add(req.lora_id)

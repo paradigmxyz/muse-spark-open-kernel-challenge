@@ -759,6 +759,20 @@ class DFlashDraftModel(nn.Module):
         num_context_features = len(target_layer_ids)
 
         self.num_context_features = int(num_context_features)
+        parallel = get_parallel()
+        self._context_fc_storage_sharded = (
+            not self.quantizable
+            and type(self).project_target_hidden is DFlashDraftModel.project_target_hidden
+            and torch.get_default_dtype() == torch.bfloat16
+            and torch.cuda.is_available()
+            and torch.version.hip is None
+            and torch.cuda.get_device_capability() == (9, 0)
+            and not parallel.attn_dp_enabled
+            and parallel.attn_cp_size == 1
+            and parallel.tp_size > 1
+            and hidden_size % parallel.tp_size == 0
+            and parallel.tp_group is not None
+        )
         if self.quantizable:
             fc_prefix = f"{prefix}.fc" if prefix else "fc"
             self.fc = ReplicatedLinear(
@@ -767,6 +781,27 @@ class DFlashDraftModel(nn.Module):
                 bias=False,
                 quant_config=quant_config,
                 prefix=fc_prefix,
+            )
+        elif self._context_fc_storage_sharded:
+            fc_prefix = f"{prefix}.fc" if prefix else "fc"
+            self.fc = ColumnParallelLinear(
+                self.num_context_features * hidden_size,
+                hidden_size,
+                bias=False,
+                gather_output=False,
+                quant_config=None,
+                params_dtype=torch.bfloat16,
+                prefix=fc_prefix,
+                parallel_group="tp",
+                use_presharded_weights=False,
+            )
+            # Keep logical nn.Linear-style metadata for the inherited projector.
+            self.fc.in_features = self.fc.input_size
+            self.fc.out_features = self.fc.output_size
+            logger.info(
+                "DFLASH context storage shard constructed: shape=%s dtype=%s tp_size=%d tp_rank=%d group=%s",
+                tuple(self.fc.weight.shape), self.fc.weight.dtype,
+                int(parallel.tp_size), int(parallel.tp_rank), type(parallel.tp_group).__name__,
             )
         else:
             self.fc = nn.Linear(
@@ -839,9 +874,38 @@ class DFlashDraftModel(nn.Module):
                 "This usually means the target model is capturing a different number of layer features than "
                 "the draft checkpoint/config expects."
             )
-        projected = self.fc(target_hidden)
-        if self.quantizable:
-            projected = projected[0]
+        parallel = get_parallel()
+        tp_size = int(parallel.tp_size)
+        if self._context_fc_storage_sharded:
+            if self.fc.tp_group is not parallel.tp_group:
+                raise RuntimeError("DFLASH context storage shard used outside its construction TP group")
+            projected = F.linear(target_hidden, self.fc.weight)
+            projected = tensor_model_parallel_all_gather(projected, dim=-1)
+            return self.hidden_norm(projected)
+        # The non-DP/non-CP target has identical rows on this complete TP group.
+        # Own output features, retaining each complete dot and checkpoint weight.
+        if (
+            not parallel.attn_dp_enabled
+            and parallel.attn_cp_size == 1
+            and not self.quantizable
+            and type(self.fc) is nn.Linear
+            and self.fc.bias is None
+            and target_hidden.is_cuda
+            and target_hidden.dtype == torch.bfloat16
+            and self.fc.weight.dtype == target_hidden.dtype
+            and tp_size > 1
+            and self.fc.out_features % tp_size == 0
+        ):
+            shard_width = self.fc.out_features // tp_size
+            shard_start = int(parallel.tp_rank) * shard_width
+            shard_weight = self.fc.weight[shard_start : shard_start + shard_width]
+            projected = F.linear(target_hidden, shard_weight)
+            # Reconstruct token-major features before the original full norm.
+            projected = tensor_model_parallel_all_gather(projected, dim=-1)
+        else:
+            projected = self.fc(target_hidden)
+            if self.quantizable:
+                projected = projected[0]
         return self.hidden_norm(projected)
 
     @torch.no_grad()
@@ -961,7 +1025,11 @@ class DFlashDraftModel(nn.Module):
                             and tuple(loaded_weight.shape) == tuple(param.shape)
                         )
                     else:
-                        expected_shape = tuple(param.shape)
+                        expected_shape = (
+                            (self.fc.output_size, self.fc.input_size)
+                            if self._context_fc_storage_sharded
+                            else tuple(param.shape)
+                        )
                         loaded_shape = tuple(loaded_weight.shape)
                         shape_matches = loaded_shape == expected_shape
                     if not shape_matches:

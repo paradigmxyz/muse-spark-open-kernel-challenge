@@ -673,6 +673,8 @@ class DFlashWorkerV2(BaseSpecWorker):
         # enabled, the draft worker keeps a private compact req->token table
         # over the same global KV index space, so radix-cache/prefix-hit KV
         # remains reusable while draft attention sees only the recent window.
+        # Pool reconstruction retires the old pointer-table binding.
+        self._direct_prefix_plan_cache = None
         with draft_tp_context(self.draft_parallel_layout):
             self._draft_worker.alloc_memory_pool(
                 memory_pool_config=memory_pool_config,
@@ -2050,6 +2052,19 @@ class DFlashWorkerV2(BaseSpecWorker):
         if self._fused_kv_helper is None:
             raise RuntimeError("DFLASH fused KV helper is not initialized.")
 
+        direct_prefix_plan = None
+        if ctx_cache_loc_2d is not None and commit_lens is not None:
+            from sglang.kernels.ops.speculative.direct_kv_materialize import (
+                get_direct_prefix_plan,
+            )
+            direct_prefix_plan = get_direct_prefix_plan(
+                self, token_to_kv_pool, self.draft_model.layers, self._fused_kv_helper
+            )
+            if direct_prefix_plan is not None and not direct_prefix_plan.can_write(
+                ctx_hidden, ctx_cache_loc_2d, commit_lens
+            ):
+                direct_prefix_plan = None
+
         def _write_layer_kv(
             layer_idx: int,
             cache_k: torch.Tensor,
@@ -2080,6 +2095,9 @@ class DFlashWorkerV2(BaseSpecWorker):
             ctx_hidden=ctx_hidden,
             positions=ctx_positions,
             write_layer_kv=_write_layer_kv,
+            direct_prefix_plan=direct_prefix_plan,
+            cache_loc_2d=ctx_cache_loc_2d,
+            commit_lens=commit_lens,
         )
 
     def _update_target_mamba_state_after_verify(

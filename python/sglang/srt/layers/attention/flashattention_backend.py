@@ -5,6 +5,8 @@ from typing import TYPE_CHECKING, Optional
 
 import torch
 
+from sglang.kernels.ops.attention.muse_verify_scheduler_reuse import cached_verify_scheduler
+
 from sglang.kernels.ops.attention.metadata import (
     draft_extend_set_metadata,
     normal_decode_set_metadata,
@@ -108,6 +110,8 @@ class FlashAttentionMetadata:
     swa_out_cache_loc: torch.Tensor = None
     # Precomputed FA3 scheduler metadata (avoids per-layer prepare_varlen_num_blocks)
     scheduler_metadata: torch.Tensor = None
+    # Fresh on eager init, cleared by the captured-forward setup hook below.
+    muse_verify_scheduler_cache: Optional[dict] = None
     # Per-forward-pass cache for the FA4 sheared-bias block schedule.
     # Created lazily by the first rel_bias layer; lives as long as this metadata
     # object, which for CUDA-graph captures keeps the buffers owned by the graph.
@@ -379,6 +383,17 @@ class FlashAttentionBackend(AttentionBackend):
         self._disable_scheduler_metadata_precompute = (
             _should_disable_scheduler_metadata_precompute()
         )
+        architectures = getattr(model_runner.model_config.hf_config, "architectures", ()) or ()
+        self._muse_verify_scheduler_enabled = (
+            "MuseSparkForConditionalGeneration" in architectures
+            and self.fa_impl_ver == 3 and device_capability == (9, 0)
+            and not self.is_draft_runner and not self.use_mla
+            and not self._disable_scheduler_metadata_precompute
+            and self.page_size == 1 and self.kv_cache_dtype == torch.float8_e4m3fn
+            and self._kv_shard_pool is None
+        )
+        self._muse_verify_scheduler_graph_owners = []
+        self._muse_verify_scheduler_logged = False
 
     def _maybe_init_local_attn_builder(
         self, model_runner: ModelRunner
@@ -476,6 +491,11 @@ class FlashAttentionBackend(AttentionBackend):
         )
 
     def init_forward_metadata_in_graph(self, forward_batch: ForwardBatch) -> None:
+        # run_once invokes this before every warmup/capture model forward.
+        # First eligible layer therefore records fresh GPU preparation; graph
+        # replay reruns that node with live metadata buffers, without Python.
+        if self.forward_metadata is not None:
+            self.forward_metadata.muse_verify_scheduler_cache = None
         if self._capture_unified_verify_metadata(forward_batch):
             metadata = self.target_verify_metadata[forward_batch.batch_size]
             translator = self.kv_index_translator
@@ -1786,8 +1806,16 @@ class FlashAttentionBackend(AttentionBackend):
                     **kwargs,
                 )
             else:
+                q_for_attention = q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim)
+                scheduler = cached_verify_scheduler(
+                    self, metadata, forward_batch, layer, q_for_attention, key_cache,
+                    value_cache, page_table, cache_seqlens, cu_seqlens_q, max_seqlen_q,
+                    window_size, causal, use_cascade_attn, use_local_attn, cp_active,
+                )
+                if scheduler is not None:
+                    kwargs["scheduler_metadata"] = scheduler
                 result = flash_attn_with_kvcache(
-                    q=q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim),
+                    q=q_for_attention,
                     k_cache=key_cache,
                     v_cache=value_cache,
                     page_table=page_table,

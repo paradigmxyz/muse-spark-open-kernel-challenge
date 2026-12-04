@@ -1217,13 +1217,54 @@ class MuseSpark1xModel(nn.Module):
         stream = hidden_states.to(self.residual_dtype)
         attn_input = self.layers[0].self_attn_input_norm(stream)
         aux_hidden_states = []
+        # Research control: keep all other modes on the unchanged list path.
+        capture_mode = forward_batch.capture_hidden_mode
+        use_packed_aux = (
+            not sp_active
+            and capture_mode is not None
+            and capture_mode.is_full()
+            and len(self.layers_to_capture) > 1
+            and stream.ndim == 2
+            and stream.is_cuda
+            and stream.dtype == torch.float32
+            and self.operator_dtype == torch.bfloat16
+        )
+        num_captures = (
+            sum(i in self.layers_to_capture for i in range(len(self.layers)))
+            if use_packed_aux else 0
+        )
+        use_packed_aux = use_packed_aux and num_captures > 1
+        capture_shape = tuple(stream.shape)
+        capture_device = stream.device
+        packed_aux = None
+        capture_idx = 0
         for layer_idx, layer in enumerate(self.layers):
             stream, attn_input = layer(positions, stream, attn_input, forward_batch)
             if layer_idx in self.layers_to_capture:
-                # Draft context projection reads operator dtype, not residual_dtype.
-                aux_hidden_states.append(stream.to(self.operator_dtype))
+                # Preserve loop order, post-layer boundary, and BF16 snapshots.
+                if use_packed_aux:
+                    if (
+                        tuple(stream.shape) != capture_shape
+                        or stream.device != capture_device
+                        or stream.dtype != torch.float32
+                    ):
+                        raise ValueError("Packed AUX capture metadata changed")
+                    width = stream.shape[-1]
+                    if packed_aux is None:
+                        packed_aux = torch.empty(
+                            (*stream.shape[:-1], num_captures * width),
+                            dtype=self.operator_dtype,
+                            device=stream.device,
+                        )
+                    start = capture_idx * width
+                    packed_aux[..., start : start + width].copy_(stream)
+                    capture_idx += 1
+                else:
+                    aux_hidden_states.append(stream.to(self.operator_dtype))
         norm_input = stream.to(self.operator_dtype)
         hidden_states = self.norm(norm_input).to(self.operator_dtype)
+        if packed_aux is not None:
+            return hidden_states, packed_aux
         if aux_hidden_states:
             return hidden_states, aux_hidden_states
         return hidden_states
