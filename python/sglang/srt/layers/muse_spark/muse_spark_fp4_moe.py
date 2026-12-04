@@ -17,6 +17,8 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Optional
 
 import torch
+import triton
+import triton.language as tl
 from torch import nn
 
 from sglang.kernels.ops.communication.muse_spark_moe_finalize_all_reduce import (
@@ -51,6 +53,32 @@ _NVFP4_PER_TOKEN_SCALE_INV = 1.0 / (448.0 * 6.0)
 
 _MARLIN_SHAPE_ALIGNMENT = 64
 _MARLIN_BLOCK_SIZE_M_CANDIDATES = (8, 16, 32, 48, 64)
+
+
+@triton.jit
+def _remap_marlin_routes_kernel(
+    routes, expert_map, local_routes, num_routes,
+    topk: tl.constexpr, stride_row: tl.constexpr, stride_slot: tl.constexpr,
+    num_experts: tl.constexpr, block: tl.constexpr,
+):
+    slot = tl.program_id(0) * block + tl.arange(0, block)
+    offset = (slot // topk) * stride_row + (slot % topk) * stride_slot
+    expert = tl.load(routes + offset, slot < num_routes, other=-1).to(tl.int32)
+    valid = (slot < num_routes) & (expert >= 0) & (expert < num_experts)
+    local_expert = tl.load(expert_map + expert, valid, other=-1)
+    tl.store(local_routes + slot, local_expert, slot < num_routes)
+
+
+def _remap_marlin_routes(topk_ids, expert_map):
+    """Map routed global IDs to local int32 IDs, preserving the -1 sentinel."""
+    local_ids = torch.empty(topk_ids.shape, dtype=torch.int32, device=topk_ids.device)
+    num_routes = topk_ids.numel()
+    if num_routes:
+        _remap_marlin_routes_kernel[(triton.cdiv(num_routes, 256),)](
+            topk_ids, expert_map, local_ids, num_routes, topk_ids.shape[1],
+            *topk_ids.stride(), expert_map.numel(), 256,
+        )
+    return local_ids
 
 
 def _resolve_moe_runner_backend():
@@ -401,10 +429,13 @@ class MuseSpark1xFp4Experts(nn.Module):
         gemm1_n = 2 * size_n
         expert_map = self._expert_map
 
-        local_topk_ids = topk_ids.to(torch.int32)
-        if expert_map is not None:
-            local_topk_ids = _map_topk_ids_to_local_experts(local_topk_ids, expert_map)
-        local_topk_ids = local_topk_ids.contiguous()
+        if expert_map is not None and is_cuda() and topk_ids.is_cuda:
+            local_topk_ids = _remap_marlin_routes(topk_ids, expert_map)
+        else:
+            local_topk_ids = topk_ids.to(torch.int32)
+            if expert_map is not None:
+                local_topk_ids = _map_topk_ids_to_local_experts(local_topk_ids, expert_map)
+            local_topk_ids = local_topk_ids.contiguous()
         topk_weights = topk_scores.to(torch.float32).contiguous()
 
         for block_size_m in _MARLIN_BLOCK_SIZE_M_CANDIDATES:
