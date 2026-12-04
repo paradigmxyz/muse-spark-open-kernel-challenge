@@ -400,6 +400,9 @@ class MuseSpark1xFp4Experts(nn.Module):
         size_n = self.intermediate_size_per_partition
         gemm1_n = 2 * size_n
         expert_map = self._expert_map
+        has_inactive_prefix_count = (
+            expert_map is None or self.global_num_experts <= 8191
+        )
 
         local_topk_ids = topk_ids.to(torch.int32)
         if expert_map is not None:
@@ -407,8 +410,11 @@ class MuseSpark1xFp4Experts(nn.Module):
         local_topk_ids = local_topk_ids.contiguous()
         topk_weights = topk_scores.to(torch.float32).contiguous()
 
+        # EP ranks route the full batch. The global expert count determines
+        # the expected rows per local expert and avoids oversized row tiles.
+        routes_per_expert = num_tokens * topk / self.global_num_experts
         for block_size_m in _MARLIN_BLOCK_SIZE_M_CANDIDATES:
-            if num_tokens * topk / self.num_local_experts / block_size_m < 0.9:
+            if routes_per_expert / block_size_m < 0.9:
                 break
 
         if num_tokens == 1 and topk <= 32 and expert_map is None:
@@ -431,7 +437,7 @@ class MuseSpark1xFp4Experts(nn.Module):
                 local_topk_ids,
                 block_size_m,
                 align_num_experts,
-                return_inactive_prefix_count=expert_map is None,
+                return_inactive_prefix_count=has_inactive_prefix_count,
             )
 
         # Both aligners emit ascending block IDs with inactive blocks first;
@@ -468,7 +474,9 @@ class MuseSpark1xFp4Experts(nn.Module):
             moe_block_size=block_size_m,
             top_k=topk,
             mul_topk_weights=False,
-            is_ep=expert_map is not None,
+            # IDs were mapped to local experts before alignment. This is the
+            # sorted local-table contract, including its inactive prefix.
+            is_ep=not has_inactive_prefix_count,
             b_q_type=scalar_types.float4_e2m1f,
             size_m=num_tokens,
             size_n=gemm1_n,
@@ -478,7 +486,7 @@ class MuseSpark1xFp4Experts(nn.Module):
             use_fp32_reduce=True,
             is_zp_float=False,
             expert_ids_are_sorted=True,
-            has_inactive_prefix_count=expert_map is None,
+            has_inactive_prefix_count=has_inactive_prefix_count,
         )
         silu_and_mul(
             cache1.view(-1, gemm1_n),
@@ -504,7 +512,7 @@ class MuseSpark1xFp4Experts(nn.Module):
             moe_block_size=block_size_m,
             top_k=1,
             mul_topk_weights=False,
-            is_ep=expert_map is not None,
+            is_ep=not has_inactive_prefix_count,
             b_q_type=scalar_types.float4_e2m1f,
             size_m=num_tokens * topk,
             size_n=size_k,
@@ -514,7 +522,7 @@ class MuseSpark1xFp4Experts(nn.Module):
             use_fp32_reduce=True,
             is_zp_float=False,
             expert_ids_are_sorted=True,
-            has_inactive_prefix_count=expert_map is None,
+            has_inactive_prefix_count=has_inactive_prefix_count,
         ).view(num_tokens, topk, size_k), local_topk_ids
 
     def _forward_marlin(
