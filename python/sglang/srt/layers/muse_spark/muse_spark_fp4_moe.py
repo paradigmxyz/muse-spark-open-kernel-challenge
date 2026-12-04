@@ -14,6 +14,7 @@ as the no-post-norm fallback and reference.
 
 from __future__ import annotations
 
+import os
 from typing import TYPE_CHECKING, Optional
 
 import torch
@@ -51,6 +52,11 @@ _NVFP4_PER_TOKEN_SCALE_INV = 1.0 / (448.0 * 6.0)
 
 _MARLIN_SHAPE_ALIGNMENT = 64
 _MARLIN_BLOCK_SIZE_M_CANDIDATES = (8, 16, 32, 48, 64)
+# Qualified independently of grouped GEMM or normalization experiments.
+_MARLIN_FUSED_ROUTE_ALIGN = os.environ.get("SGLANG_MUSE_MARLIN_FUSED_ROUTE_ALIGN", "1") == "1"
+_REUSE_MARLIN_LOCK_WORKSPACE = (
+    os.getenv("SGLANG_MUSE_REUSE_MARLIN_LOCK_WORKSPACE", "1") == "1"
+)
 
 
 def _resolve_moe_runner_backend():
@@ -377,6 +383,46 @@ class MuseSpark1xFp4Experts(nn.Module):
         )
         return output.to(out_dtype)
 
+    def _marlin_lock_workspace(self, device):
+        """Retain zero-initialized Marlin locks for a serial execution stream.
+
+        Both Muse GEMMs use use_atomic_add=False. Marlin's last split resets its
+        lock to zero (barrier_release(..., last)); no per-invocation clear is needed.
+        Separate stream entries avoid sharing locks between eager CUDA streams.
+        The ordinary runner serializes graph replay and eager forwards. Overlap
+        runners retain independent per-call locks, since a capture-stream key
+        alone cannot distinguish graphs replayed concurrently on other streams.
+        """
+        from sglang.srt.layers.quantization.marlin_utils import marlin_make_workspace
+
+        if not _REUSE_MARLIN_LOCK_WORKSPACE:
+            return marlin_make_workspace(device, max_blocks_per_sm=4)
+        reuse_allowed = getattr(self, "_marlin_lock_reuse_allowed", None)
+        if reuse_allowed is None:
+            from sglang.srt.runtime_context import get_disagg, get_exec
+
+            try:
+                reuse_allowed = not (
+                    get_exec().overlap.enable_two_batch_overlap
+                    or get_disagg().enable_pdmux
+                )
+            except ValueError:
+                # Standalone use without a published runner configuration.
+                reuse_allowed = False
+            self._marlin_lock_reuse_allowed = reuse_allowed
+        if not reuse_allowed:
+            return marlin_make_workspace(device, max_blocks_per_sm=4)
+        workspaces = getattr(self, "_marlin_lock_workspaces", None)
+        if workspaces is None:
+            workspaces = self._marlin_lock_workspaces = {}
+        stream = torch.cuda.current_stream(device).cuda_stream
+        key = (device, stream)
+        workspace = workspaces.get(key)
+        if workspace is None:
+            workspace = marlin_make_workspace(device, max_blocks_per_sm=4)
+            workspaces[key] = workspace
+        return workspace
+
     def _marlin_expert_outputs(
         self,
         hidden_states: torch.Tensor,
@@ -392,8 +438,6 @@ class MuseSpark1xFp4Experts(nn.Module):
         from sglang.srt.layers.moe.token_dispatcher.standard import (
             _map_topk_ids_to_local_experts,
         )
-        from sglang.srt.layers.quantization.marlin_utils import marlin_make_workspace
-
         hidden_states = hidden_states.contiguous()
         num_tokens, size_k = hidden_states.shape
         topk = topk_ids.shape[1]
@@ -401,17 +445,49 @@ class MuseSpark1xFp4Experts(nn.Module):
         gemm1_n = 2 * size_n
         expert_map = self._expert_map
 
-        local_topk_ids = topk_ids.to(torch.int32)
-        if expert_map is not None:
-            local_topk_ids = _map_topk_ids_to_local_experts(local_topk_ids, expert_map)
-        local_topk_ids = local_topk_ids.contiguous()
-        topk_weights = topk_scores.to(torch.float32).contiguous()
-
+        # EP receives global routes and filters them to this rank's shard.
+        # Estimate occupancy per global expert before choosing a local tile.
+        routing_expert_count = (
+            self.global_num_experts
+            if expert_map is not None
+            else self.num_local_experts
+        )
         for block_size_m in _MARLIN_BLOCK_SIZE_M_CANDIDATES:
-            if num_tokens * topk / self.num_local_experts / block_size_m < 0.9:
+            if num_tokens * topk / routing_expert_count / block_size_m < 0.9:
                 break
 
-        if num_tokens == 1 and topk <= 32 and expert_map is None:
+        small_route_tables = None
+        if (
+            _MARLIN_FUSED_ROUTE_ALIGN and expert_map is not None
+            and 0 < topk_ids.numel() <= 64
+        ):
+            from sglang.kernels.ops.moe.muse_spark_moe_prepare import (
+                localize_and_align_marlin_routes,
+            )
+
+            local_topk_ids, topk_weights, small_route_tables = localize_and_align_marlin_routes(
+                topk_ids.contiguous(), topk_scores.contiguous(),
+                self.local_expert_offset, self.num_local_experts, block_size_m,
+            )
+        elif _MARLIN_FUSED_ROUTE_ALIGN and expert_map is not None:
+            from sglang.kernels.ops.moe.muse_spark_moe_prepare import (
+                localize_marlin_routes,
+            )
+
+            local_topk_ids, topk_weights = localize_marlin_routes(
+                topk_ids.contiguous(), topk_scores.contiguous(),
+                self.local_expert_offset, self.num_local_experts,
+            )
+        else:
+            local_topk_ids = topk_ids.to(torch.int32)
+            if expert_map is not None:
+                local_topk_ids = _map_topk_ids_to_local_experts(local_topk_ids, expert_map)
+            local_topk_ids = local_topk_ids.contiguous()
+            topk_weights = topk_scores.to(torch.float32).contiguous()
+
+        if small_route_tables is not None:
+            sorted_token_ids, expert_ids, num_tokens_post_padded = small_route_tables
+        elif num_tokens == 1 and topk <= 32 and expert_map is None:
             from sglang.kernels.ops.moe.moe_align_single_token import (
                 moe_align_single_token,
             )
@@ -436,7 +512,7 @@ class MuseSpark1xFp4Experts(nn.Module):
 
         # Both aligners emit ascending block IDs with inactive blocks first;
         # no expert remapping occurs after this ordering is established.
-        workspace = marlin_make_workspace(hidden_states.device, max_blocks_per_sm=4)
+        workspace = self._marlin_lock_workspace(hidden_states.device)
         cache2 = torch.empty(
             (num_tokens * topk, size_n),
             device=hidden_states.device,

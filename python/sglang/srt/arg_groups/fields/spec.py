@@ -71,6 +71,12 @@ class Spec(msgspec.Struct):
         Optional[int],
         "DFLASH only. Block size (verify window length). Alias of --speculative-num-draft-tokens for DFLASH.",
     ] = None
+    speculative_dflash_kv_on_target_swa: A[
+        bool,
+        "Store an all-sliding-window DFLASH draft on the target's SWA slots. "
+        "Requires a static hybrid-SWA MHA target and FA4 draft attention; "
+        "unsupported combinations fail at startup. KV precision is unchanged.",
+    ] = False
     speculative_domino_candidate_pool_size: A[
         int,
         "Domino only. Size of the approximate block-shared base-logit candidate pool. Set to 0 to score the full vocabulary.",

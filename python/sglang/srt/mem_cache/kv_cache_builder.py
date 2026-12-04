@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import logging
+from contextlib import contextmanager
+
+import torch.distributed as dist
 
 from sglang.srt.layers.dp_attention import get_dp_tp_group
 from sglang.srt.runtime_context import get_exec
@@ -44,7 +47,11 @@ from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
 from sglang.srt.mem_cache.events import KvEventLoraNames
 from sglang.srt.mem_cache.hicache_auto_size import auto_size_hicache
 from sglang.srt.mem_cache.memory_pool import HybridLinearKVPool, MHATokenToKVPool
-from sglang.srt.mem_cache.pool_host.base import _WRITE_BACK_STAGING_PAGE_CHUNK
+from sglang.srt.mem_cache.pool_host.base import (
+    _WRITE_BACK_STAGING_PAGE_CHUNK,
+    host_memory_budget_bytes,
+    host_memory_budget_scope,
+)
 from sglang.srt.mem_cache.pool_host.mha import prepare_mha_write_back_staging
 from sglang.srt.mem_cache.registry import TreeCacheBuildContext, create_tree_cache
 from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
@@ -305,6 +312,39 @@ def validate_decode_radix_cache(
         )
 
 
+def _host_budget_barrier() -> None:
+    if not (dist.is_available() and dist.is_initialized()):
+        return
+    # A joiner builds after rejoining; the serving ranks never reach this call.
+    if get_exec().moe.ep_join_mode is not None:
+        return
+    dist.barrier(group=get_parallel().world_group.cpu_group)
+
+
+@contextmanager
+def _fixed_size_hicache_host_budget(*, enabled: bool):
+    """Book fixed-size target and draft host pools against one startup sample.
+
+    Source: sgl-project/sglang#48950. This baseline has one plain-RAM budget;
+    use its existing sampler and scope without newer allocator dependencies.
+    """
+    memory = get_memory()
+    if (
+        not enabled
+        or memory.hicache_size <= 0
+        or memory.hicache_host_memory_fraction is not None
+    ):
+        yield
+        return
+    # No rank pins until every rank has sampled. Pool counts may differ across
+    # PP stages, so there must be no collective inside a per-pool constructor.
+    _host_budget_barrier()
+    budget = max(host_memory_budget_bytes(), 0)
+    _host_budget_barrier()
+    with host_memory_budget_scope(budget):
+        yield
+
+
 def build_kv_cache(
     *,
     server_args: ServerArgs,
@@ -453,10 +493,15 @@ def build_kv_cache(
         tp_rank=parallel.tp_rank,
         tp_group=parallel.tp_group,
     )
-    with auto_size_hicache(
-        params,
-        hicache_draft_plan,
-        enabled=enable_hierarchical_cache or retraction_backup == "host_pool",
+    with (
+        _fixed_size_hicache_host_budget(
+            enabled=enable_hierarchical_cache or retraction_backup == "host_pool"
+        ),
+        auto_size_hicache(
+            params,
+            hicache_draft_plan,
+            enabled=enable_hierarchical_cache or retraction_backup == "host_pool",
+        ),
     ):
         tree_cache = create_tree_cache(tree_context)
 
