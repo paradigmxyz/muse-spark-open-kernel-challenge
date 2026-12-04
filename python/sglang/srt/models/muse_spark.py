@@ -597,6 +597,7 @@ class MuseSpark1xMoE(nn.Module):
                 intermediate_size=self.intermediate_size,
                 top_k=self.top_k,
                 quant_config=quant_config,
+                pre_expert_norm_eps=self.pre_expert_norm.eps,
             )
         else:
             self.experts = MuseSpark1xBf16Experts(
