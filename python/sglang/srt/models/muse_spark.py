@@ -30,6 +30,10 @@ from sglang.kernels.ops.communication.muse_spark_all_gather_norm_residual import
 from sglang.kernels.ops.gemm.muse_spark_router_gemm import (
     MAX_TOKENS as ROUTER_GEMM_MAX_TOKENS,
 )
+from sglang.kernels.ops.gemm.muse_spark_router_gemm_bf16 import (
+    pack_and_check as pack_router_bf16,
+    router_gemm_bf16,
+)
 from sglang.kernels.ops.gemm.muse_spark_router_gemv_cutedsl import (
     router_gemv_cute,
     router_gemv_cute_eligible,
@@ -221,9 +225,12 @@ class MuseSpark1xRouter(nn.Module):
         self.register_buffer(
             "e_score_correction_bias", torch.zeros(num_experts, dtype=torch.float32)
         )
-        self._split2_hi = None
-        self._split2_lo = None
+        # hi|lo side by side as [hidden, 2 * experts]: one GEMM with fp32 output, the halves summed afterwards.
+        self._split2_hl = None
         self._split2_key = None
+        # The same pair packed for the split-K router kernel (None if it is unavailable).
+        self._split2_packed = None
+        self._split2_packed_key = None
 
     @torch.no_grad()
     def _build_split2(self) -> None:
@@ -233,16 +240,30 @@ class MuseSpark1xRouter(nn.Module):
             return
         hi = w.to(torch.bfloat16)
         lo = (w - hi.to(torch.float32)).to(torch.bfloat16)
-        self._split2_hi = hi.t().contiguous()
-        self._split2_lo = lo.t().contiguous()
+        self._split2_hl = torch.cat([hi, lo], 0).t().contiguous()
         self._split2_key = key
+
+    @torch.no_grad()
+    def _build_split2_packed(self) -> None:
+        # Compiling and self-testing the kernel synchronises, so never do it inside a CUDA-graph capture;
+        # the capture then records the GEMM path for that batch size and the pack happens on a later call.
+        if torch.cuda.is_current_stream_capturing():
+            return
+        self._split2_packed = pack_router_bf16(self.weight.data)
+        self._split2_packed_key = self._split2_key
 
     def forward_split2(self, hidden_states: torch.Tensor) -> torch.Tensor:
         self._build_split2()
+        if self._split2_packed_key != self._split2_key:
+            self._build_split2_packed()
         x = hidden_states.to(torch.bfloat16)
-        acc = torch.mm(x, self._split2_hi, out_dtype=torch.float32)
-        acc += torch.mm(x, self._split2_lo, out_dtype=torch.float32)
-        return acc
+        num_experts = self.weight.shape[0]
+        if self._split2_packed is not None:
+            out = router_gemm_bf16(x, self._split2_packed, num_experts)
+            if out is not None:
+                return out
+        acc = torch.mm(x, self._split2_hl, out_dtype=torch.float32)
+        return acc[:, :num_experts] + acc[:, num_experts:]
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         # Decode-sized FP32 logits: one CuTe GEMV instead of cuBLAS split-K + reduce.

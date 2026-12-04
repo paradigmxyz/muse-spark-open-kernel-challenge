@@ -192,6 +192,11 @@ class MuseSpark1xFp4Experts(nn.Module):
             params_dtype=self.params_dtype,
             extra_weight_attrs={},
         )
+        # Set by process_weights_after_loading when the experts were repacked
+        # for the persistent NVFP4 kernel instead of Marlin.
+        self.use_persistent_moe = False
+        self.persistent_moe_prmt = False
+        self._persistent_layer = None
         if self.use_marlin:
             self.w13_blockscale_swizzled = None
             self.w2_blockscale_swizzled = None
@@ -517,6 +522,46 @@ class MuseSpark1xFp4Experts(nn.Module):
             has_inactive_prefix_count=expert_map is None,
         ).view(num_tokens, topk, size_k), local_topk_ids
 
+    def _forward_persistent(
+        self,
+        hidden_states: torch.Tensor,
+        topk_scores: torch.Tensor,
+        topk_ids: torch.Tensor,
+        post_expert_norm: nn.Module,
+    ) -> torch.Tensor:
+        """The persistent NVFP4 kernel: experts, post-expert norm and the
+        top-k weighted sum in one launch per 384-token chunk (weights were
+        repacked for it instead of Marlin in process_weights_after_loading)."""
+        from sglang.srt.layers.moe import muse_spark_nvfp4_persistent as pmoe
+
+        layer = self._persistent_layer
+        if layer is None or self._post_expert_norm is not post_expert_norm:
+            self.set_post_expert_norm(post_expert_norm)
+            eps = self._post_expert_norm_eps
+            if abs(eps - 1e-8) > 1e-12 or not self._post_expert_norm_weight_first:
+                raise ValueError(
+                    "The persistent NVFP4 MoE kernel applies the post-expert "
+                    "RMSNorm with eps=1e-8 and the weight before the norm; "
+                    f"got eps={eps}, weight_first={self._post_expert_norm_weight_first}."
+                )
+            # The kernel forms 1 + w in FP32 from the zero-centered weight.
+            if post_expert_norm.zero_centered_gamma and float(post_expert_norm.gain_center) == 1.0:
+                norm_w = post_expert_norm.weight.detach()
+            else:
+                norm_w = post_expert_norm._get_effective_weight().detach().float() - 1.0
+            layer = pmoe.PersistentMoeLayer(
+                self.w13_fat,
+                self.w2_fat,
+                self.w13_weight_scale_2,
+                self.w2_weight_scale_2,
+                norm_w,
+                self.local_expert_offset,
+                self.num_local_experts,
+                self.persistent_moe_prmt,
+            )
+            self._persistent_layer = layer
+        return layer.forward(hidden_states, topk_ids, topk_scores)
+
     def _forward_marlin(
         self,
         hidden_states: torch.Tensor,
@@ -538,6 +583,10 @@ class MuseSpark1xFp4Experts(nn.Module):
             )
         if pre_expert_norm is not None:
             hidden_states = pre_expert_norm(hidden_states)
+        if self.use_persistent_moe:
+            return self._forward_persistent(
+                hidden_states, topk_scores, topk_ids, post_expert_norm
+            )
         expert_outputs, local_topk_ids = self._marlin_expert_outputs(
             hidden_states, topk_scores, topk_ids
         )
