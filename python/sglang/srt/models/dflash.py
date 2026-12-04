@@ -143,6 +143,25 @@ def candidate_topk(
         vals, ids = _radix_topk(logits, k)
     if tp:
         return ids.long(), vals, lse
+    if (
+        vals.is_cuda
+        and vals.dtype in (torch.float16, torch.bfloat16, torch.float32)
+        and ids.dtype in (torch.int32, torch.int64)
+        and k > 0
+        and (lse is None or lse.dtype == torch.float32)
+    ):
+        from sglang.kernels.ops.speculative.dflash_candidate_gather import (
+            gather_candidate_topk,
+        )
+
+        return gather_candidate_topk(
+            vals,
+            ids,
+            k,
+            vocab_start=int(lm_head.shard_indices.org_vocab_start_index),
+            partition=lse,
+            all_gather=tensor_model_parallel_all_gather,
+        )
     global_ids = ids.long() + int(lm_head.shard_indices.org_vocab_start_index)
     gathered_vals = tensor_model_parallel_all_gather(vals.float(), dim=-1)
     gathered_ids = tensor_model_parallel_all_gather(global_ids, dim=-1)
