@@ -168,9 +168,9 @@ def moe_wna16_marlin_gemm(
         a.dtype,
         is_ep,
         has_bias,
-        expert_ids_are_sorted and not is_ep,
+        expert_ids_are_sorted,
         zero_inactive_output,
-        has_inactive_prefix_count and expert_ids_are_sorted and not is_ep,
+        has_inactive_prefix_count and expert_ids_are_sorted,
     )
     module.moe_wna16_marlin_gemm(
         a,
