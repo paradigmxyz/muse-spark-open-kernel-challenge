@@ -107,10 +107,11 @@ def _qk_rms_norm_fwd_kernel(
     if HAS_KV_STORE:
         x = tl.where(is_v[:, None], raw.to(tl.float32), x)
         if FP8_KV_STORE:
-            x = tl.minimum(tl.maximum(x, -FP8_MAX), FP8_MAX)
+            # Saturate like torch's E4M3 cast, but keep NaN (min/max would drop it).
+            x = tl.where(x == x, tl.minimum(tl.maximum(x, -FP8_MAX), FP8_MAX), x)
         loc = tl.load(CACHE_LOC + token, mask=row_mask, other=0).to(tl.int64)
-        # Slot zero is reserved for CUDA-graph padding.
-        kv_mask = mask & (loc != 0)[:, None]
+        # Slot zero is reserved for CUDA-graph padding; never write past the pool.
+        kv_mask = mask & ((loc != 0) & (loc >= 0) & (loc < kv_capacity))[:, None]
         kv_head = tl.where(is_v, head - NUM_Q_HEADS - NUM_KV_HEADS, head - NUM_Q_HEADS)
         kv_dst = loc * (NUM_KV_HEADS * D) + kv_head * D
         tl.store(

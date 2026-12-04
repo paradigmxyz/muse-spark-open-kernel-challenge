@@ -14,6 +14,7 @@ as the no-post-norm fallback and reference.
 
 from __future__ import annotations
 
+import functools
 from typing import TYPE_CHECKING, Optional
 
 import torch
@@ -35,6 +36,12 @@ from sglang.srt.layers.muse_spark.muse_spark_nvfp4_moe import (
     MuseSparkNvFp4FusedMoEMethod,
 )
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
+from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
+    eager_on_graph,
+)
+from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.context import (
+    is_in_breakable_cuda_graph,
+)
 from sglang.srt.utils.common import get_device_capability, is_cuda
 
 if TYPE_CHECKING:
@@ -51,6 +58,52 @@ _NVFP4_PER_TOKEN_SCALE_INV = 1.0 / (448.0 * 6.0)
 
 _MARLIN_SHAPE_ALIGNMENT = 64
 _MARLIN_BLOCK_SIZE_M_CANDIDATES = (8, 16, 32, 48, 64)
+
+# On Hopper, Marlin's large-M kernels are compute-bound: a 64-row tile needs every
+# register of an SM for one block, and its MMAs run well below what a dense BF16
+# GEMM reaches. From this many expected routes per expert, a batch dequantizes each
+# local expert once (about the cost of a 256-row GEMM, plus the launches of an
+# eager per-expert loop) and runs dense GEMMs.
+_DENSE_EXPERT_MIN_ROUTES = 256
+# Experts dequantized per kernel launch and run as one gather / activation / scatter;
+# sets the scratch size (BF16: 0.1 GB per expert at 4096 x 4096, per GPU).
+_DENSE_EXPERT_GROUP = 8
+# Routes per gather / GEMM / scatter step. A typical group at the largest prefill
+# chunk fits in one step; skewed routing takes more steps instead of more memory
+# (about 41 KB of temporaries per route).
+_DENSE_EXPERT_MAX_ROWS = 8192
+_DENSE_EXPERT_SCRATCH = {}
+
+
+@functools.lru_cache(maxsize=None)
+def _dense_experts_supported() -> bool:
+    capability = get_device_capability() if is_cuda() else None
+    return capability is not None and capability[0] == 9
+
+
+def _dense_expert_scratch(
+    device: torch.device, size_n: int, size_k: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """BF16 buffers for a group of dequantized experts, shared by every layer."""
+    key = (device, size_n, size_k)
+    scratch = _DENSE_EXPERT_SCRATCH.get(key)
+    if scratch is None:
+        group = _DENSE_EXPERT_GROUP
+        scratch = (
+            torch.empty((group, 2 * size_n, size_k), dtype=torch.bfloat16, device=device),
+            torch.empty((group, size_k, size_n), dtype=torch.bfloat16, device=device),
+        )
+        _DENSE_EXPERT_SCRATCH[key] = scratch
+    return scratch
+
+
+def _nvfp4_marlin_global_scale(processed: torch.Tensor) -> torch.Tensor:
+    """Per-expert global scale without the exponent bias Marlin's dequantization
+    expects (``nvfp4_marlin_process_global_scale``); a power of two, so exact."""
+    exponent_bias = 2 ** (8 - 1) - 2 ** (2 - 1)
+    return (processed.reshape(-1).float() * 2.0 ** -(exponent_bias - 7)).to(
+        processed.dtype
+    )
 
 
 def _resolve_moe_runner_backend():
@@ -128,6 +181,8 @@ class MuseSpark1xFp4Experts(nn.Module):
             inplace=False,
         )
         self.dispatcher = _DirectDispatcher()
+        # Marlin split-K lock buffers by CUDA stream (see _marlin_lock_workspace).
+        self._marlin_workspaces: dict[int, torch.Tensor] = {}
 
         capability = get_device_capability() if is_cuda() else None
         self.use_marlin = self.moe_runner_backend.is_marlin()
@@ -377,13 +432,151 @@ class MuseSpark1xFp4Experts(nn.Module):
         )
         return output.to(out_dtype)
 
+    def _marlin_lock_workspace(self, device: torch.device) -> torch.Tensor:
+        """Marlin's split-K lock buffer, zeroed once and reused by this layer.
+
+        Without atomic add, the last block of every split-K slice resets its
+        lock to zero, so the buffer is all zeros again after each GEMM (the
+        down projection already relies on this when it reuses the gate/up
+        projection's workspace). Buffers are keyed by the CUDA stream that is
+        current when they are first needed: graph runners warm up on their
+        capture stream, so graphs captured there share that stream's buffer,
+        and the caller must not run a graph and eager MoE work that share a
+        buffer concurrently (SGLang's runners execute them serially). A first
+        use during graph capture keeps the per-call allocation, since a
+        zero-fill recorded into a graph would not run until that graph replays.
+        """
+        from sglang.srt.layers.quantization.marlin_utils import marlin_make_workspace
+
+        if torch.cuda.is_current_stream_capturing():
+            cached = self._marlin_workspaces.get(torch.cuda.current_stream().cuda_stream)
+            return (
+                cached
+                if cached is not None
+                else marlin_make_workspace(device, max_blocks_per_sm=4)
+            )
+        key = torch.cuda.current_stream().cuda_stream
+        workspace = self._marlin_workspaces.get(key)
+        if workspace is None or workspace.device != device:
+            workspace = marlin_make_workspace(device, max_blocks_per_sm=4)
+            self._marlin_workspaces[key] = workspace
+        return workspace
+
+    def _uses_dense_experts(self, expected_routes_per_expert: float) -> bool:
+        """Whether this batch runs its experts as dequantized dense GEMMs."""
+        if not self.use_marlin or not _dense_experts_supported():
+            return False
+        if expected_routes_per_expert < _DENSE_EXPERT_MIN_ROUTES:
+            return False
+        if self.w13_weight_scale_2.dtype != torch.bfloat16:
+            return False
+        # The route counts are read on the host: fine eagerly and as an eager break
+        # of a breakable graph, not inside a fully captured graph.
+        return (
+            is_in_breakable_cuda_graph()
+            or not torch.cuda.is_current_stream_capturing()
+        )
+
+    def _dense_expert_outputs_impl(
+        self,
+        hidden_states: torch.Tensor,
+        local_topk_ids: torch.Tensor,
+        out: torch.Tensor,
+    ) -> None:
+        """Fill ``out`` [tokens, topk, hidden] at the local route slots, like the two
+        Marlin GEMMs: each local expert's weights are dequantized to BF16 once and its
+        routed rows run through dense GEMMs. Nonlocal slots stay undefined."""
+        from sglang.kernels.ops.activation.activation import silu_and_mul
+        from sglang.kernels.ops.moe.nvfp4_marlin_dequant import nvfp4_marlin_dequant
+
+        num_tokens, topk = local_topk_ids.shape
+        size_k = hidden_states.shape[1]
+        size_n = self.intermediate_size_per_partition
+        num_experts = self.num_local_experts
+        device = hidden_states.device
+
+        flat_ids = local_topk_ids.reshape(-1)
+        # Nonlocal routes (-1) sort first, then each local expert's routes.
+        order = torch.argsort(flat_ids, stable=True)
+        counts = torch.bincount(flat_ids + 1, minlength=num_experts + 1).tolist()
+        # Per sorted route: its expert's global scale (nonlocal routes are never read).
+        sorted_ids = flat_ids.index_select(0, order).clamp_(min=0)
+        w13_gain = _nvfp4_marlin_global_scale(self.w13_weight_scale_2)
+        w2_gain = _nvfp4_marlin_global_scale(self.w2_weight_scale_2)
+        w13_gain = w13_gain.index_select(0, sorted_ids).unsqueeze_(1)
+        w2_gain = w2_gain.index_select(0, sorted_ids).unsqueeze_(1)
+        w13_dense, w2_dense = _dense_expert_scratch(device, size_n, size_k)
+        out_rows = out.view(num_tokens * topk, size_k)
+        start = counts[0]
+        for first in range(0, num_experts, _DENSE_EXPERT_GROUP):
+            last = min(first + _DENSE_EXPERT_GROUP, num_experts)
+            group_counts = counts[first + 1 : last + 1]
+            total = sum(group_counts)
+            if total == 0:
+                continue
+            stop = start + total
+            nvfp4_marlin_dequant(
+                self.w13_weight, self.w13_weight_scale, w13_dense[: last - first], first
+            )
+            nvfp4_marlin_dequant(
+                self.w2_weight, self.w2_weight_scale, w2_dense[: last - first], first
+            )
+            # Each expert's slice of the sorted routes, as offsets from the group start.
+            bounds = [0]
+            for count in group_counts:
+                bounds.append(bounds[-1] + count)
+            for lo in range(0, total, _DENSE_EXPERT_MAX_ROWS):
+                hi = min(lo + _DENSE_EXPERT_MAX_ROWS, total)
+                pieces = [
+                    (slot, max(bounds[slot], lo) - lo, min(bounds[slot + 1], hi) - lo)
+                    for slot in range(last - first)
+                    if bounds[slot] < hi and bounds[slot + 1] > lo
+                ]
+                routes = order[start + lo : start + hi]
+                # One gather, activation and scatter per step; one GEMM pair per expert.
+                rows = hidden_states.index_select(
+                    0, torch.div(routes, topk, rounding_mode="floor")
+                )
+                gate_up = rows.new_empty((hi - lo, 2 * size_n))
+                for slot, begin, stop_row in pieces:
+                    torch.mm(
+                        rows[begin:stop_row],
+                        w13_dense[slot].t(),
+                        out=gate_up[begin:stop_row],
+                    )
+                gate_up *= w13_gain[start + lo : start + hi]
+                hidden = silu_and_mul(gate_up, rows.new_empty((hi - lo, size_n)))
+                expert_out = rows.new_empty((hi - lo, size_k))
+                for slot, begin, stop_row in pieces:
+                    torch.mm(
+                        hidden[begin:stop_row],
+                        w2_dense[slot].t(),
+                        out=expert_out[begin:stop_row],
+                    )
+                expert_out *= w2_gain[start + lo : start + hi]
+                out_rows.index_copy_(0, routes, expert_out)
+                # Free this step's temporaries before the next step allocates its own.
+                del rows, gate_up, hidden, expert_out
+            start = stop
+
+    # A break of a breakable graph: capture only records the buffers (the routes are
+    # not computed yet), warmup and replay run the body.
+    _dense_expert_outputs = eager_on_graph(
+        True, capture_stub=lambda *args, **kwargs: None
+    )(_dense_expert_outputs_impl)
+
     def _marlin_expert_outputs(
         self,
         hidden_states: torch.Tensor,
         topk_scores: torch.Tensor,
         topk_ids: torch.Tensor,
+        topk_ids_are_local: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Project local routes; finalization skips undefined inactive slots."""
+        """Project local routes; finalization skips undefined inactive slots.
+
+        ``topk_ids_are_local`` means the router already mapped the IDs through
+        ``_expert_map`` (local expert or -1), so the remap is skipped.
+        """
         from sgl_kernel.scalar_type import scalar_types
 
         from sglang.kernels.ops.activation.activation import silu_and_mul
@@ -392,7 +585,6 @@ class MuseSpark1xFp4Experts(nn.Module):
         from sglang.srt.layers.moe.token_dispatcher.standard import (
             _map_topk_ids_to_local_experts,
         )
-        from sglang.srt.layers.quantization.marlin_utils import marlin_make_workspace
 
         hidden_states = hidden_states.contiguous()
         num_tokens, size_k = hidden_states.shape
@@ -402,13 +594,24 @@ class MuseSpark1xFp4Experts(nn.Module):
         expert_map = self._expert_map
 
         local_topk_ids = topk_ids.to(torch.int32)
-        if expert_map is not None:
+        if expert_map is not None and not topk_ids_are_local:
             local_topk_ids = _map_topk_ids_to_local_experts(local_topk_ids, expert_map)
         local_topk_ids = local_topk_ids.contiguous()
         topk_weights = topk_scores.to(torch.float32).contiguous()
 
+        # Nonlocal routes are filtered, so the expected load per expert
+        # uses the global count even when this rank owns only a subset.
+        expected_routes_per_expert = num_tokens * topk / self.global_num_experts
+        if self._uses_dense_experts(expected_routes_per_expert):
+            expert_outputs = torch.empty(
+                (num_tokens, topk, size_k),
+                device=hidden_states.device,
+                dtype=hidden_states.dtype,
+            )
+            self._dense_expert_outputs(hidden_states, local_topk_ids, expert_outputs)
+            return expert_outputs, local_topk_ids
         for block_size_m in _MARLIN_BLOCK_SIZE_M_CANDIDATES:
-            if num_tokens * topk / self.num_local_experts / block_size_m < 0.9:
+            if expected_routes_per_expert / block_size_m < 0.9:
                 break
 
         if num_tokens == 1 and topk <= 32 and expert_map is None:
@@ -422,21 +625,18 @@ class MuseSpark1xFp4Experts(nn.Module):
                 )
             )
         else:
-            align_num_experts = (
-                self.global_num_experts
-                if expert_map is not None
-                else self.num_local_experts
-            )
+            # The IDs address local experts or -1 (nonlocal, the aligner's
+            # inactive bucket), so only the local buckets are needed.
             sorted_token_ids, expert_ids, num_tokens_post_padded = moe_align_block_size(
                 local_topk_ids,
                 block_size_m,
-                align_num_experts,
+                self.num_local_experts,
                 return_inactive_prefix_count=expert_map is None,
             )
 
         # Both aligners emit ascending block IDs with inactive blocks first;
         # no expert remapping occurs after this ordering is established.
-        workspace = marlin_make_workspace(hidden_states.device, max_blocks_per_sm=4)
+        workspace = self._marlin_lock_workspace(hidden_states.device)
         cache2 = torch.empty(
             (num_tokens * topk, size_n),
             device=hidden_states.device,
@@ -524,6 +724,7 @@ class MuseSpark1xFp4Experts(nn.Module):
         topk_ids: torch.Tensor,
         post_expert_norm: Optional[nn.Module],
         pre_expert_norm: Optional[nn.Module] = None,
+        topk_ids_are_local: bool = False,
     ) -> torch.Tensor:
         if post_expert_norm is None:
             raise ValueError(
@@ -539,7 +740,7 @@ class MuseSpark1xFp4Experts(nn.Module):
         if pre_expert_norm is not None:
             hidden_states = pre_expert_norm(hidden_states)
         expert_outputs, local_topk_ids = self._marlin_expert_outputs(
-            hidden_states, topk_scores, topk_ids
+            hidden_states, topk_scores, topk_ids, topk_ids_are_local
         )
         if self._post_expert_norm is not post_expert_norm:
             self.set_post_expert_norm(post_expert_norm)
@@ -644,6 +845,7 @@ class MuseSpark1xFp4Experts(nn.Module):
         ] = None,
         *,
         ar_workspace: FinalizePushWorkspace | None = None,
+        topk_ids_are_local: bool = False,
     ) -> torch.Tensor:
         if self.use_marlin:
             return self._forward_marlin(
@@ -652,7 +854,9 @@ class MuseSpark1xFp4Experts(nn.Module):
                 topk_ids,
                 post_expert_norm,
                 pre_expert_norm=pre_expert_norm,
+                topk_ids_are_local=topk_ids_are_local,
             )
+        assert not topk_ids_are_local, "only the Marlin path takes local routes"
 
         from flashinfer.fused_moe import trtllm_fp4_block_scale_routed_moe
 

@@ -22,6 +22,7 @@ from torch import nn
 from sglang.kernels.ops.attention.muse_spark_qk_norm_rope_store import FusedQKNorm
 from sglang.kernels.ops.communication.muse_spark_all_gather import (
     gemm_ag_supported,
+    projection_gather_arch,
 )
 from sglang.kernels.ops.communication.muse_spark_all_gather_norm_residual import (
     all_gather_norm_residual,
@@ -184,6 +185,16 @@ def _uses_gptq_int4_experts(
 
 @functools.lru_cache(maxsize=1)
 def _split_bf16_router_supported() -> bool:
+    return is_cuda() and get_device_capability()[0] == 9
+
+
+# Without layernorm SP every TP rank holds the same hidden states, so the
+# replicated expert projections would repeat each prefill GEMM on every rank.
+# From this many tokens the rank's row shard plus collectives is cheaper.
+TOKEN_PARALLEL_PROJECTION_MIN_TOKENS = 512
+
+
+def _token_parallel_projection_supported() -> bool:
     return is_cuda() and get_device_capability()[0] == 9
 
 
@@ -375,6 +386,8 @@ class MuseSpark1xAttention(nn.Module):
         if get_memory().enable_unified_memory:
             return None
         backend = get_attn_backend()
+        if not isinstance(backend, TRTLLMHAAttnBackend):
+            return self._fused_kv_store_via_backend(backend, forward_batch)
         pool = get_token_to_kv_pool()
         if not (
             isinstance(backend, TRTLLMHAAttnBackend)
@@ -395,6 +408,46 @@ class MuseSpark1xAttention(nn.Module):
         cache_loc = backend._get_layer_cache_loc(self.attn, forward_batch)
         k_cache = pool.get_key_buffer(self.layer_idx)
         v_cache = pool.get_value_buffer(self.layer_idx)
+        return (
+            k_cache.view(k_cache.shape[0], -1),
+            v_cache.view(v_cache.shape[0], -1),
+            cache_loc,
+        )
+
+    def _fused_kv_store_via_backend(
+        self, backend, forward_batch: ForwardBatch
+    ) -> Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
+        """The cache rows a backend exposes to fused writers (e.g. FA3).
+
+        The fused QK-norm/RoPE kernel then stores the final K and the raw V
+        itself (an FP8 cache gets the BF16-rounded values cast to E4M3, as the
+        backend's own write would) and emits FP8 queries for an FP8 cache, so
+        the separate K/V casts, the cache store and the query cast are skipped.
+        """
+        if not (
+            self.attn.k_scale is None
+            and self.attn.v_scale is None
+            and forward_batch.dcp_kv_mask is None
+            and (
+                forward_batch.forward_mode.is_decode()
+                or forward_batch.forward_mode.is_target_verify()
+            )
+            and not is_cp_active(forward_batch)
+        ):
+            return None
+        buffers = backend.get_fused_kv_write_buffers(
+            self.attn, forward_batch, allow_fp8=True
+        )
+        if buffers is None:
+            return None
+        k_cache, v_cache, cache_loc = buffers
+        if not (
+            k_cache.dtype in (torch.bfloat16, torch.float8_e4m3fn)
+            and v_cache.dtype == k_cache.dtype
+            and k_cache.is_contiguous()
+            and v_cache.is_contiguous()
+        ):
+            return None
         return (
             k_cache.view(k_cache.shape[0], -1),
             v_cache.view(v_cache.shape[0], -1),
@@ -547,7 +600,7 @@ class MuseSpark1xMoE(nn.Module):
             self.pre_expert_proj is not None
             and self.tp_size in (4, 8)
             and torch.cuda.is_available()
-            and torch.cuda.get_device_capability() == (10, 3)
+            and projection_gather_arch()
         ):
             ca_comm = get_parallel().tp_group.ca_comm
             reserve_projection_workspace(
@@ -633,6 +686,24 @@ class MuseSpark1xMoE(nn.Module):
             self.side_stream = torch.cuda.Stream()
         return self.side_stream
 
+    def _routes_to_local_experts(self, sp_active: bool) -> bool:
+        """Whether the fused router should emit local expert IDs directly.
+
+        The Marlin EP path only needs each route's local expert (or -1 for a
+        route owned by another rank); mapping inside the router replaces a
+        separate remap of the top-k IDs. Global IDs are kept whenever a
+        consumer needs them: routed-expert capture, the router's own
+        activated-expert capture buffer, and the SP dispatcher.
+        """
+        return (
+            self.nvfp4_checkpoint
+            and getattr(self.experts, "use_marlin", False)
+            and getattr(self.experts, "_expert_map", None) is not None
+            and not sp_active
+            and get_global_experts_capturer() is None
+            and getattr(self._routing_op(), "sol_topk_out", None) is None
+        )
+
     def _routing_op(self) -> FusedMuseSparkRouting:
         """The fused router: sigmoid, biased top-k, gather, renormalise, scale.
 
@@ -664,6 +735,70 @@ class MuseSpark1xMoE(nn.Module):
         ):
             return self._forward_dp_attention(hidden_states, forward_batch)
         return self._forward_tp(hidden_states, router_input, forward_batch)
+
+    def _uses_token_parallel_projections(self, num_tokens: int) -> bool:
+        """Whether this batch runs the expert projections token-parallel.
+
+        Each TP rank projects its 1/TP row shard: the pre-projection output is
+        all-gathered, and the expert all-reduce becomes a reduce-scatter so the
+        post-projection also runs on the shard before an all-gather. Every row
+        sees the same arithmetic; only the split of rows across ranks changes.
+        """
+        if not (
+            self.pre_expert_proj is not None
+            and self.post_expert_proj is not None
+            and not _is_cpu
+            and self.tp_size > 1
+            and self.moe_tp_size == 1
+            and num_tokens >= TOKEN_PARALLEL_PROJECTION_MIN_TOKENS
+            and not getattr(get_forward(), "sp_active", False)
+            and _token_parallel_projection_supported()
+        ):
+            return False
+        # Only where the expert all-reduce would leave the custom all-reduce
+        # for NCCL anyway: below that size one custom all-reduce is cheaper
+        # than three NCCL collectives for the GEMM work the shard saves.
+        ca_comm = get_parallel().tp_group.ca_comm
+        if ca_comm is None:
+            return True
+        expert_sum = torch.empty(
+            (num_tokens, self.expert_hidden_size), dtype=torch.bfloat16, device="meta"
+        )
+        try:
+            return not ca_comm.should_custom_ar(expert_sum)
+        except Exception:  # noqa: BLE001  (a communicator that needs real memory)
+            return False
+
+    @staticmethod
+    def _token_shard(x: torch.Tensor) -> torch.Tensor:
+        """This rank's equal-size row shard of ``x``, zero-padded past the end."""
+        group = get_parallel().tp_group
+        rows = -(-x.shape[0] // group.world_size)
+        start = min(group.rank_in_group * rows, x.shape[0])
+        shard = x[start : start + rows]
+        if shard.shape[0] < rows:
+            shard = F.pad(shard, (0, 0, 0, rows - shard.shape[0]))
+        return shard
+
+    @staticmethod
+    def _gather_tokens(shard: torch.Tensor, num_tokens: int) -> torch.Tensor:
+        """All-gather equal row shards in rank order and drop the padding rows."""
+        group = get_parallel().tp_group
+        out = shard.new_empty((shard.shape[0] * group.world_size, shard.shape[1]))
+        group.all_gather_into_tensor(out, shard.contiguous())
+        return out[:num_tokens]
+
+    def _reduce_scatter_and_unpool(self, output: torch.Tensor) -> torch.Tensor:
+        """Token-parallel tail: reduce-scatter the expert sum, project, gather."""
+        group = get_parallel().tp_group
+        num_tokens = output.shape[0]
+        rows = -(-num_tokens // group.world_size)
+        if rows * group.world_size != num_tokens:
+            output = F.pad(output, (0, 0, 0, rows * group.world_size - num_tokens))
+        reduced = output.new_empty((rows, output.shape[1]))
+        group.reduce_scatter_tensor(reduced, output.contiguous())
+        projected = bf16_gemm_dispatch(reduced, self.post_expert_proj.weight, None)
+        return self._gather_tokens(projected, num_tokens)
 
     def _forward_tp(
         self,
@@ -705,11 +840,17 @@ class MuseSpark1xMoE(nn.Module):
                 )
                 ar_workspace.fallback_logged = True
             ar_workspace = None
+        token_parallel = ar_workspace is None and self._uses_token_parallel_projections(
+            hidden_states.shape[0]
+        )
         output = self._forward_experts(
             hidden_states,
             router_input,
             ar_workspace=ar_workspace,
+            token_parallel=token_parallel,
         )
+        if token_parallel:
+            return self._reduce_scatter_and_unpool(output)
         return self._reduce_and_unpool(output, already_reduced=ar_workspace is not None)
 
     def _reduce_and_unpool(
@@ -774,6 +915,7 @@ class MuseSpark1xMoE(nn.Module):
         router_input: Optional[torch.Tensor] = None,
         *,
         ar_workspace=None,
+        token_parallel: bool = False,
     ) -> torch.Tensor:
         if hidden_states.shape[0] == 0:
             return hidden_states.new_zeros((0, self.expert_hidden_size))
@@ -806,12 +948,19 @@ class MuseSpark1xMoE(nn.Module):
             expert_input = hidden_states
         elif _is_cpu:
             expert_input, _ = self.pre_expert_proj(hidden_states)
+        elif token_parallel:
+            expert_input = self._gather_tokens(
+                bf16_gemm_dispatch(
+                    self._token_shard(hidden_states), self.pre_expert_proj.weight, None
+                ),
+                hidden_states.shape[0],
+            )
         else:
             comm = get_parallel().tp_group.ca_comm if self.tp_size > 1 else None
             if (
                 self.tp_size in (4, 8)
                 and not sp_active
-                and torch.cuda.get_device_capability(hidden_states.device) == (10, 3)
+                and projection_gather_arch(hidden_states.device)
                 and gemm_ag_supported(comm, hidden_states, self.pre_expert_proj.weight)
             ):
                 expert_input = gemm_ag(comm, hidden_states, self.pre_expert_proj.weight)
@@ -823,6 +972,21 @@ class MuseSpark1xMoE(nn.Module):
             prepared_input = self.experts.prepare_input(
                 expert_input, self.pre_expert_norm
             )
+        # Marlin normalizes the expert input itself after the router join;
+        # doing it here instead overlaps it with the side-stream router.
+        norm_before_join = (
+            self.nvfp4_checkpoint
+            and getattr(self.experts, "use_marlin", False)
+            and self.pre_expert_norm is not None
+            and not sp_active
+        )
+        if norm_before_join:
+            expert_input = self.pre_expert_norm(expert_input)
+        local_routes = self._routes_to_local_experts(sp_active)
+        routing_op = self._routing_op()
+        routing_op.set_local_expert_mapping(
+            self.experts._expert_map if local_routes else None
+        )
         with (
             torch.cuda.stream(side_stream)
             if use_side_stream
@@ -833,7 +997,7 @@ class MuseSpark1xMoE(nn.Module):
                 if use_split2
                 else self.gate(router_input)
             )
-            topk_scores, topk_ids, packed_topk_ids = self._routing_op()(
+            topk_scores, topk_ids, packed_topk_ids = routing_op(
                 None, router_logits, self.top_k, True, want_packed=True
             )
         if use_side_stream:
@@ -867,10 +1031,11 @@ class MuseSpark1xMoE(nn.Module):
                 topk_scores,
                 topk_ids,
                 self.experts.post_expert_norm,
-                pre_expert_norm=self.pre_expert_norm,
+                pre_expert_norm=None if norm_before_join else self.pre_expert_norm,
                 prepared_input=prepared_input,
                 packed_topk_ids=packed_topk_ids,
                 ar_workspace=ar_workspace,
+                topk_ids_are_local=local_routes,
             )
         else:
             if self.pre_expert_norm is not None:
