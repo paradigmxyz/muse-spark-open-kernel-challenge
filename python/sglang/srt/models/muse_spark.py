@@ -41,6 +41,7 @@ from sglang.kernels.ops.layernorm.muse_spark_norm_residual import (
 from sglang.kernels.ops.moe.muse_spark_routing import (
     FusedMuseSparkRouting,
 )
+from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.configs.muse_spark import (
     MuseSparkTextConfig,
     should_skip_weight_loading,
@@ -95,7 +96,7 @@ from sglang.srt.model_executor.forward_context import (
     get_token_to_kv_pool,
 )
 from sglang.srt.model_loader.weight_utils import default_weight_loader
-from sglang.srt.runtime_context import get_forward, get_memory, get_parallel
+from sglang.srt.runtime_context import get_exec, get_forward, get_memory, get_parallel
 from sglang.srt.state_capturer.routed_experts import get_global_experts_capturer
 from sglang.srt.utils import add_prefix, is_cpu, use_intel_amx_backend
 from sglang.srt.utils.common import get_device_capability, is_cuda
@@ -543,6 +544,23 @@ class MuseSpark1xMoE(nn.Module):
         else:
             self.pre_expert_proj = None
             self.post_expert_proj = None
+        # Only shard large replicated projections within a single Hopper node.
+        # Keep each output slice tile-aligned and large enough to justify a gather.
+        self._can_shard_input_projection = (
+            self.pre_expert_proj is not None
+            and self.tp_size in (4, 8)
+            and self.ep_size == self.tp_size
+            and is_cuda()
+            and torch.cuda.get_device_capability() == (9, 0)
+            and parallel.nnodes == 1
+            and parallel.dp_size == 1
+            and parallel.attn_tp_size == self.tp_size
+            and parallel.attn_dcp_size == 1
+            and not get_exec().deterministic.enable_deterministic_inference
+            and self.expert_hidden_size % (16 * self.tp_size) == 0
+            and self.hidden_size % 16 == 0
+            and self.pre_expert_proj.weight.numel() >= 8 * 1024 * 1024
+        )
         if (
             self.pre_expert_proj is not None
             and self.tp_size in (4, 8)
@@ -709,6 +727,7 @@ class MuseSpark1xMoE(nn.Module):
             hidden_states,
             router_input,
             ar_workspace=ar_workspace,
+            forward_batch=forward_batch,
         )
         return self._reduce_and_unpool(output, already_reduced=ar_workspace is not None)
 
@@ -774,6 +793,7 @@ class MuseSpark1xMoE(nn.Module):
         router_input: Optional[torch.Tensor] = None,
         *,
         ar_workspace=None,
+        forward_batch: Optional[ForwardBatch] = None,
     ) -> torch.Tensor:
         if hidden_states.shape[0] == 0:
             return hidden_states.new_zeros((0, self.expert_hidden_size))
@@ -807,18 +827,43 @@ class MuseSpark1xMoE(nn.Module):
         elif _is_cpu:
             expert_input, _ = self.pre_expert_proj(hidden_states)
         else:
-            comm = get_parallel().tp_group.ca_comm if self.tp_size > 1 else None
+            weight = self.pre_expert_proj.weight
+            tp_group = get_parallel().tp_group if self.tp_size > 1 else None
+            comm = tp_group.ca_comm if tp_group is not None else None
             if (
                 self.tp_size in (4, 8)
                 and not sp_active
                 and torch.cuda.get_device_capability(hidden_states.device) == (10, 3)
-                and gemm_ag_supported(comm, hidden_states, self.pre_expert_proj.weight)
+                and gemm_ag_supported(comm, hidden_states, weight)
             ):
-                expert_input = gemm_ag(comm, hidden_states, self.pre_expert_proj.weight)
-            else:
-                expert_input = bf16_gemm_dispatch(
-                    hidden_states, self.pre_expert_proj.weight, None
+                expert_input = gemm_ag(comm, hidden_states, weight)
+            elif (
+                self._can_shard_input_projection
+                and tp_group.world_size == self.tp_size
+                and not sp_active
+                and forward_batch is not None
+                and (
+                    forward_batch.forward_mode.is_decode()
+                    or forward_batch.forward_mode.is_target_verify()
                 )
+                and not is_batch_invariant_mode_enabled()
+                and not torch.are_deterministic_algorithms_enabled()
+                and hidden_states.ndim == 2
+                and hidden_states.is_cuda
+                and hidden_states.dtype == weight.dtype == torch.bfloat16
+                and hidden_states.is_contiguous()
+                and weight.is_contiguous()
+                and not (hidden_states.requires_grad or weight.requires_grad)
+                # For [M,K] @ [N,K].T the ratio of saved weight reads to
+                # gathered output bytes is K/M. Avoid communication-heavy shapes.
+                and 32 * hidden_states.shape[0] <= self.hidden_size
+            ):
+                width = self.expert_hidden_size // tp_group.world_size
+                shard = weight.narrow(0, tp_group.rank_in_group * width, width)
+                local = bf16_gemm_dispatch(hidden_states, shard, None)
+                expert_input = tp_group.all_gather(local, dim=-1)
+            else:
+                expert_input = bf16_gemm_dispatch(hidden_states, weight, None)
         if prepare_early:
             prepared_input = self.experts.prepare_input(
                 expert_input, self.pre_expert_norm
