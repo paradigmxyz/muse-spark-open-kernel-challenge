@@ -437,9 +437,25 @@ def fused_marlin_moe(
         if routed_scaling_factor is None:
             routed_scaling_factor = 1.0
 
-        moe_sum_reduce(
-            intermediate_cache3,
-            output,
-            routed_scaling_factor,
-        )
+        # The down GEMM already folded the per-token top-k router weights
+        # into its output (mul_topk_weights=True above), so with a unit
+        # routed scaling factor the combine is a plain sum over the top-k
+        # dim -- the same situation as the MXFP4 branch. Use the faster JIT
+        # sum kernel there; fall back to moe_sum_reduce otherwise.
+        if (
+            routed_scaling_factor == 1.0
+            and intermediate_cache3.dtype == torch.bfloat16
+            and intermediate_cache3.is_contiguous()
+            and output.is_contiguous()
+            and intermediate_cache3.shape[-1] % 8 == 0
+        ):
+            from sglang.kernels.ops.moe.moe_topk_sum import moe_topk_sum
+
+            moe_topk_sum(intermediate_cache3, output)
+        else:
+            moe_sum_reduce(
+                intermediate_cache3,
+                output,
+                routed_scaling_factor,
+            )
         return output
