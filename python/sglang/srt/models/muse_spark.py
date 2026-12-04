@@ -252,6 +252,9 @@ class MuseSpark1xRouter(nn.Module):
 
 
 class MuseSpark1xAttention(nn.Module):
+    # Set by muse_spark_attention_sm90.prepare_model (sm_90, off by default) once its kernel passed the load-time self test.
+    _sm90_attn_cfg = None
+
     def __init__(self, config: MuseSparkTextConfig, layer_idx: int, prefix: str):
         super().__init__()
         self.layer_idx = layer_idx
@@ -410,6 +413,14 @@ class MuseSpark1xAttention(nn.Module):
         if hidden_states.shape[0] == 0:
             return hidden_states
         qkv, _ = self.qkv_proj(hidden_states)
+        if self._sm90_attn_cfg is not None:
+            from sglang.srt.layers.muse_spark import muse_spark_attention_sm90
+
+            # QK norm, RoPE, FP8 KV store, attention, output norm and gate in one launch; None for shapes it does not cover.
+            fused = muse_spark_attention_sm90.attention(self, qkv, forward_batch)
+            if fused is not None:
+                output, _ = self.o_proj(fused)
+                return output
         split_sizes = [self.q_size, self.kv_size, self.kv_size]
         if self.use_o_gate:
             q, k, v, o_gate = qkv.split(split_sizes + [self.q_size], dim=-1)
@@ -1614,6 +1625,13 @@ class MuseSparkTextForCausalLM(nn.Module):
         if skipped:
             logger.info("Skipped %d non-text or unused checkpoint tensors", skipped)
         self.post_load_weights()
+
+    @torch.no_grad()
+    def precompile_kernels_after_loading(self) -> None:
+        # Optional sm_90 kernels: built and self-tested here, before KV sizing and graph capture; off by default.
+        from sglang.srt.layers.muse_spark import muse_spark_sm90_kernels
+
+        muse_spark_sm90_kernels.after_loading(self)
 
     @torch.no_grad()
     def post_load_weights(self) -> None:

@@ -1551,6 +1551,8 @@ class Envs:
     # Speculative decoding
     # ===================================================================
     SGLANG_ENABLE_OVERLAP_PLAN_STREAM = EnvBool(False)
+    # Log per-position draft acceptance and the prefill / decode time split every 30 s (diagnostics, host counters only).
+    SGLANG_LOG_SPEC_ACCEPT_STATS = EnvBool(False)
     # Experimental: allow pipeline parallelism x speculative decoding
     # (EAGLE/MTP). Off by default; see the PP+spec RFC for constraints
     # (non-overlap schedule, no DP attention).
@@ -2029,6 +2031,21 @@ class Envs:
     SGLANG_USE_CUSTOM_ROUTER_SUM = EnvBoolWithAlias(
         False, deprecated_name="SGLANG_USE_TRITON_ROUTER_SUM"
     )
+    # sm_90 kernels for Muse Spark (layers/muse_spark/muse_spark_*_sm90.py, team paldee), all off by default;
+    # each falls back to the stock path on any failure.
+    SGLANG_MUSE_SPARK_SM90_MOE = EnvBool(True)
+    SGLANG_MUSE_SPARK_SM90_MOE_PREFILL_GEMM = EnvBool(True)
+    SGLANG_MUSE_SPARK_SM90_MOE_PREFILL_MIN_TOKENS = EnvInt(1024)
+    SGLANG_MUSE_SPARK_SM90_MOE_PREFILL_MAX_TOKENS = EnvInt(8192)
+    SGLANG_MUSE_SPARK_SM90_MOE_FAULT_TEST = EnvBool(False)
+    SGLANG_MUSE_SPARK_SM90_ATTN = EnvBool(True)
+    SGLANG_MUSE_SPARK_SM90_ATTN_QLENS = EnvStr("")
+    SGLANG_MUSE_SPARK_SM90_ATTN_LAYERS = EnvStr("all")
+    SGLANG_MUSE_SPARK_SM90_ATTN_GUARD = EnvBool(False)
+    SGLANG_MUSE_SPARK_SM90_ATTN_FAULT_TEST = EnvBool(False)
+    SGLANG_MUSE_SPARK_SM90_ATTN_VALIDATE = EnvBool(False)
+    # Marlin MoE: one zeroed lock workspace per device instead of a fresh torch.zeros per layer call.
+    SGLANG_MUSE_SPARK_MARLIN_WORKSPACE_CACHE = EnvBool(False)
 
     # ===================================================================
     # MiniMax M3

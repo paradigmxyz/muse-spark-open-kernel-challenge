@@ -29,6 +29,7 @@ from sglang.srt.managers.schedule_batch import (
     ScheduleBatch,
     mamba_lazy_spec_in_window,
 )
+from sglang.srt.managers.scheduler_components import spec_accept_stats
 from sglang.srt.mem_cache.common import (
     checkpoint_kv_cache,
     release_kv_cache,
@@ -266,6 +267,13 @@ class SchedulerBatchResultProcessor:
         if self.is_generation:
             if result.copy_done is not None:
                 result.copy_done.synchronize()
+            if spec_accept_stats.ENABLED:
+                spec_accept_stats.on_batch_done(
+                    "prefill",
+                    len(batch.reqs),
+                    sum(batch.extend_lens or ()),
+                    self.metrics_reporter.is_stats_logging_rank,
+                )
             auxiliary_output_starts = self.snapshot_auxiliary_output_starts(
                 batch, result
             )
@@ -786,6 +794,8 @@ class SchedulerBatchResultProcessor:
             length - num_non_draft for length in accept_lens
         ]
         result.num_correct_drafts = sum(result.num_correct_drafts_per_req_cpu)
+        if spec_accept_stats.ENABLED:
+            spec_accept_stats.on_decode(len(batch.reqs), result.num_correct_drafts_per_req_cpu)
 
         block_accept_lens = (
             result.block_accept_lens.tolist()
@@ -956,6 +966,12 @@ class SchedulerBatchResultProcessor:
     ):
         if result.copy_done is not None:
             result.copy_done.synchronize()
+        if spec_accept_stats.ENABLED:
+            spec_accept_stats.on_batch_done(
+                "decode",
+                len(batch.reqs),
+                log=self.metrics_reporter.is_stats_logging_rank,
+            )
         auxiliary_output_starts = self.snapshot_auxiliary_output_starts(batch, result)
         auxiliary_output = result.auxiliary_host_output
         if result.routed_experts_output is not None:

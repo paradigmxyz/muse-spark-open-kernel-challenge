@@ -29,6 +29,7 @@ from sglang.srt.layers.logprob_processor import compute_spec_logprobs
 from sglang.srt.lora.layers import unwrap_lora_layer
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.scheduler import GenerationBatchResult
+from sglang.srt.managers.scheduler_components import spec_accept_stats
 from sglang.srt.managers.tp_worker import TpModelWorker
 from sglang.srt.mem_cache.kv_loc_plan import KVLocPlan
 from sglang.srt.mem_cache.memory_pool import KVWriteLoc
@@ -2896,6 +2897,9 @@ class DFlashWorkerV2(BaseSpecWorker):
                 logits_output.next_token_logits = target_lp.finish_deferred_gather(
                     logits_output.next_token_logits
                 )
+        if spec_accept_stats.ENABLED:
+            # Greedy fast path (sharded argmax) vs full-logit gather: tells greedy from sampled traffic.
+            spec_accept_stats.on_verify_path(target_predict is not None)
 
         grammar_mask = None
         if batch.has_grammar:

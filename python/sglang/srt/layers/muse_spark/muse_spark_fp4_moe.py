@@ -29,8 +29,10 @@ from sglang.kernels.ops.layernorm.muse_spark_rmsnorm_nvfp4_quant import (
 from sglang.kernels.ops.moe.muse_spark_post_expert_finalize_triton import (
     fused_post_expert_norm_weighted_sum,
 )
+from sglang.srt.environ import envs
 from sglang.srt.layers.moe import MoeRunnerBackend, get_moe_runner_backend
 from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
+from sglang.srt.layers.muse_spark import muse_spark_moe_sm90
 from sglang.srt.layers.muse_spark.muse_spark_nvfp4_moe import (
     MuseSparkNvFp4FusedMoEMethod,
 )
@@ -51,6 +53,23 @@ _NVFP4_PER_TOKEN_SCALE_INV = 1.0 / (448.0 * 6.0)
 
 _MARLIN_SHAPE_ALIGNMENT = 64
 _MARLIN_BLOCK_SIZE_M_CANDIDATES = (8, 16, 32, 48, 64)
+
+
+_MARLIN_WORKSPACES: dict = {}
+
+
+def _marlin_workspace(device: torch.device) -> torch.Tensor:
+    """Marlin's lock workspace (zeroed; the kernel leaves it zeroed). With SGLANG_MUSE_SPARK_MARLIN_WORKSPACE_CACHE one per device
+    serves every MoE layer, which run in stream order; otherwise, and while capturing before it exists, a fresh one per call."""
+    from sglang.srt.layers.quantization.marlin_utils import marlin_make_workspace
+
+    ws = _MARLIN_WORKSPACES.get(device)
+    if ws is not None:
+        return ws
+    ws = marlin_make_workspace(device, max_blocks_per_sm=4)
+    if envs.SGLANG_MUSE_SPARK_MARLIN_WORKSPACE_CACHE.get() and not torch.cuda.is_current_stream_capturing():
+        _MARLIN_WORKSPACES[device] = ws
+    return ws
 
 
 def _resolve_moe_runner_backend():
@@ -128,6 +147,10 @@ class MuseSpark1xFp4Experts(nn.Module):
             inplace=False,
         )
         self.dispatcher = _DirectDispatcher()
+        # sm_90 MoE kernel (muse_spark_moe_sm90, off by default): pending = checkpoint tensors kept for its prepare_model,
+        # weights = the kernel's layout once it took the layer over.
+        self._sm90_moe_pending = False
+        self._sm90_moe = None
 
         capability = get_device_capability() if is_cuda() else None
         self.use_marlin = self.moe_runner_backend.is_marlin()
@@ -392,7 +415,6 @@ class MuseSpark1xFp4Experts(nn.Module):
         from sglang.srt.layers.moe.token_dispatcher.standard import (
             _map_topk_ids_to_local_experts,
         )
-        from sglang.srt.layers.quantization.marlin_utils import marlin_make_workspace
 
         hidden_states = hidden_states.contiguous()
         num_tokens, size_k = hidden_states.shape
@@ -436,7 +458,7 @@ class MuseSpark1xFp4Experts(nn.Module):
 
         # Both aligners emit ascending block IDs with inactive blocks first;
         # no expert remapping occurs after this ordering is established.
-        workspace = marlin_make_workspace(hidden_states.device, max_blocks_per_sm=4)
+        workspace = _marlin_workspace(hidden_states.device)
         cache2 = torch.empty(
             (num_tokens * topk, size_n),
             device=hidden_states.device,
@@ -646,6 +668,10 @@ class MuseSpark1xFp4Experts(nn.Module):
         ar_workspace: FinalizePushWorkspace | None = None,
     ) -> torch.Tensor:
         if self.use_marlin:
+            if self._sm90_moe is not None:
+                return muse_spark_moe_sm90.forward(
+                    self, hidden_states, topk_scores, topk_ids, post_expert_norm, pre_expert_norm
+                )
             return self._forward_marlin(
                 hidden_states,
                 topk_scores,
