@@ -138,10 +138,86 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
                 delattr(layer, native)
         return result
 
+    @torch.no_grad()
+    def restore_weights_before_loading(self, layer):
+        bank = getattr(layer, "sm90_grouped_experts", None)
+        if bank is None:
+            return super().restore_weights_before_loading(layer)
+        if hasattr(layer, "gate_up_proj"):
+            return
+        from sglang.kernels.ops.quantization.nvfp4_sm90_repack import checkpoint_views
+
+        for name, packed, n, k, gated in (
+            ("gate_up_proj", bank.w13, 2 * bank.intermediate, bank.hidden, True),
+            ("down_proj", bank.w2, bank.hidden, bank.intermediate, False),
+        ):
+            w, sf = checkpoint_views(packed, n, k, gated)
+            layer.register_parameter(name, torch.nn.Parameter(w, requires_grad=False))
+            layer.register_parameter(
+                name + "_weight_scale", torch.nn.Parameter(sf, requires_grad=False)
+            )
+
+    @torch.no_grad()
+    def _process_weights_for_grouped(self, layer):
+        from sglang.kernels.ops.quantization.nvfp4_sm90_repack import (
+            repack_modelopt_nvfp4_moe_for_sm90,
+        )
+        from sglang.srt.layers.quantization.marlin_utils_fp4 import (
+            nvfp4_marlin_global_scale_value,
+            nvfp4_marlin_process_global_scale,
+        )
+
+        def effective_scale(scale):
+            encoded = nvfp4_marlin_process_global_scale(scale.to(layer.params_dtype))
+            return nvfp4_marlin_global_scale_value(encoded).float()
+
+        layer.sm90_grouped_experts = repack_modelopt_nvfp4_moe_for_sm90(
+            layer.gate_up_proj,
+            layer.gate_up_proj_weight_scale,
+            effective_scale(layer.gate_up_proj_weight_scale_2[:, 0]),
+            layer.down_proj,
+            layer.down_proj_weight_scale,
+            effective_scale(layer.down_proj_weight_scale_2),
+            out=layer.sm90_grouped_experts,
+        )
+        layer._expanded_global_scales = None
+        for name in ("gate_up_proj", "down_proj"):
+            delattr(layer, name)
+            delattr(layer, name + "_weight_scale")
+
     def process_weights_after_loading(self, layer):
         """Prepare the TRT-LLM layout from native HF parameters in place."""
         backend = getattr(self, "_moe_runner_backend", None)
         if backend is not None and backend.is_marlin():
+            from sglang.srt.runtime_context import get_context, get_exec
+
+            if getattr(layer, "sm90_grouped_experts", None) is not None:
+                if hasattr(layer, "gate_up_proj"):
+                    self._process_weights_for_grouped(layer)
+                return
+            config = (
+                get_exec()
+                if get_context().is_config_namespace_published("exec")
+                else None
+            )
+            if (
+                config is not None
+                and config.moe.muse_sm90_moe != "off"
+                and not config.moe.enable_eplb
+                and config.moe.ep_num_redundant_experts == 0
+                and config.offload.cpu_offload_gb <= 0
+                and config.offload.offload_group_size <= 0
+                and layer.gate_up_proj.is_cuda
+                and torch.cuda.get_device_capability(layer.gate_up_proj.device)
+                == (9, 0)
+                and layer.params_dtype == torch.bfloat16
+                and layer.hidden_size % 256 == 0
+                and layer.intermediate_size_per_partition % 128 == 0
+                and 1 <= layer.num_local_experts <= 1024
+                and self.quant_config.group_size == 16
+            ):
+                layer.sm90_expand_prefill = config.moe.muse_sm90_moe == "hybrid"
+                return self._process_weights_for_grouped(layer)
             return self._process_weights_for_marlin(layer)
         input_scale = layer.gate_up_proj_input_scale.max().float()
         output_scale = layer.down_proj_input_scale.max().float()
