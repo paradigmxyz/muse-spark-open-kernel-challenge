@@ -112,6 +112,9 @@ from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_r
 from sglang.srt.hardware_backend.mlx.runtime import use_mlx
 from sglang.srt.layers.dp_attention import get_dp_tp_group
 from sglang.srt.layers.moe import initialize_moe_config
+from sglang.srt.layers.muse_spark.muse_spark_humming_moe import (
+    log_moe_backend_summary,
+)
 from sglang.srt.layers.quantization.fp4_utils import initialize_fp4_gemm_config
 from sglang.srt.layers.quantization.fp8_utils import initialize_fp8_gemm_config
 from sglang.srt.layers.quantization.unquant import initialize_bf16_gemm_config
@@ -330,6 +333,7 @@ from sglang.srt.rust_server.server import RustServer
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
 from sglang.srt.server_args import PortArgs, ServerArgs
 from sglang.srt.session.session_controller import SessionController
+from sglang.srt.speculative.accstat import accstat_on_idle
 from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
 from sglang.srt.speculative.dflash_utils import validate_dflash_request
 from sglang.srt.speculative.eagle_utils import (
@@ -369,6 +373,7 @@ from sglang.srt.utils.hf_transformers_utils import (
     resolve_image_processor_backend,
 )
 from sglang.srt.utils.numa_utils import get_numa_node_if_available, numa_bind_to_node
+from sglang.srt.utils.startup_env_probe import log_startup_env_probe
 from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 from sglang.srt.utils.weight_versions import (
     compute_weight_version_spans,
@@ -1274,6 +1279,10 @@ class Scheduler(
                 f"{'available_cpu_mem' if self.device == 'cpu' else 'available_gpu_mem'}="
                 f"{self.startup_available_gpu_memory_gb:.2f} GB"
             )
+            # ENVPROBE (logging only): what an on-disk JIT kernel cache needs from this host.
+            log_startup_env_probe()
+            # Logging only: the backend Muse's NVFP4 experts run on, when humming was requested.
+            log_moe_backend_summary()
 
     def emit_metrics_constants(self) -> None:
         if not get_observability().enable_metrics:
@@ -5271,6 +5280,8 @@ class Scheduler(
                 time.sleep(0)
             return
         self.metrics_reporter.record_scheduler_idle()
+        # ACCSTAT (logging only): print the cumulative summary once the server goes quiet.
+        accstat_on_idle()
 
         if self.enable_unified_memory:
             try:

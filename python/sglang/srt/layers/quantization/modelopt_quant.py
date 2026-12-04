@@ -2366,6 +2366,10 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
         quant_config: NVFP4 Quant Config
     """
 
+    # True in subclasses whose layers implement a humming W4A16 forward; this
+    # generic method has none, so it keeps rejecting humming below Blackwell.
+    serves_humming_w4a16 = False
+
     def __init__(self, quant_config: ModelOptFp4Config):
         self.quant_config = quant_config
         moe_runner_backend = get_moe_runner_backend()
@@ -2378,7 +2382,9 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
             capability = get_device_capability()
             use_marlin_fallback = (8, 0) <= capability < (10, 0)
         else:
-            use_marlin_fallback = moe_runner_backend.is_marlin()
+            use_marlin_fallback = moe_runner_backend.is_marlin() or (
+                moe_runner_backend.is_humming() and self.serves_humming_w4a16
+            )
         if not get_platform().is_blackwell and not use_marlin_fallback:
             raise ValueError(
                 "Current platform does not support NVFP4"
