@@ -12,6 +12,7 @@ one fixed TP8 shape, this gathers slices an external GEMM already computed.
 
 from __future__ import annotations
 
+import functools
 from typing import TYPE_CHECKING, Optional
 
 import torch
@@ -22,6 +23,7 @@ from sglang.kernels.jit.utils import (
     load_jit,
     make_cpp_args,
 )
+from sglang.srt.environ import envs
 
 if TYPE_CHECKING:
     from tvm_ffi.module import Module
@@ -33,6 +35,33 @@ if TYPE_CHECKING:
 SMALL_PROJECTION_MAX_TOKENS = 8
 MAX_TOKENS = 512
 _VEC = 8
+
+
+def sharded_projection_supported_arch(device: Optional[torch.device] = None) -> bool:
+    """Whether wide (above 8-token) projections shard + all-gather on this GPU."""
+    return _sharded_projection_capability(torch.cuda.get_device_capability(device))
+
+
+@functools.cache
+def _sharded_projection_capability(capability: tuple[int, int]) -> bool:
+    # GB300, and Hopper (H200) unless switched off; others stay replicated until measured.
+    if capability == (9, 0):
+        return envs.SGLANG_ENABLE_MUSE_SPARK_HOPPER_SHARDED_PROJECTIONS.get()
+    return capability == (10, 3)
+
+
+def multicast_all_gather_available(comm: Optional[CustomAllReduceV2]) -> bool:
+    """Whether ``comm`` can run this module's multicast all-gather at all."""
+    from sglang.srt.distributed.device_communicators.custom_all_reduce_v2 import (
+        CustomAllReduceV2,
+    )
+
+    return (
+        isinstance(comm, CustomAllReduceV2)
+        and not comm.disabled
+        and comm.has_multicast
+        and comm.world_size >= 2
+    )
 
 
 @cache_once
@@ -50,16 +79,7 @@ def _jit_module(n: int, world_size: int) -> Module:
 def gemm_ag_supported(
     comm: Optional[CustomAllReduceV2], x: torch.Tensor, weight: torch.Tensor
 ) -> bool:
-    from sglang.srt.distributed.device_communicators.custom_all_reduce_v2 import (
-        CustomAllReduceV2,
-    )
-
-    if (
-        not isinstance(comm, CustomAllReduceV2)
-        or comm.disabled
-        or not comm.has_multicast
-        or comm.world_size < 2
-    ):
+    if not multicast_all_gather_available(comm):
         return False
     if x.dtype != torch.bfloat16 or weight.dtype != torch.bfloat16 or x.dim() != 2:
         return False
@@ -72,7 +92,7 @@ def gemm_ag_supported(
             or (
                 comm.world_size in (4, 8)
                 and n in (4096, 8192)
-                and torch.cuda.get_device_capability(x.device) == (10, 3)
+                and sharded_projection_supported_arch(x.device)
             )
         )
         and weight.shape[1] == k

@@ -2026,9 +2026,36 @@ class Envs:
     SGLANG_ENABLE_MUSE_SPARK_FINALIZE_AR = EnvBool(True)
     # Fuse the unpooler all-gather into the FFN-boundary norm-residual kernel.
     SGLANG_ENABLE_MUSE_SPARK_AG_NORM_FUSION = EnvBool(True)
+    # On Hopper, also shard the expert-width projections above 8 (up to 512) tokens across the
+    # TP ranks and multicast all-gather the slices, as on GB300; off keeps them replicated.
+    SGLANG_ENABLE_MUSE_SPARK_HOPPER_SHARDED_PROJECTIONS = EnvBool(True)
+    # Run NVFP4 routed experts on Hopper with the fused warpgroup-MMA expert kernel
+    # (kernels/jit/csrc/muse_spark_wgs) instead of Marlin; checked against Marlin at load.
+    SGLANG_ENABLE_MUSE_SPARK_WGS_MOE = EnvBool(True)
+    # Larger batches run the prefill expert kernel (moe_wgs_prefill.cuh), or the fused kernel
+    # in 384-token launches on a rank where the prefill kernel failed its load-time self-test.
+    # Arbitrary first value; the self-test logs both kernels' times at 512 tokens.
+    SGLANG_MUSE_SPARK_WGS_MOE_MAX_TOKENS = EnvInt(512)
+    # Run Muse Spark's MoE router for 9 to 256 tokens as one pass over BF16 high/low weight halves
+    # (kernels/jit/csrc/gemm/muse_spark_router.cuh); self-tested at load.
+    SGLANG_ENABLE_MUSE_SPARK_ROUTER_GEMM = EnvBool(True)
+    # Also run up to 8 tokens through FP32 router_gemm. Stock runs them in TF32, so routing can differ.
+    SGLANG_ENABLE_MUSE_SPARK_ROUTER_FP32_GEMM = EnvBool(False)
+    # On FA3 with an FP8 KV cache, decode and verify steps store K/V and cast q to FP8
+    # inside the QK-norm kernel instead of separate casts and store_cache; checked at load.
+    SGLANG_ENABLE_MUSE_SPARK_FUSED_ATTN_PREP = EnvBool(True)
     SGLANG_USE_CUSTOM_ROUTER_SUM = EnvBoolWithAlias(
         False, deprecated_name="SGLANG_USE_TRITON_ROUTER_SUM"
     )
+    # Large batches (in practice prefill) run the pooler and unpooler on 1/TP of the
+    # token rows per rank and all-gather the results, instead of every row on every rank.
+    SGLANG_ENABLE_MUSE_SPARK_PREFILL_SHARDED_POOLER = EnvBool(True)
+    # Large prefill batches keep norms, residuals, pooler, router and unpooler on 1/TP
+    # of the token rows per rank; reduce-scatters replace the two all-reduces per layer.
+    SGLANG_ENABLE_MUSE_SPARK_PREFILL_SEQUENCE_PARALLEL = EnvBool(True)
+    # Smallest batch (in tokens, padded graph bucket size) either switch above shards.
+    # Estimated, not measured: below ~512 the GEMMs are weight-read bound on Hopper.
+    SGLANG_MUSE_SPARK_PREFILL_SHARD_MIN_TOKENS = EnvInt(513)
 
     # ===================================================================
     # MiniMax M3

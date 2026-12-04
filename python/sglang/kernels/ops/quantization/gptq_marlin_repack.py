@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Optional
 
 import torch
 
@@ -30,15 +30,16 @@ def gptq_marlin_repack(
     size_k: int,
     size_n: int,
     num_bits: int,
+    out: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     pack_factor = 32 // num_bits
 
-    # Allocate output tensor
-    out = torch.empty(
-        (size_k // _TILE_SIZE, size_n * _TILE_SIZE // pack_factor),
-        dtype=b_q_weight.dtype,
-        device=b_q_weight.device,
-    )
+    if out is None:
+        out = torch.empty(
+            (size_k // _TILE_SIZE, size_n * _TILE_SIZE // pack_factor),
+            dtype=b_q_weight.dtype,
+            device=b_q_weight.device,
+        )
 
     module = _jit_gptq_marlin_repack_module()
     module.gptq_marlin_repack(b_q_weight, perm, out, size_k, size_n, num_bits)

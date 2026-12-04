@@ -535,6 +535,14 @@ register_kernel(
 )
 register_kernel(
     KernelSpec(
+        op="gemm.muse_spark_router_split_bf16_gemm",
+        backend=KernelBackend.JIT,
+        target="sglang.kernels.ops.gemm.muse_spark_router:muse_spark_router_split_bf16_gemm",
+        capabilities=_SM90,
+    )
+)
+register_kernel(
+    KernelSpec(
         op="gemm.router_gemv",
         backend=KernelBackend.TRITON,
         target="sglang.kernels.ops.gemm.router_gemv:router_gemv",

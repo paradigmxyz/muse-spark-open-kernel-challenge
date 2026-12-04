@@ -17,6 +17,7 @@ if TYPE_CHECKING:
     import torch
 
 _HIP = frozenset({CapabilityRequirement.HIP})
+_CUDA_SM90 = frozenset({CapabilityRequirement.cuda(min_sm=(9, 0), max_sm=(9, 0))})
 
 register_kernel(
     KernelSpec(
@@ -348,5 +349,29 @@ register_kernel(
         backend=KernelBackend.TRITON,
         target="sglang.kernels.ops.moe.muse_spark_post_expert_finalize_triton:fused_post_expert_norm_weighted_sum",
         capabilities=CUDA_ONLY,
+    )
+)
+register_kernel(
+    KernelSpec(
+        op="moe.muse_spark_wgs_experts",
+        backend=KernelBackend.JIT,
+        target="sglang.kernels.ops.moe.muse_spark_wgs:muse_spark_wgs_experts",
+        capabilities=_CUDA_SM90,
+    )
+)
+register_kernel(
+    KernelSpec(
+        op="moe.muse_spark_wgs_prefill_experts",
+        backend=KernelBackend.JIT,
+        target="sglang.kernels.ops.moe.muse_spark_wgs:muse_spark_wgs_prefill_experts",
+        capabilities=_CUDA_SM90,
+    )
+)
+register_kernel(
+    KernelSpec(
+        op="moe.muse_spark_wgs_unpack",
+        backend=KernelBackend.JIT,
+        target="sglang.kernels.ops.moe.muse_spark_wgs:muse_spark_wgs_unpack",
+        capabilities=_CUDA_SM90,
     )
 )
